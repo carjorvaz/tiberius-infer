@@ -15,6 +15,21 @@ use ti_muse::dflash2::{
     HybridSpecController, HybridSpecMode, HYBRIDSPEC_CANDIDATE_DEPTHS,
 };
 use ti_muse::forward_cpu::{DFlash2KvCache, MuseKvCache};
+use ti_muse::ptx::{
+    validate_smem_caps, MUSE_KERNEL_SMEM_TABLE, MUSE_K_GEMV_IQ1_M_Q8_1,
+    MUSE_K_GEMV_IQ1_M_Q8_1_MT16, MUSE_K_GEMV_IQ1_S_Q8_1, MUSE_K_GEMV_IQ1_S_Q8_1_MT16,
+    MUSE_K_GEMV_IQ2_S_Q8_1, MUSE_K_GEMV_IQ2_S_Q8_1_M1, MUSE_K_GEMV_IQ2_S_Q8_1_MT16,
+    MUSE_K_GEMV_IQ2_XS_Q8_1, MUSE_K_GEMV_IQ2_XS_Q8_1_MT16, MUSE_K_GEMV_IQ2_XXS_Q8_1,
+    MUSE_K_GEMV_IQ2_XXS_Q8_1_MT16, MUSE_K_GEMV_IQ3_S_Q8_1, MUSE_K_GEMV_IQ3_S_Q8_1_M1,
+    MUSE_K_GEMV_IQ3_S_Q8_1_MT16, MUSE_K_GEMV_IQ3_XXS_Q8_1, MUSE_K_GEMV_IQ3_XXS_Q8_1_M1,
+    MUSE_K_GEMV_IQ3_XXS_Q8_1_MT16, MUSE_K_GEMV_IQ4_XS_Q8_1, MUSE_K_GEMV_IQ4_XS_Q8_1_M1,
+    MUSE_K_GEMV_IQ4_XS_Q8_1_MT16, MUSE_K_GEMV_Q2_0_Q8_1, MUSE_K_GEMV_Q2_0_Q8_1_MT16,
+    MUSE_K_GEMV_Q2_K_Q8_1, MUSE_K_GEMV_Q2_K_Q8_1_M1, MUSE_K_GEMV_Q2_K_Q8_1_MT16,
+    MUSE_K_GEMV_Q3_K_Q8_1, MUSE_K_GEMV_Q3_K_Q8_1_M1, MUSE_K_GEMV_Q3_K_Q8_1_MT16,
+    MUSE_K_GEMV_Q4_K_Q8_1_M1, MUSE_K_GEMV_Q4_K_Q8_1_MT16, MUSE_K_GEMV_Q4_K_Q8_1_MT2,
+    MUSE_K_GEMV_Q4_K_Q8_1_MT4, MUSE_K_GEMV_Q4_K_Q8_1_MT8, MUSE_MAX_CTA_SMEM_BYTES,
+    MUSE_SM75_SMEM_CAP_BYTES,
+};
 use ti_muse::quants::{
     apply_rope_neox_inplace, apply_rope_norm_inplace, rmsnorm, rmsnorm_inplace, rmsnorm_no_weight,
 };
@@ -1254,28 +1269,125 @@ fn run_bmc_host_embd_policy() -> Result<BmcStats, SimFailure> {
     })
 }
 
+fn run_bmc_wave_a7_ptx_kernel_table() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_muse_wave_a7_ptx_kernel_table";
+    let mut checks = 0u64;
+
+    validate_smem_caps()
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "validate_smem_caps", e))?;
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    let mut max_smem = 0u32;
+    let mut all_unique = true;
+    for spec in MUSE_KERNEL_SMEM_TABLE {
+        if !names.insert(spec.name) {
+            all_unique = false;
+        }
+        let tot = spec.total_smem_bytes();
+        if tot > max_smem {
+            max_smem = tot;
+        }
+    }
+    let zero_smem_gsq_gemvs: [&str; 28] = [
+        MUSE_K_GEMV_IQ3_S_Q8_1_M1,
+        MUSE_K_GEMV_IQ3_XXS_Q8_1_M1,
+        MUSE_K_GEMV_Q3_K_Q8_1_M1,
+        MUSE_K_GEMV_IQ4_XS_Q8_1_M1,
+        MUSE_K_GEMV_Q2_K_Q8_1_M1,
+        MUSE_K_GEMV_IQ2_S_Q8_1_M1,
+        MUSE_K_GEMV_IQ3_S_Q8_1,
+        MUSE_K_GEMV_IQ3_S_Q8_1_MT16,
+        MUSE_K_GEMV_IQ3_XXS_Q8_1,
+        MUSE_K_GEMV_IQ3_XXS_Q8_1_MT16,
+        MUSE_K_GEMV_Q3_K_Q8_1,
+        MUSE_K_GEMV_Q3_K_Q8_1_MT16,
+        MUSE_K_GEMV_IQ4_XS_Q8_1,
+        MUSE_K_GEMV_IQ4_XS_Q8_1_MT16,
+        MUSE_K_GEMV_Q2_K_Q8_1,
+        MUSE_K_GEMV_Q2_K_Q8_1_MT16,
+        MUSE_K_GEMV_IQ2_S_Q8_1,
+        MUSE_K_GEMV_IQ2_S_Q8_1_MT16,
+        MUSE_K_GEMV_IQ2_XS_Q8_1,
+        MUSE_K_GEMV_IQ2_XS_Q8_1_MT16,
+        MUSE_K_GEMV_IQ2_XXS_Q8_1,
+        MUSE_K_GEMV_IQ2_XXS_Q8_1_MT16,
+        MUSE_K_GEMV_IQ1_M_Q8_1,
+        MUSE_K_GEMV_IQ1_M_Q8_1_MT16,
+        MUSE_K_GEMV_IQ1_S_Q8_1,
+        MUSE_K_GEMV_IQ1_S_Q8_1_MT16,
+        MUSE_K_GEMV_Q2_0_Q8_1,
+        MUSE_K_GEMV_Q2_0_Q8_1_MT16,
+    ];
+    let zero_smem_q4k_gemvs: [&str; 5] = [
+        MUSE_K_GEMV_Q4_K_Q8_1_M1,
+        MUSE_K_GEMV_Q4_K_Q8_1_MT2,
+        MUSE_K_GEMV_Q4_K_Q8_1_MT4,
+        MUSE_K_GEMV_Q4_K_Q8_1_MT8,
+        MUSE_K_GEMV_Q4_K_Q8_1_MT16,
+    ];
+    let all_gsq_present = zero_smem_gsq_gemvs.iter().all(|k| names.contains(k));
+    let all_q4k_present = zero_smem_q4k_gemvs.iter().all(|k| names.contains(k));
+    let all_zero_smem = MUSE_KERNEL_SMEM_TABLE
+        .iter()
+        .filter(|s| zero_smem_gsq_gemvs.contains(&s.name) || zero_smem_q4k_gemvs.contains(&s.name))
+        .all(|s| s.total_smem_bytes() == 0);
+    let no_reverted_i8tc = !names.contains("k_muse_gemm_q4_k_swiglu_q8_1_i8tc_m16")
+        && !names.contains("k_muse_gemm_iq3_s_q8_1_i8tc_m16");
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        1,
+        MUSE_KERNEL_SMEM_TABLE.len() == 119
+            && all_unique
+            && max_smem <= MUSE_MAX_CTA_SMEM_BYTES
+            && MUSE_MAX_CTA_SMEM_BYTES <= MUSE_SM75_SMEM_CAP_BYTES
+            && all_gsq_present
+            && all_q4k_present
+            && all_zero_smem
+            && no_reverted_i8tc,
+        "MUSE_KERNEL_SMEM_TABLE registers all 119 unique sm_75 kernels (28 zero-SMEM GSQ-RCO GEMVs + 5 zero-SMEM Q4_K GEMVs) within <=14,336 B SMEM cap",
+        || {
+            format!(
+                "len={} unique={all_unique} max_smem={max_smem} gsq={all_gsq_present} q4k={all_q4k_present} zero_smem={all_zero_smem} no_i8tc={no_reverted_i8tc}",
+                MUSE_KERNEL_SMEM_TABLE.len()
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok(BmcStats {
+        states_explored: MUSE_KERNEL_SMEM_TABLE.len() as u64,
+        transitions_checked: 1,
+        checks_passed: checks,
+    })
+}
+
 pub fn run_bmc_muse() -> Result<BmcStats, SimFailure> {
     let s1 = run_bmc_hybridspec()?;
     let s2 = run_bmc_dflash2_typestate_and_verify()?;
     let s3 = run_bmc_swa_nope_ring_wrap()?;
     let s4 = run_bmc_dual_eps_softcap_numerics()?;
     let s5 = run_bmc_host_embd_policy()?;
+    let s6 = run_bmc_wave_a7_ptx_kernel_table()?;
     Ok(BmcStats {
         states_explored: s1.states_explored
             + s2.states_explored
             + s3.states_explored
             + s4.states_explored
-            + s5.states_explored,
+            + s5.states_explored
+            + s6.states_explored,
         transitions_checked: s1.transitions_checked
             + s2.transitions_checked
             + s3.transitions_checked
             + s4.transitions_checked
-            + s5.transitions_checked,
+            + s5.transitions_checked
+            + s6.transitions_checked,
         checks_passed: s1.checks_passed
             + s2.checks_passed
             + s3.checks_passed
             + s4.checks_passed
-            + s5.checks_passed,
+            + s5.checks_passed
+            + s6.checks_passed,
     })
 }
 

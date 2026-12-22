@@ -70,10 +70,12 @@ impl Dspark1017Runner {
         let (wf_ptr, wf_bytes, xf_ptr, xf_bytes, cur_all_ptr, cur_all_bytes, kv_all_ptr, kv_all_bytes) =
             rt.dspark_inject_scratch();
         let fc_ok = (self.model.fc.ty == GgmlType::Q8_0 && self.model.fc.is_q8_0_soa)
-            || (self.model.fc.ty == GgmlType::Q6_K && (DSPARK_MAIN_HIDDEN_DIM & 255) == 0);
+            || (self.model.fc.ty == GgmlType::Q6_K && (DSPARK_MAIN_HIDDEN_DIM & 255) == 0)
+            || matches!(self.model.fc.ty, GgmlType::BF16 | GgmlType::F16);
         let wkv_ok = self.model.layers.iter().all(|l| {
             (l.wkv.ty == GgmlType::Q8_0 && l.wkv.is_q8_0_soa)
                 || (l.wkv.ty == GgmlType::Q6_K && (d & 255) == 0)
+                || matches!(l.wkv.ty, GgmlType::BF16 | GgmlType::F16)
         });
         let can_gemm_batch = cap_n > DSV41_MAX_SPEC_M
             && fc_ok
@@ -114,7 +116,28 @@ impl Dspark1017Runner {
                 let mut dst_wf = wf_ptr;
                 let mut nsub_i = n_sub as i32;
                 let mut k_i = DSPARK_MAIN_HIDDEN_DIM as i32;
-                if self.model.fc.ty == GgmlType::Q6_K {
+                let fc_f16_ptr = if self.model.fc.ty == GgmlType::F16 {
+                    fc_ptr + (row_off * DSPARK_MAIN_HIDDEN_DIM * 2) as u64
+                } else if self.model.fc.ty == GgmlType::BF16 {
+                    let total_elems = n_sub * DSPARK_MAIN_HIDDEN_DIM;
+                    let mut wp = fc_ptr + (row_off * DSPARK_MAIN_HIDDEN_DIM * 2) as u64;
+                    let mut tot_i = total_elems as i32;
+                    // SAFETY: fc_ptr is BF16 (d x DSPARK_MAIN_HIDDEN_DIM) and wf_ptr holds n_sub * K f16s.
+                    unsafe {
+                        self.kernels.dequant_bf16_f16.launch(
+                            (div_ceil((total_elems + 3) / 4, 256), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut dst_wf as *mut _ as *mut c_void,
+                                &mut tot_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                    wf_ptr
+                } else if self.model.fc.ty == GgmlType::Q6_K {
                     let nb_fc = DSPARK_MAIN_HIDDEN_DIM >> 8;
                     let mut wp = fc_ptr + (row_off * nb_fc * 210) as u64;
                     // SAFETY: fc_ptr is Q6_K (d x DSPARK_MAIN_HIDDEN_DIM) and wf_ptr holds n_sub * K f16s.
@@ -132,6 +155,7 @@ impl Dspark1017Runner {
                             ],
                         )?;
                     }
+                    wf_ptr
                 } else {
                     let mut wp = fc_ptr;
                     let mut ro_i = row_off as i32;
@@ -153,7 +177,8 @@ impl Dspark1017Runner {
                             ],
                         )?;
                     }
-                }
+                    wf_ptr
+                };
                 self.cublas.gemm_strided_batched_f16_in(
                     CUBLAS_OP_T,
                     CUBLAS_OP_N,
@@ -161,7 +186,7 @@ impl Dspark1017Runner {
                     cap_n,
                     DSPARK_MAIN_HIDDEN_DIM,
                     1.0,
-                    wf_ptr,
+                    fc_f16_ptr,
                     DSPARK_MAIN_HIDDEN_DIM,
                     0,
                     xf_ptr,
@@ -213,7 +238,27 @@ impl Dspark1017Runner {
                 let mut dst_wf = wf_ptr;
                 let mut nsub_i = hd as i32;
                 let mut k_i = d as i32;
-                if lyr.wkv.ty == GgmlType::Q6_K {
+                let wkv_f16_ptr = if lyr.wkv.ty == GgmlType::F16 {
+                    wkv_p
+                } else if lyr.wkv.ty == GgmlType::BF16 {
+                    let total_elems = hd * d;
+                    let mut tot_i = total_elems as i32;
+                    // SAFETY: wkv is BF16 (hd x d) and wf_ptr holds >= hd * d f16s.
+                    unsafe {
+                        self.kernels.dequant_bf16_f16.launch(
+                            (div_ceil((total_elems + 3) / 4, 256), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wkv_p as *mut _ as *mut c_void,
+                                &mut dst_wf as *mut _ as *mut c_void,
+                                &mut tot_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                    wf_ptr
+                } else if lyr.wkv.ty == GgmlType::Q6_K {
                     // SAFETY: wkv is Q6_K (hd x d) and wf_ptr holds >= hd * d f16s.
                     unsafe {
                         self.kernels.dequant_q6_k_f16.launch(
@@ -229,6 +274,7 @@ impl Dspark1017Runner {
                             ],
                         )?;
                     }
+                    wf_ptr
                 } else {
                     let mut ro_i = 0i32;
                     let mut ntot_i = hd as i32;
@@ -249,9 +295,10 @@ impl Dspark1017Runner {
                             ],
                         )?;
                     }
-                }
+                    wf_ptr
+                };
                 self.cublas
-                    .gemm_f16_tn_f32(wf_ptr, xf_ptr, kv_all_ptr, cap_n, hd, d, &self.stream)?;
+                    .gemm_f16_tn_f32(wkv_f16_ptr, xf_ptr, kv_all_ptr, cap_n, hd, d, &self.stream)?;
                 self.rms_norm(
                     kv_all_ptr,
                     self.model.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
@@ -346,6 +393,14 @@ impl Dspark1017Runner {
         Ok(())
     }
 
+    pub fn shortlist_vocab_size(&self) -> Option<usize> {
+        self.pruned_vocab.as_ref().map(|pv| pv.shortlist_ids().len())
+    }
+
+    pub fn is_shortlist_active(&self) -> bool {
+        self.d_shortlist_ids.is_some() && self.pruned_vocab.is_some()
+    }
+
     pub fn prefill_with_capture(
         &mut self,
         rt: &mut Dsv41Runtime,
@@ -356,6 +411,27 @@ impl Dspark1017Runner {
         }
         rt.reset()?;
         self.reset()?;
+        if rt.layer_major_prefill_enabled() && prompt.len() > rt.max_chunk {
+            let mut last_logits = Vec::new();
+            let span_cap = rt.effective_layer_major_span_tokens();
+            let mut off = 0usize;
+            while off < prompt.len() {
+                let take = (prompt.len() - off).min(span_cap);
+                let is_last = off + take == prompt.len();
+                let lg = rt.forward_span_layer_major(
+                    &prompt[off..off + take],
+                    &prompt[..off + take],
+                    off,
+                    is_last,
+                )?;
+                self.inject_committed_kv(rt, off, take)?;
+                if is_last {
+                    last_logits = lg.unwrap_or_default();
+                }
+                off += take;
+            }
+            return Ok(last_logits);
+        }
         let mut last_logits = Vec::new();
         let mut off = 0usize;
         while off < prompt.len() {

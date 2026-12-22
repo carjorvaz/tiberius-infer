@@ -22,6 +22,9 @@ use crate::tokenizer::{
 
 use super::{build_think_guard, build_think_guard_rules, MAX_CONTROL_QUEUE, MAX_ENGINE_QUEUE};
 
+pub const MAX_CONSECUTIVE_STEP_ERRORS: u32 = 3;
+const MAX_FAILED_REQUEST_ERRORS: usize = 64;
+
 pub fn is_fatal_cuda_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     const FATAL_PATTERNS: &[&str] = &[
@@ -46,6 +49,32 @@ pub fn is_fatal_cuda_error(err: &str) -> bool {
         "unspecified launch failure",
     ];
     FATAL_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+pub fn is_unrecoverable_step_error(err: &str) -> bool {
+    if is_fatal_cuda_error(err) {
+        return true;
+    }
+    let lower = err.to_ascii_lowercase();
+    const UNRECOVERABLE_PATTERNS: &[&str] = &[
+        "unsupported dtype",
+        "unsupported quant",
+        "unsupported engram",
+        "missing tensor",
+        "invalid gguf",
+        "shape mismatch",
+        "dim mismatch",
+        "exceeds max_context",
+        "exceeds max_ctx",
+        "exceeds kv",
+        "invalid slot",
+        "invalid token",
+        "out of range",
+        "dspark wo_a",
+        "dspark load",
+        "failed loading dspark",
+    ];
+    UNRECOVERABLE_PATTERNS.iter().any(|pat| lower.contains(pat))
 }
 
 #[inline]
@@ -515,6 +544,45 @@ impl TrackedActiveSet {
     }
 }
 
+struct FailedRequestErrors {
+    order: VecDeque<u64>,
+    map: BTreeMap<u64, String>,
+    cap: usize,
+}
+
+impl FailedRequestErrors {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            order: VecDeque::with_capacity(cap.min(256)),
+            map: BTreeMap::new(),
+            cap,
+        }
+    }
+
+    fn record(&mut self, req_id: u64, msg: &str) {
+        if self.map.contains_key(&req_id) {
+            self.map.insert(req_id, msg.to_string());
+            return;
+        }
+        if self.order.len() >= self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.map.remove(&evicted);
+            }
+        }
+        self.order.push_back(req_id);
+        self.map.insert(req_id, msg.to_string());
+    }
+
+    fn take(&mut self, req_id: u64) -> Option<String> {
+        let val = self.map.remove(&req_id)?;
+        if let Some(pos) = self.order.iter().position(|&id| id == req_id) {
+            self.order.remove(pos);
+        }
+        Some(val)
+    }
+}
+
 struct EarlyCancelSet {
     order: VecDeque<u64>,
     set: BTreeSet<u64>,
@@ -604,6 +672,33 @@ fn cancel_in_scheduler<R: ModelRunner>(sched: &mut Scheduler<R>, req_id: u64) ->
     sched.cancel_request(req_id)
 }
 
+fn fail_all_tracked_requests<R: ModelRunner>(
+    sched: &mut Scheduler<R>,
+    pending_permits: &mut BTreeMap<u64, QueuePermit>,
+    active_req_ids: &mut TrackedActiveSet,
+    failed_errors: &Mutex<FailedRequestErrors>,
+    err_msg: &str,
+) {
+    let pending_ids: Vec<u64> = pending_permits.keys().copied().collect();
+    let active_ids = active_req_ids.drain_all();
+    {
+        let mut errs = lock_unpoisoned(failed_errors);
+        for &req_id in &pending_ids {
+            errs.record(req_id, err_msg);
+        }
+        for &req_id in &active_ids {
+            errs.record(req_id, err_msg);
+        }
+    }
+    for req_id in pending_ids {
+        let _ = sched.cancel_request(req_id);
+    }
+    for req_id in active_ids {
+        let _ = sched.cancel_request(req_id);
+    }
+    pending_permits.clear();
+}
+
 fn cancel_all_tracked_requests<R: ModelRunner>(
     sched: &mut Scheduler<R>,
     pending_permits: &mut BTreeMap<u64, QueuePermit>,
@@ -663,6 +758,7 @@ pub struct EngineHandle {
     pub phase_telemetry: Arc<AtomicPhaseTelemetry>,
     pub cfg: ServerConfig,
     pub lora_cfg: Option<ServerLoraConfig>,
+    failed_errors: Arc<Mutex<FailedRequestErrors>>,
     pub(super) shutdown_flag: Arc<AtomicBool>,
     worker_thread: thread::Thread,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
@@ -828,6 +924,9 @@ impl EngineHandle {
         let in_flight_queued = Arc::new(AtomicUsize::new(0));
         let queue_notify = Arc::new((Mutex::new(()), Condvar::new()));
         let rejected_total = Arc::new(AtomicU64::new(0));
+        let failed_errors = Arc::new(Mutex::new(FailedRequestErrors::new(
+            MAX_FAILED_REQUEST_ERRORS,
+        )));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
         let m_w = Arc::clone(&metrics);
@@ -835,6 +934,7 @@ impl EngineHandle {
         let telemetry_w = Arc::clone(&phase_telemetry);
         let progress_w = Arc::clone(&prompt_progress);
         let rejected_w = Arc::clone(&rejected_total);
+        let failed_errors_w = Arc::clone(&failed_errors);
         let shutdown_w = Arc::clone(&shutdown_flag);
         let ctrl_shared_w = Arc::clone(&ctrl_tx.shared);
         let early_cancel_cap = max_queue.saturating_add(max_control_queue).max(256);
@@ -868,6 +968,7 @@ impl EngineHandle {
                 sched.set_progress_tracker(progress_w);
                 let mut shutdown_requested = false;
                 let mut last_step_errored = false;
+                let mut consecutive_step_errors = 0u32;
                 let mut mock_steps = 0u64;
                 let mut mock_other_us = 0u64;
                 let drain_bound = max_queue;
@@ -1002,6 +1103,7 @@ impl EngineHandle {
                         match step_res {
                             Err(e) => {
                                 last_step_errored = true;
+                                consecutive_step_errors = consecutive_step_errors.saturating_add(1);
                                 step_err_log.record_error(&e, Instant::now());
                                 let _ = ctrl_rx.drain_snapshot(|cmd| {
                                     apply_control_command(
@@ -1014,32 +1116,59 @@ impl EngineHandle {
                                         &mut shutdown_requested,
                                     );
                                 });
-                                let fatal = is_fatal_cuda_error(&e);
+                                let fatal_cuda = is_fatal_cuda_error(&e);
                                 let shutting_down =
                                     shutdown_requested || shutdown_w.load(Ordering::Acquire);
-                                if fatal || shutting_down {
+                                let unrecoverable = is_unrecoverable_step_error(&e)
+                                    || consecutive_step_errors >= MAX_CONSECUTIVE_STEP_ERRORS;
+                                if fatal_cuda || shutting_down {
                                     step_err_log.flush_suppressed();
-                                    if fatal {
+                                    if fatal_cuda {
                                         eprintln!(
                                             "[ti-scheduler] unrecoverable CUDA error; failing active requests and exiting worker"
+                                        );
+                                        fail_all_tracked_requests(
+                                            &mut sched,
+                                            &mut pending_permits,
+                                            &mut active_req_ids,
+                                            &failed_errors_w,
+                                            &e,
                                         );
                                     } else {
                                         eprintln!(
                                             "[ti-scheduler] shutdown requested during step error; failing active requests and exiting worker"
                                         );
+                                        cancel_all_tracked_requests(
+                                            &mut sched,
+                                            &mut pending_permits,
+                                            &mut active_req_ids,
+                                        );
                                     }
-                                    cancel_all_tracked_requests(
+                                    shutdown_w.store(true, Ordering::Release);
+                                    break;
+                                }
+                                if unrecoverable {
+                                    step_err_log.flush_suppressed();
+                                    eprintln!(
+                                        "[ti-scheduler] failing active request(s) after unrecoverable/repeated step error ({consecutive_step_errors}x): {e}"
+                                    );
+                                    fail_all_tracked_requests(
                                         &mut sched,
                                         &mut pending_permits,
                                         &mut active_req_ids,
+                                        &failed_errors_w,
+                                        &e,
                                     );
-                                    shutdown_w.store(true, Ordering::Release);
-                                    break;
+                                    consecutive_step_errors = 0;
+                                    last_step_errored = false;
+                                    step_err_log.record_recovered();
+                                    continue;
                                 }
                                 thread::park_timeout(Duration::from_millis(5));
                             }
                             Ok(0) => {
                                 last_step_errored = false;
+                                consecutive_step_errors = 0;
                                 step_err_log.record_recovered();
                                 if !sched.has_work() {
                                     active_req_ids.clear();
@@ -1058,6 +1187,7 @@ impl EngineHandle {
                             }
                             Ok(_) => {
                                 last_step_errored = false;
+                                consecutive_step_errors = 0;
                                 step_err_log.record_recovered();
                                 if !sched.has_work() {
                                     active_req_ids.clear();
@@ -1077,6 +1207,7 @@ impl EngineHandle {
                         telemetry_w.publish_with_detail(&snap, detail.as_ref());
                     } else {
                         last_step_errored = false;
+                        consecutive_step_errors = 0;
                         step_err_log.record_recovered();
                         active_req_ids.clear();
                         let disconnected = ctrl_rx.poll_disconnected(|cmd| {
@@ -1145,6 +1276,7 @@ impl EngineHandle {
             phase_telemetry,
             cfg: srv_cfg,
             lora_cfg,
+            failed_errors,
             shutdown_flag,
             worker_thread,
             worker: Mutex::new(Some(worker)),
@@ -1315,6 +1447,10 @@ impl EngineHandle {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown_flag.load(Ordering::Acquire)
+    }
+
+    pub fn take_request_error(&self, req_id: u64) -> Option<String> {
+        lock_unpoisoned(&self.failed_errors).take(req_id)
     }
 
     pub fn phase_snapshot(&self) -> PhaseTelemetryData {

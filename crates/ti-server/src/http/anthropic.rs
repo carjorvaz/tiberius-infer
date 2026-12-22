@@ -839,10 +839,20 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
             }
             if ev.is_finished() {
                 finish_reason = ev.finish_reason();
-                completed = true;
+                if finish_reason != Some(FinishReason::Cancelled) {
+                    completed = true;
+                }
                 cancel_guard.disarm();
                 break;
             }
+        }
+        if let Some(err_msg) = engine.take_request_error(req_id) {
+            return write_json_error(
+                w,
+                "500 Internal Server Error",
+                &format!("engine step error: {err_msg}"),
+                true,
+            );
         }
         if !completed {
             let msg = if engine.is_shutting_down() {
@@ -931,6 +941,10 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
                 break;
             }
         };
+        if ev.finish_reason() == Some(FinishReason::Cancelled) {
+            cancel_guard.disarm();
+            break;
+        }
         if !enc.push_delta(w, &ev) {
             return false;
         }
@@ -939,6 +953,14 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
             cancel_guard.disarm();
             break;
         }
+    }
+    if let Some(err_msg) = engine.take_request_error(req_id) {
+        let err_json = format!(
+            "{{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":{}}}}}",
+            json_escape(&format!("engine step error: {err_msg}"))
+        );
+        let _ = send_sse_event(w, "error", &err_json);
+        return false;
     }
     if !completed && engine.is_shutting_down() {
         return false;

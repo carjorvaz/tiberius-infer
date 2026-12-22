@@ -357,7 +357,7 @@ __global__ void __launch_bounds__(128, 4) k_muse_dflash2_sw_gqa_attn_f16(
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_dflash2_head_subset_q4_k_q8_1(
+__global__ void __launch_bounds__(256, 4) k_muse_dflash2_head_subset_q4_k_q8_1(
     const uint8_t* __restrict__ W,
     const int32_t* __restrict__ vocab_ids,
     const uint8_t* __restrict__ X_q8,
@@ -370,36 +370,79 @@ __global__ void __launch_bounds__(256, 2) k_muse_dflash2_head_subset_q4_k_q8_1(
     if (idx >= n_sub || M <= 0 || K <= 0 || (K & 255) != 0) {
         return;
     }
+    const int lane = (int)threadIdx.x & 31;
     const int w_row = __ldg(vocab_ids + idx);
     if (w_row < 0) {
-        if (((int)threadIdx.x & 31) == 0) {
+        if (lane == 0) {
             for (int m = 0; m < M; ++m) {
                 Y[(size_t)m * (size_t)n_sub + idx] = __int_as_float(0xff800000u);
             }
         }
         return;
     }
-    const size_t row_bytes = (size_t)(K >> 8) * 144u;
-    const size_t x_stride = (size_t)(K >> 5) * sizeof(muse_block_q8_1);
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int grp64 = ib >> 1;
+    const int is_hi = ib & 1;
+    const int nb = K >> 8;
+    const int nb32 = K >> 5;
+    const size_t row_bytes = (size_t)nb * 144u;
+    const size_t x_stride = (size_t)nb32 * sizeof(muse_block_q8_1);
+    const uint8_t* wr = W + (size_t)w_row * row_bytes;
     for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
         const int mc = min(8, M - m0);
-        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
-        float* ym = Y + (size_t)m0 * (size_t)n_sub + idx;
-        const uint8_t* wr = W + (size_t)w_row * row_bytes;
-        switch (mc) {
-            case 1: muse_gemv_q4_k_q8_1_impl<1>(wr, xm, ym, 0, n_sub, K); break;
-            case 2: muse_gemv_q4_k_q8_1_impl<2>(wr, xm, ym, 0, n_sub, K); break;
-            case 3: muse_gemv_q4_k_q8_1_impl<3>(wr, xm, ym, 0, n_sub, K); break;
-            case 4: muse_gemv_q4_k_q8_1_impl<4>(wr, xm, ym, 0, n_sub, K); break;
-            case 5: muse_gemv_q4_k_q8_1_impl<5>(wr, xm, ym, 0, n_sub, K); break;
-            case 6: muse_gemv_q4_k_q8_1_impl<6>(wr, xm, ym, 0, n_sub, K); break;
-            case 7: muse_gemv_q4_k_q8_1_impl<7>(wr, xm, ym, 0, n_sub, K); break;
-            default: muse_gemv_q4_k_q8_1_impl<8>(wr, xm, ym, 0, n_sub, K); break;
+        const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8 + (size_t)m0 * x_stride) + ib;
+        float* ym_out = Y + (size_t)m0 * (size_t)n_sub + idx;
+        float acc[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            acc[m] = 0.0f;
+        }
+        const uint8_t* blk = wr;
+        #pragma unroll 1
+        for (int b = 0; b < nb; ++b) {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldg(reinterpret_cast<const uint4*>(blk));
+            }
+            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
+            const float d0 = dd.x * (float)sc;
+            const float bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk + 16 + grp64 * 32 + sub * 8));
+            const int w0 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
+            const int w1 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+            const muse_block_q8_1* ym = yb0;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < mc) {
+                    const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                    const float2 ds = __ldg(&ym->ds);
+                    acc[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w0, q8.x, __dp4a(w1, q8.y, 0)), acc[m]));
+                }
+                ym += nb32;
+            }
+            blk += 144u;
+            yb0 += 8;
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const float r = muse_warp_reduce_sum(acc[m]);
+                if (lane == 0) {
+                    ym_out[(size_t)m * (size_t)n_sub] = r;
+                }
+            }
         }
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_dflash2_head_subset_q8_0_q8_1(
+__global__ void __launch_bounds__(256, 4) k_muse_dflash2_head_subset_q8_0_q8_1(
     const uint8_t* __restrict__ W,
     const int32_t* __restrict__ vocab_ids,
     const uint8_t* __restrict__ X_q8,
@@ -412,36 +455,60 @@ __global__ void __launch_bounds__(256, 2) k_muse_dflash2_head_subset_q8_0_q8_1(
     if (idx >= n_sub || M <= 0 || K <= 0 || (K & 31) != 0) {
         return;
     }
+    const int lane = (int)threadIdx.x & 31;
     const int w_row = __ldg(vocab_ids + idx);
     if (w_row < 0) {
-        if (((int)threadIdx.x & 31) == 0) {
+        if (lane == 0) {
             for (int m = 0; m < M; ++m) {
                 Y[(size_t)m * (size_t)n_sub + idx] = __int_as_float(0xff800000u);
             }
         }
         return;
     }
-    const size_t row_bytes = (size_t)(K >> 5) * 34u;
-    const size_t x_stride = (size_t)(K >> 5) * sizeof(muse_block_q8_1);
+    const int grp = lane >> 3;
+    const int sub = lane & 7;
+    const int nb = K >> 5;
+    const size_t row_bytes = (size_t)nb * 34u;
+    const size_t x_stride = (size_t)nb * sizeof(muse_block_q8_1);
+    const uint8_t* wr = W + (size_t)w_row * row_bytes;
     for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
         const int mc = min(8, M - m0);
-        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
-        float* ym = Y + (size_t)m0 * (size_t)n_sub + idx;
-        const uint8_t* wr = W + (size_t)w_row * row_bytes;
-        switch (mc) {
-            case 1: muse_gemv_q8_0_q8_1_impl<1>(wr, xm, ym, 0, n_sub, K); break;
-            case 2: muse_gemv_q8_0_q8_1_impl<2>(wr, xm, ym, 0, n_sub, K); break;
-            case 3: muse_gemv_q8_0_q8_1_impl<3>(wr, xm, ym, 0, n_sub, K); break;
-            case 4: muse_gemv_q8_0_q8_1_impl<4>(wr, xm, ym, 0, n_sub, K); break;
-            case 5: muse_gemv_q8_0_q8_1_impl<5>(wr, xm, ym, 0, n_sub, K); break;
-            case 6: muse_gemv_q8_0_q8_1_impl<6>(wr, xm, ym, 0, n_sub, K); break;
-            case 7: muse_gemv_q8_0_q8_1_impl<7>(wr, xm, ym, 0, n_sub, K); break;
-            default: muse_gemv_q8_0_q8_1_impl<8>(wr, xm, ym, 0, n_sub, K); break;
+        const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8 + (size_t)m0 * x_stride);
+        float* ym_out = Y + (size_t)m0 * (size_t)n_sub + idx;
+        float acc[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            acc[m] = 0.0f;
+        }
+        #pragma unroll 1
+        for (int b = grp; b < nb; b += 4) {
+            const uint8_t* blk = wr + (size_t)b * 34u;
+            const uint16_t dh = __ldcs(reinterpret_cast<const uint16_t*>(blk));
+            const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
+            const int w4 = (int)muse_load_u32_ldcs_aligned2(blk + 2 + sub * 4);
+            const muse_block_q8_1* ym = xb + b;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < mc) {
+                    const int q4 = __ldg(reinterpret_cast<const int*>(ym->qs) + sub);
+                    acc[m] = fmaf(dw * __ldg(&ym->ds.x), (float)__dp4a(w4, q4, 0), acc[m]);
+                }
+                ym += nb;
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const float r = muse_warp_reduce_sum(acc[m]);
+                if (lane == 0) {
+                    ym_out[(size_t)m * (size_t)n_sub] = r;
+                }
+            }
         }
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_dflash2_head_subset_f32(
+__global__ void __launch_bounds__(256, 4) k_muse_dflash2_head_subset_f32(
     const float* __restrict__ W,
     const int32_t* __restrict__ vocab_ids,
     const float* __restrict__ X,
@@ -454,29 +521,44 @@ __global__ void __launch_bounds__(256, 2) k_muse_dflash2_head_subset_f32(
     if (idx >= n_sub || M <= 0 || K <= 0) {
         return;
     }
+    const int lane = (int)threadIdx.x & 31;
     const int w_row = __ldg(vocab_ids + idx);
     if (w_row < 0) {
-        if (((int)threadIdx.x & 31) == 0) {
+        if (lane == 0) {
             for (int m = 0; m < M; ++m) {
                 Y[(size_t)m * (size_t)n_sub + idx] = __int_as_float(0xff800000u);
             }
         }
         return;
     }
+    const float* wr = W + (size_t)w_row * (size_t)K;
     for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
         const int mc = min(8, M - m0);
         const float* xm = X + (size_t)m0 * (size_t)K;
-        float* ym = Y + (size_t)m0 * (size_t)n_sub + idx;
-        const float* wr = W + (size_t)w_row * (size_t)K;
-        switch (mc) {
-            case 1: muse_gemv_f32_impl<1>(wr, xm, ym, 0, n_sub, K); break;
-            case 2: muse_gemv_f32_impl<2>(wr, xm, ym, 0, n_sub, K); break;
-            case 3: muse_gemv_f32_impl<3>(wr, xm, ym, 0, n_sub, K); break;
-            case 4: muse_gemv_f32_impl<4>(wr, xm, ym, 0, n_sub, K); break;
-            case 5: muse_gemv_f32_impl<5>(wr, xm, ym, 0, n_sub, K); break;
-            case 6: muse_gemv_f32_impl<6>(wr, xm, ym, 0, n_sub, K); break;
-            case 7: muse_gemv_f32_impl<7>(wr, xm, ym, 0, n_sub, K); break;
-            default: muse_gemv_f32_impl<8>(wr, xm, ym, 0, n_sub, K); break;
+        float* ym_out = Y + (size_t)m0 * (size_t)n_sub + idx;
+        float acc[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            acc[m] = 0.0f;
+        }
+        #pragma unroll 1
+        for (int k = lane; k < K; k += 32) {
+            const float wv = __ldcs(wr + k);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < mc) {
+                    acc[m] = fmaf(wv, __ldg(xm + (size_t)m * (size_t)K + k), acc[m]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const float r = muse_warp_reduce_sum(acc[m]);
+                if (lane == 0) {
+                    ym_out[(size_t)m * (size_t)n_sub] = r;
+                }
+            }
         }
     }
 }

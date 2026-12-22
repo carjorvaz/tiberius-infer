@@ -983,6 +983,153 @@ impl PrunedDraftVocab {
         Self::from_shortlist(full_vocab_size, &shortlist)
     }
 
+    pub fn build_from_corpus_counts(
+        tokens: &[String],
+        merges: &[String],
+        token_types: Option<&[i32]>,
+        pinned_ids: &[u32],
+        corpus_counts: &[u64],
+        target_size: usize,
+    ) -> Result<Self, String> {
+        let full_vocab_size = tokens.len();
+        if full_vocab_size == 0 {
+            return Err("PrunedDraftVocab: vocab tokens must be non-empty".to_string());
+        }
+        if target_size == 0 {
+            return Err("PrunedDraftVocab: target_size must be > 0".to_string());
+        }
+        if corpus_counts.len() != full_vocab_size {
+            return Err(format!(
+                "PrunedDraftVocab: corpus_counts len {} != full_vocab_size {full_vocab_size}",
+                corpus_counts.len()
+            ));
+        }
+        let cap = target_size.min(full_vocab_size);
+        let mut seen = vec![false; full_vocab_size];
+        let mut shortlist = Vec::with_capacity(cap);
+
+        let push_unique = |tid: u32, seen: &mut [bool], out: &mut Vec<u32>| {
+            let idx = tid as usize;
+            if out.len() < cap && idx < full_vocab_size && !seen[idx] {
+                seen[idx] = true;
+                out.push(tid);
+            }
+        };
+
+        for &tid in pinned_ids {
+            push_unique(tid, &mut seen, &mut shortlist);
+        }
+
+        if let Some(types) = token_types {
+            for (idx, &ty) in types.iter().enumerate().take(full_vocab_size) {
+                if shortlist.len() >= cap {
+                    break;
+                }
+                if ty == 3 || ty == 6 {
+                    push_unique(idx as u32, &mut seen, &mut shortlist);
+                }
+            }
+        }
+
+        for (idx, tok) in tokens.iter().enumerate() {
+            if shortlist.len() >= cap {
+                break;
+            }
+            let is_core = tok.chars().count() == 1
+                || (tok.len() <= 2 && tok.starts_with('\u{0120}'))
+                || (tok.len() <= 2 && tok.starts_with('\u{2581}'))
+                || (tok.starts_with("<0x") && tok.ends_with('>') && tok.len() == 6)
+                || (tok.starts_with("<\u{FF5C}") && tok.ends_with("\u{FF5C}>"))
+                || tok == "<think>"
+                || tok == "</think>";
+            if is_core {
+                push_unique(idx as u32, &mut seen, &mut shortlist);
+            }
+        }
+
+        if shortlist.len() < cap {
+            let mut merge_rank = vec![usize::MAX; full_vocab_size];
+            if !merges.is_empty() {
+                let mut text_to_id: BTreeMap<&str, u32> = BTreeMap::new();
+                for (idx, tok) in tokens.iter().enumerate() {
+                    text_to_id.entry(tok.as_str()).or_insert(idx as u32);
+                }
+                let mut merged = String::with_capacity(64);
+                for (rank, rule) in merges.iter().enumerate() {
+                    let Some((lhs, rhs)) = rule.split_once(' ') else {
+                        continue;
+                    };
+                    if lhs.is_empty() || rhs.is_empty() {
+                        continue;
+                    }
+                    merged.clear();
+                    merged.push_str(lhs);
+                    merged.push_str(rhs);
+                    if let Some(&tid) = text_to_id.get(merged.as_str()) {
+                        let slot = tid as usize;
+                        if merge_rank[slot] == usize::MAX {
+                            merge_rank[slot] = rank;
+                        }
+                    }
+                }
+            }
+
+            let mut rem: Vec<u32> = (0..full_vocab_size as u32)
+                .filter(|&id| !seen[id as usize])
+                .collect();
+            rem.sort_unstable_by(|&a, &b| {
+                let ia = a as usize;
+                let ib = b as usize;
+                corpus_counts[ib]
+                    .cmp(&corpus_counts[ia])
+                    .then_with(|| merge_rank[ia].cmp(&merge_rank[ib]))
+                    .then_with(|| a.cmp(&b))
+            });
+            for tid in rem {
+                if shortlist.len() >= cap {
+                    break;
+                }
+                push_unique(tid, &mut seen, &mut shortlist);
+            }
+        }
+
+        Self::from_shortlist(full_vocab_size, &shortlist)
+    }
+
+    pub fn coverage_stats(&self, token_ids: &[i32]) -> (usize, usize) {
+        let mut covered = 0usize;
+        let mut valid = 0usize;
+        for &tid in token_ids {
+            if tid >= 0 && (tid as usize) < self.full_vocab_size {
+                valid = valid.saturating_add(1);
+                if self.full_to_active[tid as usize] >= 0 {
+                    covered = covered.saturating_add(1);
+                }
+            }
+        }
+        (covered, valid)
+    }
+
+    pub fn format_shortlist_text(&self, header_comment: Option<&str>) -> String {
+        let mut body = String::with_capacity(self.active_to_full.len().saturating_mul(8).saturating_add(160));
+        if let Some(hdr) = header_comment {
+            let trimmed = hdr.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with('#') {
+                    body.push_str(trimmed);
+                } else {
+                    body.push_str("# ");
+                    body.push_str(trimmed);
+                }
+                body.push('\n');
+            }
+        }
+        for &id in &self.active_to_full {
+            let _ = std::fmt::Write::write_fmt(&mut body, format_args!("{id}\n"));
+        }
+        body
+    }
+
     pub fn build_ranked_from_gguf(
         gguf: &GgufModel,
         full_vocab_size: usize,

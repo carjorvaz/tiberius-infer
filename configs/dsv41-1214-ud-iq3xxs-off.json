@@ -26,19 +26,25 @@
     "TI_DSV41_R4_COLD_STEP_CAP": "${TI_DSV41_R4_COLD_STEP_CAP:-2}",
     "TI_DSV41_VRAM_CAP_MIB": "${TI_DSV41_VRAM_CAP_MIB:-20900}",
     "TI_DSV41_VCACHE_R4_DMA": "${TI_DSV41_VCACHE_R4_DMA:-1}",
+    "TI_DSV41_VCACHE_PIN_HOT_FRAC": "${TI_DSV41_VCACHE_PIN_HOT_FRAC:-0.0}",
     "TI_DSV41_PREFILL_HOT_PROMOTE": "${TI_DSV41_PREFILL_HOT_PROMOTE:-1}",
-    "TI_DSV41_PMEM0_WEIGHT": "${TI_DSV41_PMEM0_WEIGHT:-3.5}"
+    "TI_DSV41_PMEM0_WEIGHT": "${TI_DSV41_PMEM0_WEIGHT:-3.5}",
+    "TI_DSV41_ARENA_EXCL": "${TI_DSV41_ARENA_EXCL:-1}",
+    "TI_DSV41_LAYER_MAJOR_PREFILL": "${TI_DSV41_LAYER_MAJOR_PREFILL:-0}",
+    "TI_DSV41_THERMAL_PACING": "${TI_DSV41_THERMAL_PACING:-1}",
+    "TI_DSV41_CACHE_PRIOR": "${TI_DSV41_CACHE_PRIOR:-auto}",
+    "TI_CPU_SPIN_US": "${TI_CPU_SPIN_US:-2000}"
   },
   "launch_cmd": [
     "ti-server",
     "--gguf", "${TI_DSV41_GGUF:-/optane-pool/models/dsv41-1214-ud-iq3xxs/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf}",
     "--model-id", "deepseek-v4.1-flash",
     "--expert-profile", "${TI_DSV41_EXPERT_PROFILE:-/optane-pool/dsv41-1214-expert-profile.bin}",
-    "--threads", "12",
+    "--threads", "${TI_DSV41_THREADS:-10}",
     "--max-slots", "4",
     "--max-kv-tokens", "36864",
     "--prefill-chunk", "4096",
-    "--prefill-pcie-frac", "0.40",
+    "--prefill-pcie-frac", "${TI_DSV41_PREFILL_PCIE_FRAC:-0.40}",
     "--port", "8080"
   ]
 }

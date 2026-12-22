@@ -166,7 +166,11 @@ pub const MUSE_K_GEMV_Q6_K_Q8_1_MT16: &str = "k_muse_gemv_q6_k_q8_1_mt16";
 pub const MUSE_K_GEMV_F32_F32: &str = "k_muse_gemv_f32_f32";
 
 pub const MUSE_K_GEMV_IQ3_S_Q8_1_M1: &str = "k_muse_gemv_iq3_s_q8_1_m1";
+pub const MUSE_K_GEMV_IQ3_XXS_Q8_1_M1: &str = "k_muse_gemv_iq3_xxs_q8_1_m1";
+pub const MUSE_K_GEMV_Q3_K_Q8_1_M1: &str = "k_muse_gemv_q3_k_q8_1_m1";
 pub const MUSE_K_GEMV_IQ4_XS_Q8_1_M1: &str = "k_muse_gemv_iq4_xs_q8_1_m1";
+pub const MUSE_K_GEMV_Q2_K_Q8_1_M1: &str = "k_muse_gemv_q2_k_q8_1_m1";
+pub const MUSE_K_GEMV_IQ2_S_Q8_1_M1: &str = "k_muse_gemv_iq2_s_q8_1_m1";
 pub const MUSE_K_GEMV_IQ3_S_Q8_1: &str = "k_muse_gemv_iq3_s_q8_1";
 pub const MUSE_K_GEMV_IQ3_S_Q8_1_MT16: &str = "k_muse_gemv_iq3_s_q8_1_mt16";
 pub const MUSE_K_GEMV_IQ3_XXS_Q8_1: &str = "k_muse_gemv_iq3_xxs_q8_1";
@@ -287,24 +291,28 @@ pub const MUSE_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: MUSE_K_GEMV_Q6_K_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q6_K_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_F32_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_S_Q8_1_M1, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_S_Q8_1_M1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_XXS_Q8_1_M1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q3_K_Q8_1_M1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_IQ4_XS_Q8_1_M1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_S_Q8_1, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_S_Q8_1_MT16, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_XXS_Q8_1, static_smem_bytes: 1_024, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_XXS_Q8_1_MT16, static_smem_bytes: 1_024, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q2_K_Q8_1_M1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_S_Q8_1_M1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_S_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_S_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_XXS_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_XXS_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q3_K_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q3_K_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_IQ4_XS_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_IQ4_XS_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q2_K_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q2_K_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_S_Q8_1, static_smem_bytes: 8_192, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_S_Q8_1_MT16, static_smem_bytes: 8_192, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XS_Q8_1, static_smem_bytes: 4_096, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XS_Q8_1_MT16, static_smem_bytes: 4_096, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XXS_Q8_1, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
-    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XXS_Q8_1_MT16, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_S_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_S_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XS_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XS_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XXS_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XXS_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_IQ1_M_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_IQ1_M_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_IQ1_S_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
@@ -535,7 +543,11 @@ pub struct MusePtx {
     pub gemv_q6_k_q8_1_mt16: CudaFunction,
     pub gemv_f32_f32: CudaFunction,
     pub gemv_iq3_s_q8_1_m1: CudaFunction,
+    pub gemv_iq3_xxs_q8_1_m1: CudaFunction,
+    pub gemv_q3_k_q8_1_m1: CudaFunction,
     pub gemv_iq4_xs_q8_1_m1: CudaFunction,
+    pub gemv_q2_k_q8_1_m1: CudaFunction,
+    pub gemv_iq2_s_q8_1_m1: CudaFunction,
     pub gemv_iq3_s_q8_1: CudaFunction,
     pub gemv_iq3_s_q8_1_mt16: CudaFunction,
     pub gemv_iq3_xxs_q8_1: CudaFunction,
@@ -669,7 +681,11 @@ impl MusePtx {
         let gemv_q6_k_q8_1_mt16 = module.function(MUSE_K_GEMV_Q6_K_Q8_1_MT16)?;
         let gemv_f32_f32 = module.function(MUSE_K_GEMV_F32_F32)?;
         let gemv_iq3_s_q8_1_m1 = module.function(MUSE_K_GEMV_IQ3_S_Q8_1_M1)?;
+        let gemv_iq3_xxs_q8_1_m1 = module.function(MUSE_K_GEMV_IQ3_XXS_Q8_1_M1)?;
+        let gemv_q3_k_q8_1_m1 = module.function(MUSE_K_GEMV_Q3_K_Q8_1_M1)?;
         let gemv_iq4_xs_q8_1_m1 = module.function(MUSE_K_GEMV_IQ4_XS_Q8_1_M1)?;
+        let gemv_q2_k_q8_1_m1 = module.function(MUSE_K_GEMV_Q2_K_Q8_1_M1)?;
+        let gemv_iq2_s_q8_1_m1 = module.function(MUSE_K_GEMV_IQ2_S_Q8_1_M1)?;
         let gemv_iq3_s_q8_1 = module.function(MUSE_K_GEMV_IQ3_S_Q8_1)?;
         let gemv_iq3_s_q8_1_mt16 = module.function(MUSE_K_GEMV_IQ3_S_Q8_1_MT16)?;
         let gemv_iq3_xxs_q8_1 = module.function(MUSE_K_GEMV_IQ3_XXS_Q8_1)?;
@@ -796,7 +812,11 @@ impl MusePtx {
             gemv_q6_k_q8_1_mt16,
             gemv_f32_f32,
             gemv_iq3_s_q8_1_m1,
+            gemv_iq3_xxs_q8_1_m1,
+            gemv_q3_k_q8_1_m1,
             gemv_iq4_xs_q8_1_m1,
+            gemv_q2_k_q8_1_m1,
+            gemv_iq2_s_q8_1_m1,
             gemv_iq3_s_q8_1,
             gemv_iq3_s_q8_1_mt16,
             gemv_iq3_xxs_q8_1,
@@ -1576,7 +1596,7 @@ impl MusePtx {
         // SAFETY: Parameter layout matches k_muse_gemv_q4_k_q8_1_mt8 ABI.
         unsafe {
             self.gemv_q4_k_q8_1_mt8
-                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
         }
     }
 
@@ -1616,7 +1636,7 @@ impl MusePtx {
         // SAFETY: Parameter layout matches k_muse_gemv_q4_k_q8_1_mt16 ABI.
         unsafe {
             self.gemv_q4_k_q8_1_mt16
-                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
         }
     }
 
@@ -1882,7 +1902,7 @@ impl MusePtx {
         // SAFETY: Parameter layout matches k_muse_gemv_q4_k_q8_1 ABI.
         unsafe {
             self.gemv_q4_k_q8_1
-                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
         }
     }
 
@@ -1957,6 +1977,7 @@ impl MusePtx {
                 k,
                 32,
                 16,
+                4,
                 "gemv_q4_0_q8_1_mt16",
                 stream,
             );
@@ -1971,6 +1992,7 @@ impl MusePtx {
             k,
             32,
             8,
+            4,
             "gemv_q4_0_q8_1",
             stream,
         )
@@ -2064,6 +2086,7 @@ impl MusePtx {
                 k,
                 32,
                 16,
+                4,
                 "gemv_q4_0_soa_q8_1_mt16",
                 stream,
             )
@@ -2077,6 +2100,7 @@ impl MusePtx {
                 n,
                 k,
                 32,
+                8,
                 8,
                 "gemv_q4_0_soa_q8_1",
                 stream,
@@ -2114,6 +2138,7 @@ impl MusePtx {
                 k,
                 32,
                 16,
+                8,
                 "gemv_q8_0_q8_1_mt16",
                 stream,
             )
@@ -2127,6 +2152,7 @@ impl MusePtx {
                 n,
                 k,
                 32,
+                8,
                 8,
                 "gemv_q8_0_q8_1",
                 stream,
@@ -2187,6 +2213,7 @@ impl MusePtx {
         k: usize,
         k_align: usize,
         m_tile: usize,
+        rows_per_cta: usize,
         label: &str,
         stream: &CudaStream,
     ) -> Result<(), String> {
@@ -2196,7 +2223,7 @@ impl MusePtx {
         if k % k_align != 0 {
             return Err(format!("{label} requires k % {k_align} == 0, got {k}"));
         }
-        let grid_x = div_ceil_u32(n, 8)?;
+        let grid_x = div_ceil_u32(n, rows_per_cta)?;
         let grid_y = div_ceil_u32(m, m_tile)?;
         let mut w_p = w;
         let mut x_p = x_q8;
@@ -2213,7 +2240,7 @@ impl MusePtx {
             &mut k_i as *mut i32 as *mut c_void,
         ];
         // SAFETY: Parameter layout matches 6-arg k_muse_gemv_*_q8_1[_mt16] ABI.
-        unsafe { func.launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params) }
+        unsafe { func.launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2229,6 +2256,7 @@ impl MusePtx {
         k: usize,
         k_align: usize,
         m_tile: usize,
+        rows_per_cta: usize,
         label: &str,
         stream: &CudaStream,
     ) -> Result<(), String> {
@@ -2238,7 +2266,7 @@ impl MusePtx {
         if k % k_align != 0 {
             return Err(format!("{label} requires k % {k_align} == 0, got {k}"));
         }
-        let grid_x = div_ceil_u32(n, 8)?;
+        let grid_x = div_ceil_u32(n, rows_per_cta)?;
         let grid_y = div_ceil_u32(m, m_tile)?;
         let mut w_p = w;
         let mut x_p = x_q8;
@@ -2257,7 +2285,7 @@ impl MusePtx {
             &mut k_i as *mut i32 as *mut c_void,
         ];
         // SAFETY: Parameter layout matches 7-arg k_muse_gemv_iq*_q8_1[_mt16] ABI.
-        unsafe { func.launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params) }
+        unsafe { func.launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2358,6 +2386,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                8,
                 "gemv_q5_k_q8_1_mt16",
                 stream,
             )
@@ -2371,6 +2400,7 @@ impl MusePtx {
                 n,
                 k,
                 256,
+                8,
                 8,
                 "gemv_q5_k_q8_1",
                 stream,
@@ -2399,6 +2429,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                8,
                 "gemv_q6_k_q8_1_mt16",
                 stream,
             )
@@ -2412,6 +2443,7 @@ impl MusePtx {
                 n,
                 k,
                 256,
+                8,
                 8,
                 "gemv_q6_k_q8_1",
                 stream,
@@ -2434,7 +2466,7 @@ impl MusePtx {
         if k % 256 != 0 {
             return Err(format!("gemv_iq3_s_q8_1_m1 requires k % 256 == 0, got {k}"));
         }
-        let grid_x = div_ceil_u32(n, 16)?;
+        let grid_x = div_ceil_u32(n, 4)?;
         let mut w_p = w;
         let mut x_p = x_q8;
         let mut y_p = y;
@@ -2452,7 +2484,81 @@ impl MusePtx {
         // SAFETY: Parameter layout matches k_muse_gemv_iq3_s_q8_1_m1 ABI.
         unsafe {
             self.gemv_iq3_s_q8_1_m1
-                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_iq3_xxs_q8_1_m1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemv_iq3_xxs_q8_1_m1 requires k % 256 == 0, got {k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 4)?;
+        let mut w_p = w;
+        let mut x_p = x_q8;
+        let mut y_p = y;
+        let mut g_p = self.d_iq3xxs_grid.as_device_ptr();
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut g_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gemv_iq3_xxs_q8_1_m1 ABI.
+        unsafe {
+            self.gemv_iq3_xxs_q8_1_m1
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_q3_k_q8_1_m1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("gemv_q3_k_q8_1_m1 requires k % 256 == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 4)?;
+        let mut w_p = w;
+        let mut x_p = x_q8;
+        let mut y_p = y;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gemv_q3_k_q8_1_m1 ABI.
+        unsafe {
+            self.gemv_q3_k_q8_1_m1
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
         }
     }
 
@@ -2471,7 +2577,7 @@ impl MusePtx {
         if k % 256 != 0 {
             return Err(format!("gemv_iq4_xs_q8_1_m1 requires k % 256 == 0, got {k}"));
         }
-        let grid_x = div_ceil_u32(n, 16)?;
+        let grid_x = div_ceil_u32(n, 4)?;
         let mut w_p = w;
         let mut x_p = x_q8;
         let mut y_p = y;
@@ -2487,7 +2593,79 @@ impl MusePtx {
         // SAFETY: Parameter layout matches k_muse_gemv_iq4_xs_q8_1_m1 ABI.
         unsafe {
             self.gemv_iq4_xs_q8_1_m1
-                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_q2_k_q8_1_m1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("gemv_q2_k_q8_1_m1 requires k % 256 == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 4)?;
+        let mut w_p = w;
+        let mut x_p = x_q8;
+        let mut y_p = y;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gemv_q2_k_q8_1_m1 ABI.
+        unsafe {
+            self.gemv_q2_k_q8_1_m1
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_iq2_s_q8_1_m1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("gemv_iq2_s_q8_1_m1 requires k % 256 == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 4)?;
+        let mut w_p = w;
+        let mut x_p = x_q8;
+        let mut y_p = y;
+        let mut g_p = self.d_iq2s_grid.as_device_ptr();
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut g_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gemv_iq2_s_q8_1_m1 ABI.
+        unsafe {
+            self.gemv_iq2_s_q8_1_m1
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
         }
     }
 
@@ -2517,6 +2695,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                4,
                 "gemv_iq3_s_q8_1_mt16",
                 stream,
             )
@@ -2531,6 +2710,7 @@ impl MusePtx {
                 n,
                 k,
                 256,
+                8,
                 8,
                 "gemv_iq3_s_q8_1",
                 stream,
@@ -2548,6 +2728,9 @@ impl MusePtx {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        if m == 1 {
+            return self.gemv_iq3_xxs_q8_1_m1(w, x_q8, y, n, k, stream);
+        }
         let g = self.d_iq3xxs_grid.as_device_ptr();
         if m > 8 {
             self.launch_gemv_grid_7(
@@ -2561,6 +2744,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                8,
                 "gemv_iq3_xxs_q8_1_mt16",
                 stream,
             )
@@ -2575,6 +2759,7 @@ impl MusePtx {
                 n,
                 k,
                 256,
+                8,
                 8,
                 "gemv_iq3_xxs_q8_1",
                 stream,
@@ -2592,6 +2777,9 @@ impl MusePtx {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        if m == 1 {
+            return self.gemv_q3_k_q8_1_m1(w, x_q8, y, n, k, stream);
+        }
         if m > 8 {
             self.launch_gemv_6(
                 &self.gemv_q3_k_q8_1_mt16,
@@ -2603,6 +2791,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                4,
                 "gemv_q3_k_q8_1_mt16",
                 stream,
             )
@@ -2616,6 +2805,7 @@ impl MusePtx {
                 n,
                 k,
                 256,
+                8,
                 8,
                 "gemv_q3_k_q8_1",
                 stream,
@@ -2647,6 +2837,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                8,
                 "gemv_iq4_xs_q8_1_mt16",
                 stream,
             )
@@ -2660,6 +2851,7 @@ impl MusePtx {
                 n,
                 k,
                 256,
+                8,
                 8,
                 "gemv_iq4_xs_q8_1",
                 stream,
@@ -2677,6 +2869,9 @@ impl MusePtx {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        if m == 1 {
+            return self.gemv_q2_k_q8_1_m1(w, x_q8, y, n, k, stream);
+        }
         if m > 8 {
             self.launch_gemv_6(
                 &self.gemv_q2_k_q8_1_mt16,
@@ -2688,6 +2883,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                4,
                 "gemv_q2_k_q8_1_mt16",
                 stream,
             )
@@ -2701,6 +2897,7 @@ impl MusePtx {
                 n,
                 k,
                 256,
+                8,
                 8,
                 "gemv_q2_k_q8_1",
                 stream,
@@ -2718,6 +2915,9 @@ impl MusePtx {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        if m == 1 {
+            return self.gemv_iq2_s_q8_1_m1(w, x_q8, y, n, k, stream);
+        }
         let g = self.d_iq2s_grid.as_device_ptr();
         if m > 8 {
             self.launch_gemv_grid_7(
@@ -2731,6 +2931,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                4,
                 "gemv_iq2_s_q8_1_mt16",
                 stream,
             )
@@ -2745,6 +2946,7 @@ impl MusePtx {
                 n,
                 k,
                 256,
+                8,
                 8,
                 "gemv_iq2_s_q8_1",
                 stream,
@@ -2775,6 +2977,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                4,
                 "gemv_iq2_xs_q8_1_mt16",
                 stream,
             )
@@ -2790,6 +2993,7 @@ impl MusePtx {
                 k,
                 256,
                 8,
+                4,
                 "gemv_iq2_xs_q8_1",
                 stream,
             )
@@ -2819,6 +3023,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                4,
                 "gemv_iq2_xxs_q8_1_mt16",
                 stream,
             )
@@ -2834,6 +3039,7 @@ impl MusePtx {
                 k,
                 256,
                 8,
+                4,
                 "gemv_iq2_xxs_q8_1",
                 stream,
             )
@@ -2863,6 +3069,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                4,
                 "gemv_iq1_m_q8_1_mt16",
                 stream,
             )
@@ -2878,6 +3085,7 @@ impl MusePtx {
                 k,
                 256,
                 8,
+                4,
                 "gemv_iq1_m_q8_1",
                 stream,
             )
@@ -2907,6 +3115,7 @@ impl MusePtx {
                 k,
                 256,
                 16,
+                4,
                 "gemv_iq1_s_q8_1_mt16",
                 stream,
             )
@@ -2922,6 +3131,7 @@ impl MusePtx {
                 k,
                 256,
                 8,
+                4,
                 "gemv_iq1_s_q8_1",
                 stream,
             )
@@ -2949,6 +3159,7 @@ impl MusePtx {
                 k,
                 64,
                 16,
+                4,
                 "gemv_q2_0_q8_1_mt16",
                 stream,
             )
@@ -2963,6 +3174,7 @@ impl MusePtx {
                 k,
                 64,
                 8,
+                4,
                 "gemv_q2_0_q8_1",
                 stream,
             )
@@ -2982,7 +3194,7 @@ impl MusePtx {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        let grid_x = div_ceil_u32(n, 8)?;
+        let grid_x = div_ceil_u32(n, 4)?;
         let grid_y = div_ceil_u32(m, 8)?;
         let mut w_p = w;
         let mut x_p = x;
@@ -3001,7 +3213,7 @@ impl MusePtx {
         // SAFETY: Parameter layout matches k_muse_gemv_f32_f32 ABI.
         unsafe {
             self.gemv_f32_f32
-                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
         }
     }
 

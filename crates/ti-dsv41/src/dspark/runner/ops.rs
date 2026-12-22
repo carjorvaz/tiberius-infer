@@ -536,6 +536,54 @@ impl Dspark1017Runner {
                     }
                 }
             }
+            GgmlType::F16 => {
+                let x_elems = m.saturating_mul(k);
+                let x_bytes = x_elems.saturating_mul(2);
+                if x_bytes > self.grp_x_f16.bytes() {
+                    return Err(format!(
+                        "DSpark matmul_dev F16 input {x_bytes} B > grp_x_f16 {} B",
+                        self.grp_x_f16.bytes()
+                    ));
+                }
+                let mut src_f = x_f32_dev;
+                let mut dst_h = self.grp_x_f16.as_device_ptr();
+                let mut n_i = x_elems as i32;
+                // SAFETY: x_f32_dev holds m * k f32s and grp_x_f16 holds >= x_bytes f16s.
+                unsafe {
+                    self.kernels.f32_to_f16.launch(
+                        (div_ceil((x_elems + 3) / 4, 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut src_f as *mut _ as *mut c_void,
+                            &mut dst_h as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                self.cublas.gemm_strided_batched_f16_in(
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    n,
+                    m,
+                    k,
+                    1.0,
+                    wp,
+                    k,
+                    0,
+                    self.grp_x_f16.as_device_ptr(),
+                    k,
+                    0,
+                    0.0,
+                    yp,
+                    CUDA_R_32F,
+                    n,
+                    0,
+                    1,
+                    &self.stream,
+                )
+            }
             other => Err(format!("DSpark matmul_dev unsupported dtype {other:?}")),
         }
     }
@@ -1633,12 +1681,14 @@ impl Dspark1017Runner {
                     )
                 }
             }
-            GgmlType::Q8_0 => {
+            GgmlType::Q8_0 | GgmlType::BF16 | GgmlType::F16 => {
                 let x_row_f32 = self.cur_f32.as_device_ptr() + (tok_idx * d * 4) as u64;
+                let is_soa = self.draft_output_weight_ty == GgmlType::Q8_0
+                    && self.draft_output_weight_is_soa;
                 self.matmul_dev(
                     wp,
-                    GgmlType::Q8_0,
-                    self.draft_output_weight_is_soa,
+                    self.draft_output_weight_ty,
+                    is_soa,
                     x_row_f32,
                     xq,
                     yp,

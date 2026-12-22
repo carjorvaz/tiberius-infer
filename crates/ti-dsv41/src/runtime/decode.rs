@@ -1,8 +1,10 @@
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ti_cuda::{CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F};
 use ti_format::gguf::GgmlType;
+use ti_moe::dax_throttle::{DaxCachePriorDecision, DaxStepDecision, DaxThrottleMode};
+use ti_moe::thermal::OptaneThermalPoller;
 
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
 use crate::engram::{
@@ -275,7 +277,7 @@ impl Dsv41Runtime {
         self.dequant_weight_f16(wo_a, dst_f16)
     }
 
-    fn dequant_token_embd_rows(
+    pub(super) fn dequant_token_embd_rows(
         model: &ti_format::gguf::GgufModel,
         tok_ty: GgmlType,
         d: usize,
@@ -4746,7 +4748,7 @@ impl Dsv41Runtime {
         Ok(log_sl.to_vec())
     }
 
-    fn finish_head_readout(
+    pub(super) fn finish_head_readout(
         &mut self,
         n_logit_rows: usize,
         readout: Dsv41HeadReadout<'_>,
@@ -5033,6 +5035,20 @@ impl Dsv41Runtime {
         spec_mode: bool,
         readout: Dsv41HeadReadout<'_>,
     ) -> Result<Option<Dsv41HeadOutput>, String> {
+        if tokens.len() > self.max_chunk
+            && self.runtime_cfg.layer_major_prefill
+            && !all_logits
+            && !spec_mode
+        {
+            return self.forward_span_layer_major_readout(
+                kv_slot_idx,
+                tokens,
+                history,
+                start_pos,
+                return_logits,
+                readout,
+            );
+        }
         let nt = tokens.len();
         assert!(nt > 0 && nt <= self.max_chunk);
         assert_eq!(start_pos, self.kv_slot(kv_slot_idx).seq_len);
@@ -5050,6 +5066,7 @@ impl Dsv41Runtime {
             assert!(nt <= DSV41_MAX_SPEC_M);
         }
 
+        self.sync_dax_thermal_before_step();
         let t_step = Instant::now();
         let prev_telem = self.phase_telemetry;
 
@@ -5217,6 +5234,7 @@ impl Dsv41Runtime {
 
         for il in 0..self.cfg.block_count {
             let ratio = self.cfg.compress_ratios[il] as usize;
+            let cp_dec = self.cache_prior_decision_for_layer(il, nt);
 
             if !use_dg && !spec_mode && !debug_stats && !do_gpu_prof && self.can_hoist_prefill_layer(il, nt) {
                 self.run_hoisted_prefill_layer(
@@ -5455,7 +5473,9 @@ impl Dsv41Runtime {
                     let ids_n = sub_m * self.cfg.n_expert_used;
                     let cur_off = sub0 * d;
                     let cur_n = sub_m * d;
-                    // SAFETY: pinned D2H buffers are sized for max_chunk tokens and slices are disjoint per subchunk.
+                    let dl_logits = cp_dec.cache_prior_active && sub0 == 0 && sub_m <= 8;
+                    let logits_n = if dl_logits { sub_m * self.cfg.n_expert } else { 0 };
+                    // SAFETY: pinned D2H buffers are sized for max_chunk tokens (pin_moe_logits for 8 * n_expert f32) and slices are disjoint per subchunk.
                     unsafe {
                         let id_sl = core::slice::from_raw_parts_mut((self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off), ids_n);
                         let w_sl = core::slice::from_raw_parts_mut((self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off), ids_n);
@@ -5463,11 +5483,18 @@ impl Dsv41Runtime {
                         self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
                         self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
                         self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
+                        if dl_logits {
+                            let lg_sl = core::slice::from_raw_parts_mut(
+                                self.pin_moe_logits.as_mut_ptr() as *mut f32,
+                                logits_n,
+                            );
+                            self.moe_logits.download_at_async(0, lg_sl, &self.stream_d2h)?;
+                        }
                     }
                     self.phase_telemetry.pcie_bytes_moved = self
                         .phase_telemetry
                         .pcie_bytes_moved
-                        .saturating_add((ids_n * 8 + cur_n * 4) as u64);
+                        .saturating_add((ids_n * 8 + cur_n * 4 + logits_n * 4) as u64);
                     if do_gpu_prof {
                         if let Some(ref gb) = self.gpu_breakdown {
                             gb.ev_layers[il][5].record(&self.stream)?;
@@ -5537,28 +5564,8 @@ impl Dsv41Runtime {
             }
             self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sync_us);
 
-            let ids_len = nt * self.cfg.n_expert_used;
             let cur_len = nt * d;
-            self.access_eids.clear();
-            self.gpu_hits.clear();
-            self.pcie_misses.clear();
-            for ep in &mut self.exp_pairs {
-                ep.clear();
-            }
-            {
-                // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_ids.
-                let ids_sl = unsafe { pin_slice::<u32>(&self.pin_ids, ids_len) };
-                // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_weights.
-                let wts_sl = unsafe { pin_slice::<f32>(&self.pin_weights, ids_len) };
-                for t in 0..nt {
-                    for k in 0..self.cfg.n_expert_used {
-                        let idx = t * self.cfg.n_expert_used + k;
-                        let eid = ids_sl[idx] as usize;
-                        self.access_eids.push(eid);
-                        self.exp_pairs[eid].push((t, wts_sl[idx]));
-                    }
-                }
-            }
+            self.populate_layer_routing_from_host(il, nt, cp_dec)?;
 
             self.sync_soa_repack_on_main_stream()?;
             let mut n_cpu = 0usize;
@@ -5780,7 +5787,7 @@ impl Dsv41Runtime {
                 self.stream.synchronize()?;
                 let l2: f64 = dbg.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
                 // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_ids for this layer.
-                let ids_sl = unsafe { pin_slice::<u32>(&self.pin_ids, ids_len) };
+                let ids_sl = unsafe { pin_slice::<u32>(&self.pin_ids, nt * self.cfg.n_expert_used) };
                 eprintln!("[debug il={il:2}] top_ids={:?} inpL_l2={l2:.4} head={:?}", &ids_sl[(nt - 1) * 6..nt * 6], &dbg[..4]);
             }
         }
@@ -5830,6 +5837,7 @@ impl Dsv41Runtime {
                 }
             }
             self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
+            self.pace_dax_thermal_after_step();
             return Ok(None);
         }
 
@@ -5865,6 +5873,7 @@ impl Dsv41Runtime {
             .pcie_bytes_moved
             .saturating_add(pcie_bytes as u64);
         self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
+        self.pace_dax_thermal_after_step();
         Ok(Some(out_val))
     }
 
@@ -6083,6 +6092,7 @@ impl Dsv41Runtime {
             sub0 += sub_m;
         }
 
+        self.sync_dax_thermal_before_step();
         let t_step = Instant::now();
         let prev_telem = self.phase_telemetry;
         self.poll_vcache_and_repack()?;
@@ -6216,6 +6226,7 @@ impl Dsv41Runtime {
         let n_sub_ranges = self.decode_scratch.slot_sub_run_ranges.len();
         for il in 0..self.cfg.block_count {
             let ratio = self.cfg.compress_ratios[il] as usize;
+            let cp_dec = self.cache_prior_decision_for_layer(il, nt);
             let mut global_run_idx = 0usize;
             let mut sub0 = 0usize;
             for sub_range_idx in 0..n_sub_ranges {
@@ -6454,7 +6465,9 @@ impl Dsv41Runtime {
                 let ids_n = sub_m * self.cfg.n_expert_used;
                 let cur_off = sub0 * d;
                 let cur_n = sub_m * d;
-                // SAFETY: pinned D2H buffers are sized for max_chunk tokens and slices are disjoint per subchunk.
+                let dl_logits = cp_dec.cache_prior_active && sub0 == 0 && sub_m <= 8;
+                let logits_n = if dl_logits { sub_m * self.cfg.n_expert } else { 0 };
+                // SAFETY: pinned D2H buffers are sized for max_chunk tokens (pin_moe_logits for 8 * n_expert f32) and slices are disjoint per subchunk.
                 unsafe {
                     let id_sl = core::slice::from_raw_parts_mut((self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off), ids_n);
                     let w_sl = core::slice::from_raw_parts_mut((self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off), ids_n);
@@ -6462,11 +6475,18 @@ impl Dsv41Runtime {
                     self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
                     self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
                     self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
+                    if dl_logits {
+                        let lg_sl = core::slice::from_raw_parts_mut(
+                            self.pin_moe_logits.as_mut_ptr() as *mut f32,
+                            logits_n,
+                        );
+                        self.moe_logits.download_at_async(0, lg_sl, &self.stream_d2h)?;
+                    }
                 }
                 self.phase_telemetry.pcie_bytes_moved = self
                     .phase_telemetry
                     .pcie_bytes_moved
-                    .saturating_add((ids_n * 8 + cur_n * 4) as u64);
+                    .saturating_add((ids_n * 8 + cur_n * 4 + logits_n * 4) as u64);
 
                 if !hoist_shexp {
                     self.run_or_capture_shexp(dg_target, nt, il, sub0, sub_m, use_dg, &mut cap)?;
@@ -6521,28 +6541,8 @@ impl Dsv41Runtime {
             }
             self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sync_us);
 
-            let ids_len = nt * self.cfg.n_expert_used;
             let cur_len = nt * d;
-            self.access_eids.clear();
-            self.gpu_hits.clear();
-            self.pcie_misses.clear();
-            for ep in &mut self.exp_pairs {
-                ep.clear();
-            }
-            {
-                // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_ids.
-                let ids_sl = unsafe { pin_slice::<u32>(&self.pin_ids, ids_len) };
-                // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_weights.
-                let wts_sl = unsafe { pin_slice::<f32>(&self.pin_weights, ids_len) };
-                for t in 0..nt {
-                    for k in 0..self.cfg.n_expert_used {
-                        let idx = t * self.cfg.n_expert_used + k;
-                        let eid = ids_sl[idx] as usize;
-                        self.access_eids.push(eid);
-                        self.exp_pairs[eid].push((t, wts_sl[idx]));
-                    }
-                }
-            }
+            self.populate_layer_routing_from_host(il, nt, cp_dec)?;
 
             self.sync_soa_repack_on_main_stream()?;
             let mut n_cpu = 0usize;
@@ -6781,6 +6781,7 @@ impl Dsv41Runtime {
                 .gpu_trunk_us
                 .saturating_add(t_tail.elapsed().as_micros() as u64);
             self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
+            self.pace_dax_thermal_after_step();
             return Ok(match readout {
                 Dsv41HeadReadout::Full => Dsv41HeadOutput::Full(Vec::new()),
                 Dsv41HeadReadout::CompactGreedy { .. } | Dsv41HeadReadout::CompactTopK64 { .. } => {
@@ -6850,10 +6851,231 @@ impl Dsv41Runtime {
             .pcie_bytes_moved
             .saturating_add(pcie_bytes as u64);
         self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
+        self.pace_dax_thermal_after_step();
         Ok(out_val)
     }
 
-    fn run_prefill_hot_promote(&mut self, nt: usize) -> Result<(), String> {
+    #[inline]
+    pub fn cache_prior_decision_for_layer(&self, il: usize, nt: usize) -> DaxCachePriorDecision {
+        self.dax_throttle.cache_prior_decision_for_step(
+            self.deterministic,
+            self.moe.backing_is_dax(),
+            nt > 8,
+            il,
+        )
+    }
+
+    pub fn observe_dax_thermal_epoch(
+        &mut self,
+        optane_temp_c: i32,
+        dax_bytes_read: u64,
+        elapsed_ms: u32,
+        media_all_ok: bool,
+    ) -> DaxStepDecision {
+        self.last_optane_temp_c = optane_temp_c;
+        if !self.moe.backing_is_dax() {
+            return self.dax_throttle.decide_now();
+        }
+        let dt_ms = elapsed_ms.max(1);
+        let mut dec = self
+            .dax_throttle
+            .observe_epoch(dax_bytes_read, dt_ms, optane_temp_c, media_all_ok);
+        dec.pace_delay_us = effective_dsv41_thermal_pace_us(
+            dec.mode,
+            optane_temp_c,
+            dec.window_read_mb_per_s,
+            dec.pace_delay_us,
+        );
+        let next_state = self.dax_throttle.state();
+        let next_cp = self.dax_throttle.cache_prior_decision().cache_prior_active;
+        if next_state != self.last_dax_state || next_cp != self.last_dax_cache_prior_active {
+            eprintln!(
+                "[ti-dsv41] dax_thermal: {:?} -> {:?} (optane={}C, media_ok={}, cache_prior={}, bw={}MB/s, pace_us={})",
+                self.last_dax_state,
+                next_state,
+                optane_temp_c,
+                media_all_ok,
+                next_cp,
+                dec.window_read_mb_per_s,
+                dec.pace_delay_us,
+            );
+            self.last_dax_state = next_state;
+            self.last_dax_cache_prior_active = next_cp;
+        }
+        dec
+    }
+
+    fn sample_poller_and_observe(&mut self, min_elapsed_ms: u64) -> Option<DaxStepDecision> {
+        if self.deterministic || !self.runtime_cfg.thermal_pacing || !self.moe.backing_is_dax() {
+            return None;
+        }
+        let snap = self.thermal_poller.as_ref()?.snapshot();
+        if !snap.live_sensor {
+            return None;
+        }
+        let elapsed_ms = self.last_dax_epoch_at.elapsed().as_millis() as u64;
+        if elapsed_ms < min_elapsed_ms
+            && snap.max_temp_c == self.last_optane_temp_c
+            && snap.media_all_ok
+        {
+            return None;
+        }
+        let total_bytes = self.phase_telemetry.optane_dax_bytes_moved;
+        let delta_bytes = if total_bytes >= self.last_dax_observed_bytes {
+            total_bytes - self.last_dax_observed_bytes
+        } else {
+            total_bytes
+        };
+        self.last_dax_observed_bytes = total_bytes;
+        self.last_dax_epoch_at = Instant::now();
+        let dt_ms = elapsed_ms.clamp(1, u32::MAX as u64) as u32;
+        Some(self.observe_dax_thermal_epoch(
+            snap.max_temp_c,
+            delta_bytes,
+            dt_ms,
+            snap.media_all_ok,
+        ))
+    }
+
+    fn wait_for_thermal_halt_cooldown(&mut self) {
+        if self.thermal_poller.is_none() {
+            return;
+        }
+        for _ in 0..DSV41_MAX_THERMAL_HALT_WAIT_TICKS {
+            std::thread::sleep(Duration::from_millis(DSV41_THERMAL_HALT_SLEEP_MS));
+            let Some(snap) = self
+                .thermal_poller
+                .as_ref()
+                .map(OptaneThermalPoller::snapshot)
+            else {
+                break;
+            };
+            if !snap.live_sensor {
+                break;
+            }
+            let dec = self.observe_dax_thermal_epoch(
+                snap.max_temp_c,
+                0,
+                DSV41_THERMAL_HALT_SLEEP_MS as u32,
+                snap.media_all_ok,
+            );
+            self.last_dax_epoch_at = Instant::now();
+            if dec.mode != DaxThrottleMode::ThermalHalt {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn sync_dax_thermal_before_step(&mut self) {
+        if let Some(dec) = self.sample_poller_and_observe(DSV41_THERMAL_EPOCH_MIN_MS) {
+            if dec.mode == DaxThrottleMode::ThermalHalt {
+                self.wait_for_thermal_halt_cooldown();
+            }
+            return;
+        }
+        if !self.deterministic
+            && self.runtime_cfg.thermal_pacing
+            && self.moe.backing_is_dax()
+            && self.dax_throttle.mode() == DaxThrottleMode::ThermalHalt
+        {
+            self.wait_for_thermal_halt_cooldown();
+        }
+    }
+
+    pub(super) fn pace_dax_thermal_after_step(&mut self) {
+        if let Some(dec) = self.sample_poller_and_observe(DSV41_THERMAL_EPOCH_MIN_MS) {
+            if dec.mode == DaxThrottleMode::ThermalHalt {
+                self.wait_for_thermal_halt_cooldown();
+            } else if dec.pace_delay_us > 0 {
+                std::thread::sleep(Duration::from_micros(u64::from(dec.pace_delay_us)));
+            }
+        }
+    }
+
+    fn populate_layer_routing_from_host(
+        &mut self,
+        il: usize,
+        nt: usize,
+        cp_dec: DaxCachePriorDecision,
+    ) -> Result<(), String> {
+        let ids_len = nt * self.cfg.n_expert_used;
+        self.access_eids.clear();
+        self.gpu_hits.clear();
+        self.pcie_misses.clear();
+        for ep in &mut self.exp_pairs {
+            ep.clear();
+        }
+        if cp_dec.cache_prior_active && nt <= 8 {
+            let n_exp = self.cfg.n_expert;
+            let top_k = self.cfg.n_expert_used;
+            let w_scale = if top_k > 1 {
+                self.cfg.expert_weights_scale
+            } else {
+                1.0
+            };
+            let mut resident_stack = [0u32; 16];
+            let mut resident_heap = Vec::new();
+            let resident_bits: &mut [u32] = if n_exp <= 512 {
+                &mut resident_stack[..((n_exp + 31) >> 5)]
+            } else {
+                resident_heap.resize((n_exp + 31) >> 5, 0u32);
+                &mut resident_heap
+            };
+            for e in 0..n_exp {
+                if self.vcache.is_resident(il, e) || self.moe.lookup_r4_ready(il, e).is_some() {
+                    resident_bits[e >> 5] |= 1u32 << (e & 31);
+                }
+            }
+            let mut ids_buf = [0usize; 32];
+            let mut wts_buf = [0.0f32; 32];
+            let mut ids_heap = Vec::new();
+            let mut wts_heap = Vec::new();
+            let (out_ids, out_wts): (&mut [usize], &mut [f32]) = if top_k <= 32 {
+                (&mut ids_buf[..top_k], &mut wts_buf[..top_k])
+            } else {
+                ids_heap.resize(top_k, 0usize);
+                wts_heap.resize(top_k, 0.0f32);
+                (&mut ids_heap, &mut wts_heap)
+            };
+            let bias = self.host_exp_probs_b.get(il).map(Vec::as_slice);
+            // SAFETY: ev_d2h_done.synchronize() completed DMA of nt * n_exp f32 logits into pin_moe_logits (capacity 8 * n_exp f32, nt <= 8).
+            let logits_sl = unsafe { pin_slice::<f32>(&self.pin_moe_logits, nt * n_exp) };
+            for t in 0..nt {
+                rerank_dsv41_cache_prior_into(
+                    &logits_sl[t * n_exp..(t + 1) * n_exp],
+                    bias,
+                    resident_bits,
+                    top_k,
+                    cp_dec.protected_top_k as usize,
+                    cp_dec.cache_prior_bonus_bps,
+                    w_scale,
+                    out_ids,
+                    out_wts,
+                )?;
+                for k in 0..top_k {
+                    let eid = out_ids[k];
+                    self.access_eids.push(eid);
+                    self.exp_pairs[eid].push((t, out_wts[k]));
+                }
+            }
+            return Ok(());
+        }
+        // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_ids.
+        let ids_sl = unsafe { pin_slice::<u32>(&self.pin_ids, ids_len) };
+        // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_weights.
+        let wts_sl = unsafe { pin_slice::<f32>(&self.pin_weights, ids_len) };
+        for t in 0..nt {
+            for k in 0..self.cfg.n_expert_used {
+                let idx = t * self.cfg.n_expert_used + k;
+                let eid = ids_sl[idx] as usize;
+                self.access_eids.push(eid);
+                self.exp_pairs[eid].push((t, wts_sl[idx]));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_prefill_hot_promote(&mut self, nt: usize) -> Result<(), String> {
         let (max_prom, min_hits) = recommended_prefill_promote_budget(nt);
         let cands = plan_prefill_hot_promotions(
             self.cfg.block_count,
@@ -6886,6 +7108,230 @@ impl Dsv41Runtime {
         self.decode_scratch.promote_per_layer_eids = per_layer_eids;
         res
     }
+}
+
+const DSV41_THERMAL_EPOCH_MIN_MS: u64 = 25;
+const DSV41_THERMAL_HALT_SLEEP_MS: u64 = 250;
+const DSV41_MAX_THERMAL_HALT_WAIT_TICKS: usize = 480;
+const DSV41_MAX_THERMAL_PACE_SLEEP_US: u64 = 250_000;
+pub const DSV41_THERMAL_PACE_ACTIVE_TEMP_C: i32 = 73;
+pub const DSV41_THERMAL_PACE_HARD_TEMP_C: i32 = 76;
+pub const DSV41_THERMAL_PACE_MIN_BW_MB_S: u32 = 300;
+
+#[inline]
+pub const fn effective_dsv41_thermal_pace_us(
+    mode: DaxThrottleMode,
+    optane_temp_c: i32,
+    dax_bw_mb_s: u32,
+    raw_pace_us: u32,
+) -> u32 {
+    if raw_pace_us == 0 {
+        return 0;
+    }
+    let cap = DSV41_MAX_THERMAL_PACE_SLEEP_US as u32;
+    let capped = if raw_pace_us > cap { cap } else { raw_pace_us };
+    match mode {
+        DaxThrottleMode::Nominal => 0,
+        DaxThrottleMode::ThermalHalt => capped,
+        DaxThrottleMode::BandwidthPaced => {
+            if dax_bw_mb_s >= DSV41_THERMAL_PACE_MIN_BW_MB_S {
+                capped
+            } else {
+                0
+            }
+        }
+        DaxThrottleMode::ThermalThrottled => {
+            if optane_temp_c >= DSV41_THERMAL_PACE_HARD_TEMP_C
+                || (optane_temp_c >= DSV41_THERMAL_PACE_ACTIVE_TEMP_C
+                    && dax_bw_mb_s >= DSV41_THERMAL_PACE_MIN_BW_MB_S)
+            {
+                capped
+            } else {
+                0
+            }
+        }
+    }
+}
+
+#[inline]
+fn dsv41_router_is_better(a_score: f32, a_id: usize, b_score: f32, b_id: usize) -> bool {
+    a_score > b_score || (a_score == b_score && a_id < b_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rerank_dsv41_cache_prior_into(
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    resident_bits: &[u32],
+    top_k: usize,
+    protected_k: usize,
+    bonus_bps: u16,
+    w_scale: f32,
+    out_ids: &mut [usize],
+    out_weights: &mut [f32],
+) -> Result<(), String> {
+    let n = logits.len();
+    if n == 0 || top_k == 0 || top_k > n {
+        return Err(format!(
+            "rerank_dsv41_cache_prior invalid dims: n_expert={n} top_k={top_k}"
+        ));
+    }
+    if out_ids.len() < top_k || out_weights.len() < top_k {
+        return Err(format!(
+            "rerank_dsv41_cache_prior output slice too small: ids={} weights={} top_k={top_k}",
+            out_ids.len(),
+            out_weights.len()
+        ));
+    }
+    if let Some(b) = bias {
+        if b.len() != n {
+            return Err(format!(
+                "rerank_dsv41_cache_prior bias len {} != n_expert {n}",
+                b.len()
+            ));
+        }
+    }
+    if bonus_bps < 10_000 {
+        return Err(format!(
+            "rerank_dsv41_cache_prior bonus_bps {bonus_bps} must be >= 10000"
+        ));
+    }
+    if !w_scale.is_finite() {
+        return Err(format!(
+            "rerank_dsv41_cache_prior non-finite w_scale {w_scale}"
+        ));
+    }
+
+    let mut probs_stack = [0.0f32; 512];
+    let mut sel_stack = [0.0f32; 512];
+    let mut chosen_stack = [false; 512];
+    let mut probs_heap = Vec::new();
+    let mut sel_heap = Vec::new();
+    let mut chosen_heap = Vec::new();
+    let (probs, base_sel, chosen): (&mut [f32], &mut [f32], &mut [bool]) = if n <= 512 {
+        (
+            &mut probs_stack[..n],
+            &mut sel_stack[..n],
+            &mut chosen_stack[..n],
+        )
+    } else {
+        probs_heap.resize(n, 0.0f32);
+        sel_heap.resize(n, 0.0f32);
+        chosen_heap.resize(n, false);
+        (&mut probs_heap, &mut sel_heap, &mut chosen_heap)
+    };
+
+    for e in 0..n {
+        let lv = logits[e];
+        if !lv.is_finite() {
+            return Err(format!(
+                "rerank_dsv41_cache_prior non-finite logit at expert {e}"
+            ));
+        }
+        let sp = if lv > 20.0f32 { lv } else { lv.exp().ln_1p() };
+        let pr = sp.sqrt();
+        let b = match bias {
+            Some(bs) => {
+                let bv = bs[e];
+                if !bv.is_finite() {
+                    return Err(format!(
+                        "rerank_dsv41_cache_prior non-finite bias at expert {e}"
+                    ));
+                }
+                bv
+            }
+            None => 0.0f32,
+        };
+        probs[e] = pr;
+        base_sel[e] = pr + b;
+    }
+
+    let eff_protected = protected_k.min(top_k);
+    for slot in 0..eff_protected {
+        let mut best_id = usize::MAX;
+        let mut best_score = f32::NEG_INFINITY;
+        for e in 0..n {
+            if chosen[e] {
+                continue;
+            }
+            if best_id == usize::MAX
+                || dsv41_router_is_better(base_sel[e], e, best_score, best_id)
+            {
+                best_id = e;
+                best_score = base_sel[e];
+            }
+        }
+        if best_id == usize::MAX {
+            return Err("rerank_dsv41_cache_prior protected selection failed".to_string());
+        }
+        chosen[best_id] = true;
+        out_ids[slot] = best_id;
+    }
+
+    let mult = (bonus_bps as f32) / 10_000.0f32;
+    let apply_bonus = bonus_bps > 10_000;
+    for slot in eff_protected..top_k {
+        let mut best_id = usize::MAX;
+        let mut best_score = f32::NEG_INFINITY;
+        for e in 0..n {
+            if chosen[e] {
+                continue;
+            }
+            let word = resident_bits.get(e >> 5).copied().unwrap_or(0);
+            let is_resident = (word & (1u32 << (e & 31))) != 0;
+            let score = if apply_bonus && is_resident {
+                let b = bias.map_or(0.0f32, |bs| bs[e]);
+                mult * probs[e] + b
+            } else {
+                base_sel[e]
+            };
+            if best_id == usize::MAX || dsv41_router_is_better(score, e, best_score, best_id) {
+                best_id = e;
+                best_score = score;
+            }
+        }
+        if best_id == usize::MAX {
+            return Err("rerank_dsv41_cache_prior rerank selection failed".to_string());
+        }
+        chosen[best_id] = true;
+        out_ids[slot] = best_id;
+    }
+
+    let mut w_sum = 0.0f32;
+    for &eid in &out_ids[..top_k] {
+        w_sum += probs[eid];
+    }
+    let denom = w_sum + 1e-20f32;
+    for k in 0..top_k {
+        out_weights[k] = (probs[out_ids[k]] / denom) * w_scale;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rerank_dsv41_cache_prior(
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    resident_bits: &[u32],
+    top_k: usize,
+    protected_k: usize,
+    bonus_bps: u16,
+    w_scale: f32,
+) -> Result<(Vec<usize>, Vec<f32>), String> {
+    let mut ids = vec![0usize; top_k];
+    let mut weights = vec![0.0f32; top_k];
+    rerank_dsv41_cache_prior_into(
+        logits,
+        bias,
+        resident_bits,
+        top_k,
+        protected_k,
+        bonus_bps,
+        w_scale,
+        &mut ids,
+        &mut weights,
+    )?;
+    Ok((ids, weights))
 }
 
 #[inline]

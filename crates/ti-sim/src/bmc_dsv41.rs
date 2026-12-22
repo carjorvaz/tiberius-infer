@@ -1,5 +1,9 @@
 use std::collections::{BTreeSet, VecDeque};
 
+use ti_dsv41::config::{
+    Dsv41CachePriorMode, Dsv41RuntimeConfig, DEFAULT_PREFILL_SPAN_TOKENS, MAX_PREFILL_SPAN_TOKENS,
+    MIN_PREFILL_SPAN_TOKENS,
+};
 use ti_dsv41::dspark::{
     CascadeDecision, DsparkConfidenceScheduler, HybridDraftCascade, LiveVerifyCostTracker,
     PrunedDraftVocab, TargetEntropyGate, DSPARK_BLOCK_SIZE,
@@ -8,10 +12,30 @@ use ti_dsv41::kv::{
     compute_dsv41_safe_prefix_reuse, estimate_dsv41_kv_snapshot_bytes, Dsv41PrefixCacheIndex,
     Dsv41PrefixCommitDecision, DSV41_MAX_SPEC_M,
 };
+use ti_dsv41::runtime::{
+    cpu_combine_and_hc_post_inplace, cpu_hc_post_inplace, parse_mem_available_mib,
+    plan_gpu_row_slabs, plan_layer_major_prefill_spans, split_cpu_moe_waves, LayerMajorSpan,
+};
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel, SUFFIX_MAX_K};
 use ti_dsv41::vcache::{
     align_page_range, plan_prefill_hot_promotions, recommended_prefill_promote_budget,
     PinnedHostDmaRegistry, PrefillPromoteCandidate,
+};
+use ti_moe::thermal::{
+    parse_ndctl_list_dh_json as moe_parse_ndctl_list_dh_json,
+    parse_optane_temp_millic as moe_parse_optane_temp_millic,
+    parse_sysfs_optane_entries as moe_parse_sysfs_optane_entries,
+    parse_thermal_poll_interval_ms as moe_parse_thermal_poll_interval_ms,
+    parse_thermal_poll_interval_ms_for as moe_parse_thermal_poll_interval_ms_for,
+    OptaneThermalSample as MoeOptaneThermalSample,
+    DEFAULT_THERMAL_POLL_INTERVAL_MS as MOE_DEFAULT_THERMAL_POLL_MS,
+    MAX_THERMAL_POLL_INTERVAL_MS as MOE_MAX_THERMAL_POLL_MS,
+    MIN_THERMAL_POLL_INTERVAL_MS as MOE_MIN_THERMAL_POLL_MS,
+};
+use ti_nemochonk::thermal::{
+    parse_ndctl_list_dh_json as nc_parse_ndctl_list_dh_json,
+    parse_sysfs_optane_entries as nc_parse_sysfs_optane_entries,
+    parse_thermal_poll_interval_ms as nc_parse_thermal_poll_interval_ms,
 };
 
 use crate::bmc_dst::BmcStats;
@@ -1380,6 +1404,754 @@ fn run_bmc_dsv41_prefix_cache_index() -> Result<BmcStats, SimFailure> {
     })
 }
 
+fn run_bmc_wave_a7_corpus_shortlist_and_thermal_config() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_dsv41_wave_a7_corpus_shortlist_thermal_config";
+    let mut transitions = 0u64;
+    let mut checks = 0u64;
+
+    let tokens: Vec<String> = vec![
+        "unused_0".to_string(),
+        "<|ctrl|>".to_string(),
+        "<0x41>".to_string(),
+        "x".to_string(),
+        "<think>".to_string(),
+        "</think>".to_string(),
+        "<\u{FF5C}eos\u{FF5C}>".to_string(),
+        "\u{0120}".to_string(),
+        "rare_low".to_string(),
+        "freq_tie_late_merge".to_string(),
+        "freq_tie_early_merge".to_string(),
+        "freq_top".to_string(),
+        "zero_b".to_string(),
+        "zero_a".to_string(),
+        "pinned_tail".to_string(),
+        "byte_tok".to_string(),
+    ];
+    let token_types: [i32; 16] = [1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 6];
+    let merges: Vec<String> = vec![
+        "freq_tie_early _merge".to_string(),
+        "freq_tie_late _merge".to_string(),
+    ];
+    let counts: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 5, 100, 100, 500, 0, 0, 0, 0];
+
+    let bad_empty = PrunedDraftVocab::build_from_corpus_counts(&[], &[], None, &[], &[], 4).is_err();
+    let bad_zero = PrunedDraftVocab::build_from_corpus_counts(&tokens, &merges, Some(&token_types), &[], &counts, 0).is_err();
+    let bad_len = PrunedDraftVocab::build_from_corpus_counts(&tokens, &merges, Some(&token_types), &[], &counts[..8], 8).is_err();
+    transitions += 3;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        bad_empty && bad_zero && bad_len,
+        "PrunedDraftVocab::build_from_corpus_counts rejects empty vocab, zero target_size, and mismatched corpus_counts len",
+        || format!("flags=({bad_empty},{bad_zero},{bad_len})"),
+    )?;
+    checks += 1;
+
+    let pv = PrunedDraftVocab::build_from_corpus_counts(
+        &tokens,
+        &merges,
+        Some(&token_types),
+        &[14],
+        &counts,
+        13,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, 4, "build_from_corpus_counts", e))?;
+    let ids = pv.shortlist_ids();
+    let exp_prefix: [u32; 13] = [14, 1, 15, 2, 3, 4, 5, 6, 7, 11, 10, 9, 8];
+    let txt_no_hash = pv.format_shortlist_text(Some("wave a7 corpus shortlist"));
+    let txt_with_hash = pv.format_shortlist_text(Some("# already hashed"));
+    let rt1 = PrunedDraftVocab::parse_shortlist_text(&txt_no_hash, tokens.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 5, "parse rt1", e))?;
+    let rt2 = PrunedDraftVocab::parse_shortlist_text(&txt_with_hash, tokens.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 6, "parse rt2", e))?;
+    let cov = pv.coverage_stats(&[-1, 0, 11, 10, 14, 15, 99, 12]);
+    transitions += 3;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        ids == exp_prefix
+            && rt1.shortlist_ids() == ids
+            && rt2.shortlist_ids() == ids
+            && txt_no_hash.starts_with("# wave a7 corpus shortlist\n")
+            && txt_with_hash.starts_with("# already hashed\n")
+            && cov == (4, 6),
+        "build_from_corpus_counts enforces pinned -> CONTROL/BYTE -> core -> (count DESC, merge_rank ASC, id ASC), exact format/parse round-trip, and coverage_stats",
+        || format!("ids={ids:?} exp={exp_prefix:?} cov={cov:?}"),
+    )?;
+    checks += 1;
+
+    let pv_ties = PrunedDraftVocab::build_from_corpus_counts(
+        &tokens,
+        &[],
+        Some(&token_types),
+        &[14],
+        &counts,
+        14,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, 7, "build_from_corpus_counts ties", e))?;
+    let tie_ids = pv_ties.shortlist_ids();
+    let pos9 = tie_ids.iter().position(|&id| id == 9);
+    let pos10 = tie_ids.iter().position(|&id| id == 10);
+    let pos0 = tie_ids.iter().position(|&id| id == 0);
+    transitions += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        pos9.is_some() && pos10.is_some() && pos9 < pos10 && pos0 == Some(13),
+        "without merges equal corpus counts tie-break strictly by ascending token ID",
+        || format!("tie_ids={tie_ids:?}"),
+    )?;
+    checks += 1;
+
+    let ndctl_ok_json = br#"[{"dev":"nmem0","health":{"health_state":"ok","temperature_celsius":64.0,"controller_temperature_celsius":80.0}},{"dev":"nmem1","health":{"health_state":"ok","temperature_celsius":71.0,"controller_temperature_celsius":85.0}}]"#;
+    let ndctl_fault_json = br#"[{"dev":"nmem0","health":{"health_state":"fatal","temperature_celsius":62.0}}]"#;
+    let deep_json = format!("{}1{}", "[".repeat(40), "]".repeat(40));
+    let moe_ok = moe_parse_ndctl_list_dh_json(ndctl_ok_json);
+    let nc_ok = nc_parse_ndctl_list_dh_json(ndctl_ok_json);
+    let moe_fault = moe_parse_ndctl_list_dh_json(ndctl_fault_json);
+    let sys_entries = [
+        ("nmem0", Some("active"), Some("none"), Some("66000")),
+        ("nmem1", Some("active"), Some("none"), Some("72000")),
+        ("nmem2", Some("disabled"), Some("smart_event"), Some("99000")),
+    ];
+    let sys_moe = moe_parse_sysfs_optane_entries(&sys_entries);
+    let sys_nc = nc_parse_sysfs_optane_entries(&sys_entries);
+    let thermal_ok = moe_ok
+        == Some(MoeOptaneThermalSample {
+            max_temp_c: 71,
+            dimm_count: 2,
+            media_all_ok: true,
+            live_sensor: true,
+        })
+        && nc_ok == moe_ok
+        && moe_fault.is_some_and(|s| s.max_temp_c == 62 && !s.media_all_ok && s.dimm_count == 1)
+        && moe_parse_ndctl_list_dh_json(deep_json.as_bytes()).is_none()
+        && moe_parse_ndctl_list_dh_json(b"{malformed").is_none()
+        && sys_moe
+            == Some(MoeOptaneThermalSample {
+                max_temp_c: 72,
+                dimm_count: 2,
+                media_all_ok: true,
+                live_sensor: true,
+            })
+        && sys_nc == sys_moe
+        && moe_parse_optane_temp_millic("72000") == Some(72)
+        && moe_parse_optane_temp_millic("68") == Some(68)
+        && moe_parse_optane_temp_millic("200000").is_none()
+        && moe_parse_thermal_poll_interval_ms(None) == Ok(MOE_DEFAULT_THERMAL_POLL_MS)
+        && nc_parse_thermal_poll_interval_ms(None) == Ok(MOE_DEFAULT_THERMAL_POLL_MS)
+        && moe_parse_thermal_poll_interval_ms_for("TI_DSV41_THERMAL_POLL_MS", Some("250"))
+            == Ok(MOE_MIN_THERMAL_POLL_MS)
+        && moe_parse_thermal_poll_interval_ms_for("TI_DSV41_THERMAL_POLL_MS", Some("30000"))
+            == Ok(MOE_MAX_THERMAL_POLL_MS)
+        && moe_parse_thermal_poll_interval_ms_for("TI_DSV41_THERMAL_POLL_MS", Some("249")).is_err()
+        && moe_parse_thermal_poll_interval_ms_for("TI_DSV41_THERMAL_POLL_MS", Some("30001")).is_err();
+    transitions += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        thermal_ok,
+        "hoisted ti_moe::thermal parsers and ti_nemochonk::thermal re-export shim agree bit-exact and reject malformed/deep JSON and OOB poll intervals",
+        || format!("moe_ok={moe_ok:?} sys_moe={sys_moe:?}"),
+    )?;
+    checks += 1;
+
+    let cp_modes = [
+        ("auto", Dsv41CachePriorMode::Auto, "auto", true, false),
+        ("off", Dsv41CachePriorMode::Off, "off", false, false),
+        ("0", Dsv41CachePriorMode::Off, "off", false, false),
+        ("2/2", Dsv41CachePriorMode::Force2Of2, "2/2", true, true),
+        ("force", Dsv41CachePriorMode::Force2Of2, "2/2", true, true),
+    ];
+    for &(raw, exp_mode, exp_str, exp_en, exp_force) in &cp_modes {
+        transitions += 1;
+        let parsed = Dsv41CachePriorMode::parse(raw)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions, "parse cache_prior", e))?;
+        let dcfg = parsed.to_dax_cache_prior_config();
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            transitions,
+            parsed == exp_mode
+                && parsed.as_str() == exp_str
+                && dcfg.enabled == exp_en
+                && dcfg.force_active == exp_force,
+            "Dsv41CachePriorMode parses valid tokens and maps to DaxCachePriorConfig",
+            || format!("raw={raw} parsed={parsed:?} dcfg={dcfg:?}"),
+        )?;
+        checks += 1;
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions + 1,
+        Dsv41CachePriorMode::parse("invalid").is_err(),
+        "Dsv41CachePriorMode rejects malformed values",
+        || "expected Err".to_string(),
+    )?;
+    checks += 1;
+
+    let def = Dsv41RuntimeConfig::default();
+    let cfg_a7 = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_ARENA_EXCL" => Some("0".to_string()),
+        "TI_DSV41_LAYER_MAJOR_PREFILL" => Some("1".to_string()),
+        "TI_DSV41_PREFILL_SPAN_TOKENS" => Some("8192".to_string()),
+        "TI_DSV41_THERMAL_PACING" => Some("0".to_string()),
+        "TI_DSV41_THERMAL_POLL_MS" => Some("1000".to_string()),
+        "TI_DSV41_CACHE_PRIOR" => Some("2/2".to_string()),
+        "TI_DSV41_VCACHE_PIN_HOT_FRAC" => Some("1.0".to_string()),
+        "TI_DSV41_VCACHE_MAX_SWAPS" => Some("0".to_string()),
+        "TI_DSV41_ENGRAM_GGUF" => Some("/optane-pool/engram-q8.gguf".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, 20, "parse a7 cfg", e))?;
+    let cfg_det = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DETERMINISTIC" => Some("1".to_string()),
+        "TI_DSV41_CACHE_PRIOR" => Some("2/2".to_string()),
+        "TI_DSV41_PREFILL_SPAN_TOKENS" => Some("auto".to_string()),
+        "TI_DSV41_ENGRAM_GGUF" => Some("   ".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, 21, "parse a7 det", e))?;
+    let bad_span_lo = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_PREFILL_SPAN_TOKENS").then(|| "2048".to_string())
+    })
+    .is_err();
+    let bad_span_hi = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_PREFILL_SPAN_TOKENS").then(|| "65536".to_string())
+    })
+    .is_err();
+    let bad_poll = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_THERMAL_POLL_MS").then(|| "100".to_string())
+    })
+    .is_err();
+    let bad_pin = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_VCACHE_PIN_HOT_FRAC").then(|| "1.05".to_string())
+    })
+    .is_err();
+    let bad_swaps = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_VCACHE_MAX_SWAPS").then(|| "7".to_string())
+    })
+    .is_err();
+    transitions += 5;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        def.arena_excl
+            && def.effective_arena_excl(true)
+            && !def.effective_arena_excl(false)
+            && !def.layer_major_prefill
+            && def.prefill_span_tokens.is_none()
+            && def.effective_prefill_span_tokens(8_192) == DEFAULT_PREFILL_SPAN_TOKENS
+            && def.effective_prefill_span_tokens(4_096) == 8_192
+            && def.effective_prefill_span_tokens(2_048) == MIN_PREFILL_SPAN_TOKENS
+            && MAX_PREFILL_SPAN_TOKENS == 32_768
+            && def.thermal_pacing
+            && def.thermal_poll_ms == MOE_DEFAULT_THERMAL_POLL_MS
+            && def.cache_prior == Dsv41CachePriorMode::Auto
+            && def.effective_cache_prior_config().enabled
+            && def.engram_gguf.is_none()
+            && !cfg_a7.arena_excl
+            && !cfg_a7.effective_arena_excl(true)
+            && cfg_a7.layer_major_prefill
+            && cfg_a7.effective_prefill_span_tokens(1_024) == 8_192
+            && !cfg_a7.thermal_pacing
+            && cfg_a7.thermal_poll_ms == 1_000
+            && cfg_a7.effective_cache_prior_config().force_active
+            && (cfg_a7.vcache_pin_hot_frac - 1.0).abs() < 1e-6
+            && cfg_a7.vcache_max_swaps == 0
+            && cfg_a7.engram_gguf.as_deref() == Some(std::path::Path::new("/optane-pool/engram-q8.gguf"))
+            && !cfg_det.effective_cache_prior_config().enabled
+            && cfg_det.prefill_span_tokens.is_none()
+            && cfg_det.engram_gguf.is_none()
+            && bad_span_lo
+            && bad_span_hi
+            && bad_poll
+            && bad_pin
+            && bad_swaps,
+        "Wave A7 Dsv41RuntimeConfig enforces ARENA_EXCL, layer-major span auto-sizing, thermal pacing/poll, CachePrior deterministic disable, pin_hot_frac 0..=1, and max_swaps 0..=6",
+        || format!("def={def:?} cfg_a7={cfg_a7:?}"),
+    )?;
+    checks += 1;
+
+    Ok(BmcStats {
+        states_explored: 24,
+        transitions_checked: transitions,
+        checks_passed: checks,
+    })
+}
+
+fn oracle_hc_post_f64(
+    cur: &[f32],
+    residual: &[f32],
+    post: &[f32],
+    comb: &[f32],
+    nt: usize,
+    hc: usize,
+    dim: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0f64; nt * hc * dim];
+    for t in 0..nt {
+        let cur_r = &cur[t * dim..(t + 1) * dim];
+        let res_r = &residual[t * hc * dim..(t + 1) * hc * dim];
+        let p_r = &post[t * hc..(t + 1) * hc];
+        let c_r = &comb[t * hc * hc..(t + 1) * hc * hc];
+        let o_r = &mut out[t * hc * dim..(t + 1) * hc * dim];
+        for j in 0..dim {
+            let cv = cur_r[j] as f64;
+            for dst in 0..hc {
+                let mut acc = (p_r[dst] as f64) * cv;
+                for src in 0..hc {
+                    acc += (c_r[src * hc + dst] as f64) * (res_r[src * dim + j] as f64);
+                }
+                o_r[dst * dim + j] = acc;
+            }
+        }
+    }
+    out
+}
+
+fn run_bmc_wave_a7_layer_major_prefill() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_dsv41_wave_a7_layer_major_prefill";
+    let mut transitions = 0u64;
+    let mut checks = 0u64;
+
+    let empty_spans = plan_layer_major_prefill_spans(0, 4_096, 16_384);
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        0,
+        empty_spans.is_empty(),
+        "plan_layer_major_prefill_spans(0, ..) returns empty",
+        || format!("spans={empty_spans:?}"),
+    )?;
+    checks += 1;
+
+    for &total in &[1usize, 1_024, 4_096, 4_097, 8_192, 16_384, 32_000, 32_768] {
+        for &max_chunk in &[1_024usize, 4_096] {
+            for &span_tok in &[2_048usize, 4_096, 8_192, 16_384] {
+                transitions += 1;
+                let spans: Vec<LayerMajorSpan> =
+                    plan_layer_major_prefill_spans(total, max_chunk, span_tok);
+                let eff_cap = span_tok.max(max_chunk);
+                let mut cursor = 0usize;
+                let mut ok = !spans.is_empty();
+                for sp in &spans {
+                    if sp.offset != cursor
+                        || sp.len == 0
+                        || sp.len > eff_cap
+                        || sp.n_chunks != sp.len.div_ceil(max_chunk)
+                    {
+                        ok = false;
+                    }
+                    cursor += sp.len;
+                }
+                let exact_32k = total != 32_000
+                    || max_chunk != 4_096
+                    || span_tok != 16_384
+                    || (spans.len() == 2
+                        && spans[0].offset == 0
+                        && spans[0].len == 16_384
+                        && spans[0].n_chunks == 4
+                        && spans[1].offset == 16_384
+                        && spans[1].len == 15_616
+                        && spans[1].n_chunks == 4);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    transitions,
+                    ok && cursor == total && exact_32k,
+                    "plan_layer_major_prefill_spans partitions 0..total contiguously with exact chunk counts (32K -> 2x16K spans)",
+                    || format!("total={total} mc={max_chunk} st={span_tok} spans={spans:?}"),
+                )?;
+                checks += 1;
+            }
+        }
+    }
+
+    let mem_ok = parse_mem_available_mib("MemTotal:       160000000 kB\nMemAvailable:   10485760 kB\n")
+        == Some(10_240)
+        && parse_mem_available_mib("MemTotal: 1000 kB\n").is_none()
+        && parse_mem_available_mib("MemAvailable: bad kB\n").is_none();
+    let slabs_empty = plan_gpu_row_slabs(&[1024, 2048], 0);
+    let slabs_ok = plan_gpu_row_slabs(&[0, 100, 0, 250, 500], 300);
+    let slabs_short = plan_gpu_row_slabs(&[50, 60], 200);
+    let waves_empty = split_cpu_moe_waves(&[], 16);
+    let waves_ok = split_cpu_moe_waves(&[5, 6, 7, 20, 4, 8, 4], 16);
+    transitions += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        mem_ok
+            && slabs_empty.is_empty()
+            && slabs_ok == vec![(1, 0, 100), (3, 100, 200)]
+            && slabs_short == vec![(0, 0, 50), (1, 50, 60)]
+            && waves_empty.is_empty()
+            && waves_ok == vec![(0, 2), (2, 3), (3, 4), (4, 7)],
+        "parse_mem_available_mib, plan_gpu_row_slabs, and split_cpu_moe_waves enforce exact partition and cap invariants",
+        || format!("mem={mem_ok} slabs={slabs_ok:?} short={slabs_short:?} waves={waves_ok:?}"),
+    )?;
+    checks += 1;
+
+    for &hc in &[3usize, 4] {
+        let nt = 12usize;
+        let dim = 8usize;
+        let shexp: Vec<f32> = (0..nt * dim)
+            .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.07)
+            .collect();
+        let gpu_moe: Vec<f32> = (0..nt * dim)
+            .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let cpu_moe: Vec<f32> = (0..nt * dim)
+            .map(|i| (((i * 11 + 5) % 19) as f32 - 9.0) * 0.06)
+            .collect();
+        let post: Vec<f32> = (0..nt * hc)
+            .map(|i| 0.25 + ((i % 7) as f32) * 0.1)
+            .collect();
+        let comb: Vec<f32> = (0..nt * hc * hc)
+            .map(|i| 0.1 + ((i % 5) as f32) * 0.08)
+            .collect();
+        let res_init: Vec<f32> = (0..nt * hc * dim)
+            .map(|i| (((i * 19 + 1) % 31) as f32 - 15.0) * 0.04)
+            .collect();
+
+        let mut res_hc = res_init.clone();
+        cpu_hc_post_inplace(&shexp, &mut res_hc, &post, &comb, nt, hc, dim, None);
+        let ref_hc = oracle_hc_post_f64(&shexp, &res_init, &post, &comb, nt, hc, dim);
+        let err_hc = res_hc
+            .iter()
+            .zip(ref_hc.iter())
+            .map(|(&g, &e)| ((g as f64) - e).abs())
+            .fold(0.0f64, f64::max);
+        transitions += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            transitions,
+            err_hc <= 1e-6,
+            "cpu_hc_post_inplace matches independent pure-f64 oracle across hc=3 and hc=4",
+            || format!("hc={hc} err={err_hc:.3e}"),
+        )?;
+        checks += 1;
+
+        for &use_gpu in &[false, true] {
+            for &use_cpu in &[false, true] {
+                transitions += 1;
+                let mut cur_sum = shexp.clone();
+                if use_gpu {
+                    for i in 0..cur_sum.len() {
+                        cur_sum[i] += gpu_moe[i];
+                    }
+                }
+                if use_cpu {
+                    for i in 0..cur_sum.len() {
+                        cur_sum[i] += cpu_moe[i];
+                    }
+                }
+                let ref_comb = oracle_hc_post_f64(&cur_sum, &res_init, &post, &comb, nt, hc, dim);
+
+                let mut res_span = res_init.clone();
+                cpu_combine_and_hc_post_inplace(
+                    &shexp,
+                    use_gpu.then_some(gpu_moe.as_slice()),
+                    use_cpu.then_some(cpu_moe.as_slice()),
+                    &mut res_span,
+                    &post,
+                    &comb,
+                    nt,
+                    hc,
+                    dim,
+                    None,
+                );
+
+                let mut res_chunked = res_init.clone();
+                let split = 5usize;
+                cpu_combine_and_hc_post_inplace(
+                    &shexp[..split * dim],
+                    use_gpu.then_some(&gpu_moe[..split * dim]),
+                    use_cpu.then_some(&cpu_moe[..split * dim]),
+                    &mut res_chunked[..split * hc * dim],
+                    &post[..split * hc],
+                    &comb[..split * hc * hc],
+                    split,
+                    hc,
+                    dim,
+                    None,
+                );
+                cpu_combine_and_hc_post_inplace(
+                    &shexp[split * dim..],
+                    use_gpu.then_some(&gpu_moe[split * dim..]),
+                    use_cpu.then_some(&cpu_moe[split * dim..]),
+                    &mut res_chunked[split * hc * dim..],
+                    &post[split * hc..],
+                    &comb[split * hc * hc..],
+                    nt - split,
+                    hc,
+                    dim,
+                    None,
+                );
+
+                let span_eq_chunk = res_span
+                    .iter()
+                    .zip(res_chunked.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                let max_err = res_span
+                    .iter()
+                    .zip(ref_comb.iter())
+                    .map(|(&g, &e)| ((g as f64) - e).abs())
+                    .fold(0.0f64, f64::max);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    transitions,
+                    span_eq_chunk && max_err <= 1e-5,
+                    "layer-major full-span cpu_combine_and_hc_post_inplace is bit-exact with split chunk-major and matches pure-f64 oracle",
+                    || format!("hc={hc} gpu={use_gpu} cpu={use_cpu} eq={span_eq_chunk} err={max_err:.3e}"),
+                )?;
+                checks += 1;
+            }
+        }
+    }
+
+    Ok(BmcStats {
+        states_explored: transitions,
+        transitions_checked: transitions,
+        checks_passed: checks,
+    })
+}
+
+#[cfg(miri)]
+fn run_bmc_wave_a7_extra_engram_shards() -> Result<BmcStats, SimFailure> {
+    Ok(BmcStats::default())
+}
+
+#[cfg(not(miri))]
+fn run_bmc_wave_a7_extra_engram_shards() -> Result<BmcStats, SimFailure> {
+    use std::io::{Read, Seek, SeekFrom};
+    use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
+    use crate::harness::TempDirGuard;
+
+    let scenario = "bmc_dsv41_wave_a7_extra_engram_shards";
+    let mut transitions = 0u64;
+    let mut checks = 0u64;
+
+    let write_gguf_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let build_shard = |kvs: &[(&str, u32, &[u8])], tensors: &[(&str, &[u64], GgmlType, &[u8])]| -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for &(k, vty, vbytes) in kvs {
+            write_gguf_str(&mut buf, k);
+            buf.extend_from_slice(&vty.to_le_bytes());
+            buf.extend_from_slice(vbytes);
+        }
+        let align = 32usize;
+        let mut offsets = Vec::with_capacity(tensors.len());
+        let mut cur = 0usize;
+        for &(_, _, _, data) in tensors {
+            cur = cur.next_multiple_of(align);
+            offsets.push(cur);
+            cur += data.len();
+        }
+        for (&(name, dims, ty, _), &off) in tensors.iter().zip(offsets.iter()) {
+            write_gguf_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(ty as u32).to_le_bytes());
+            buf.extend_from_slice(&(off as u64).to_le_bytes());
+        }
+        let data_start = buf.len().next_multiple_of(align);
+        buf.resize(data_start, 0);
+        for (&(_, _, _, data), &off) in tensors.iter().zip(offsets.iter()) {
+            let target = data_start + off;
+            if buf.len() < target {
+                buf.resize(target, 0);
+            }
+            buf.extend_from_slice(data);
+        }
+        buf
+    };
+    let enc_str = |s: &str| -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + s.len());
+        v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        v.extend_from_slice(s.as_bytes());
+        v
+    };
+
+    let dir = TempDirGuard::new("dsv41_extra_engram", 0xA707)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "TempDirGuard", e))?;
+    let p1 = dir.path().join("model-00001-of-00002.gguf");
+    let p2 = dir.path().join("model-00002-of-00002.gguf");
+    let pe = dir.path().join("standalone-engram.gguf");
+    let pdup = dir.path().join("dup-engram.gguf");
+    let pempty = dir.path().join("empty-engram.gguf");
+    let pcorrupt = dir.path().join("corrupt-engram.gguf");
+    let pmissing = dir.path().join("does-not-exist.gguf");
+
+    let arch_primary = enc_str("deepseek41");
+    let arch_extra = enc_str("wrong_arch");
+    let sc2 = 2u16.to_le_bytes();
+    let stc2 = 2u32.to_le_bytes();
+    let stc99 = 99u32.to_le_bytes();
+    let ngram3 = 3u32.to_le_bytes();
+    let ngram9 = 9u32.to_le_bytes();
+    let pad42 = 42u32.to_le_bytes();
+    let w0_bytes: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let w1_bytes: [u8; 16] = [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36];
+    let eng_bytes: [u8; 16] = [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56];
+
+    let s1_bytes = build_shard(
+        &[
+            ("general.architecture", 8, &arch_primary),
+            ("split.count", 2, &sc2),
+            ("split.tensors.count", 4, &stc2),
+            ("deepseek41.ple.ngram_size", 4, &ngram3),
+        ],
+        &[("blk.0.w", &[4], GgmlType::F32, &w0_bytes)],
+    );
+    let s2_bytes = build_shard(&[], &[("blk.1.w", &[4], GgmlType::F32, &w1_bytes)]);
+    let se_bytes = build_shard(
+        &[
+            ("general.architecture", 8, &arch_extra),
+            ("general.extra_ignored", 4, &ngram9),
+            ("deepseek41.ple.ngram_size", 4, &ngram9),
+            ("deepseek41.engram.pad_token_id", 4, &pad42),
+        ],
+        &[("per_layer_token_embd.weight", &[4], GgmlType::F32, &eng_bytes)],
+    );
+    let sdup_bytes = build_shard(&[], &[("blk.0.w", &[4], GgmlType::F32, &eng_bytes)]);
+
+    std::fs::write(&p1, &s1_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 1, "write s1", e.to_string()))?;
+    std::fs::write(&p2, &s2_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 2, "write s2", e.to_string()))?;
+    std::fs::write(&pe, &se_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 3, "write se", e.to_string()))?;
+    std::fs::write(&pdup, &sdup_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 4, "write dup", e.to_string()))?;
+    std::fs::write(&pempty, b"")
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 5, "write empty", e.to_string()))?;
+    std::fs::write(&pcorrupt, b"BAD!corrupt")
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 6, "write corrupt", e.to_string()))?;
+
+    let m_mmap = GgufModel::open_with_extra_shards(&p1, &[&pe])
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 7, "open_with_extra_shards", e))?;
+    let m_file = GgufModel::open_with_extra_shards_and_mmap_limit(&p1, &[&pe], 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 8, "open_with_extra_shards_file", e))?;
+    let mut file_eng_buf = [0u8; 16];
+    let file_loc_ok = if let Some((mut f, off, len)) = m_file.tensor_file_loc("per_layer_token_embd.weight") {
+        len == 16
+            && f.seek(SeekFrom::Start(off)).is_ok()
+            && f.read_exact(&mut file_eng_buf).is_ok()
+            && file_eng_buf == eng_bytes
+    } else {
+        false
+    };
+    transitions += 2;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        m_mmap.shards.len() == 3
+            && m_mmap.tensor_bytes("blk.0.w") == Some(&w0_bytes[..])
+            && m_mmap.tensor_bytes("blk.1.w") == Some(&w1_bytes[..])
+            && m_mmap.tensor_bytes("per_layer_token_embd.weight") == Some(&eng_bytes[..])
+            && m_mmap.tensor_info("per_layer_token_embd.weight").map(|t| t.shard_idx) == Some(2)
+            && m_mmap.meta("general.architecture").and_then(|v| v.as_str()) == Some("deepseek41")
+            && m_mmap.meta("general.extra_ignored").is_none()
+            && m_mmap.meta("deepseek41.ple.ngram_size").and_then(|v| v.as_u64()) == Some(3)
+            && m_mmap.meta("deepseek41.engram.pad_token_id").and_then(|v| v.as_u64()) == Some(42)
+            && m_file.shards.len() == 3
+            && m_file.tensor_bytes("per_layer_token_embd.weight").is_none()
+            && file_loc_ok,
+        "GgufModel::open_with_extra_shards attaches standalone Engram shard across mmap and FileOnly paths, preserves primary split checks & metadata, and backfills missing deepseek41.engram.* keys",
+        || format!("shards={} file_loc_ok={file_loc_ok}", m_mmap.shards.len()),
+    )?;
+    checks += 1;
+
+    let dup_err = GgufModel::open_with_extra_shards(&p1, &[&pdup]).err();
+    let empty_err = GgufModel::open_with_extra_shards(&p1, &[&pempty]).is_err();
+    let corrupt_err = GgufModel::open_with_extra_shards(&p1, &[&pcorrupt]).is_err();
+    let missing_err = GgufModel::open_with_extra_shards(&p1, &[&pmissing]).is_err();
+
+    let p_bad_stc = dir.path().join("badstc.gguf");
+    let bad_stc_bytes = build_shard(
+        &[
+            ("general.architecture", 8, &arch_primary),
+            ("split.tensors.count", 4, &stc99),
+        ],
+        &[("blk.0.w", &[4], GgmlType::F32, &w0_bytes)],
+    );
+    std::fs::write(&p_bad_stc, &bad_stc_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 9, "write bad_stc", e.to_string()))?;
+    let bad_stc_err = GgufModel::open_with_extra_shards(&p_bad_stc, &[&pe]).is_err();
+
+    let p_bad_sc = dir.path().join("badsc.gguf");
+    let bad_sc_bytes = build_shard(
+        &[
+            ("general.architecture", 8, &arch_primary),
+            ("split.count", 2, &sc2),
+        ],
+        &[("blk.0.w", &[4], GgmlType::F32, &w0_bytes)],
+    );
+    std::fs::write(&p_bad_sc, &bad_sc_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 10, "write bad_sc", e.to_string()))?;
+    let bad_sc_err = GgufModel::open_with_extra_shards(&p_bad_sc, &[&pe]).is_err();
+
+    transitions += 6;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        dup_err.as_deref().is_some_and(|e| e.contains("duplicate"))
+            && empty_err
+            && corrupt_err
+            && missing_err
+            && bad_stc_err
+            && bad_sc_err,
+        "GgufModel::open_with_extra_shards rejects duplicate tensors, empty/corrupt/missing extra shards, and primary split.count / split.tensors.count mismatches",
+        || {
+            format!(
+                "dup={dup_err:?} empty={empty_err} corrupt={corrupt_err} missing={missing_err} stc={bad_stc_err} sc={bad_sc_err}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok(BmcStats {
+        states_explored: 8,
+        transitions_checked: transitions,
+        checks_passed: checks,
+    })
+}
+
 pub fn run_bmc_dsv41() -> Result<BmcStats, SimFailure> {
     let cost = run_bmc_verify_cost_and_live_tracker()?;
     let gate = run_bmc_entropy_gate_and_dspark_sched()?;
@@ -1387,25 +2159,37 @@ pub fn run_bmc_dsv41() -> Result<BmcStats, SimFailure> {
     let vcache = run_bmc_dsv41_vcache_helpers()?;
     let pruned = run_bmc_ranked_pruned_draft_vocab()?;
     let prefix = run_bmc_dsv41_prefix_cache_index()?;
+    let w7 = run_bmc_wave_a7_corpus_shortlist_and_thermal_config()?;
+    let lm = run_bmc_wave_a7_layer_major_prefill()?;
+    let ex = run_bmc_wave_a7_extra_engram_shards()?;
     Ok(BmcStats {
         states_explored: cost.states_explored
             + gate.states_explored
             + cascade.states_explored
             + vcache.states_explored
             + pruned.states_explored
-            + prefix.states_explored,
+            + prefix.states_explored
+            + w7.states_explored
+            + lm.states_explored
+            + ex.states_explored,
         transitions_checked: cost.transitions_checked
             + gate.transitions_checked
             + cascade.transitions_checked
             + vcache.transitions_checked
             + pruned.transitions_checked
-            + prefix.transitions_checked,
+            + prefix.transitions_checked
+            + w7.transitions_checked
+            + lm.transitions_checked
+            + ex.transitions_checked,
         checks_passed: cost.checks_passed
             + gate.checks_passed
             + cascade.checks_passed
             + vcache.checks_passed
             + pruned.checks_passed
-            + prefix.checks_passed,
+            + prefix.checks_passed
+            + w7.checks_passed
+            + lm.checks_passed
+            + ex.checks_passed,
     })
 }
 

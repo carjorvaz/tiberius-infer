@@ -9,6 +9,69 @@ use crate::vcache::{fadvise_dontneed_file, fadvise_sequential_file, madvise_dont
 use super::config::{Dspark1017Config, DsparkGgufManifest, DsparkRuntimeFlags, DsparkTensorSpec, DSPARK_BLOCK_SIZE, DSPARK_MAIN_HIDDEN_DIM, DSPARK_NUM_LAYERS};
 use super::scheduler::PrunedDraftVocab;
 
+pub fn repack_bf16_to_f16_into(raw: &[u8], out: &mut Vec<u8>) {
+    debug_assert_eq!(raw.len() & 1, 0);
+    let n_elems = raw.len() >> 1;
+    out.resize(n_elems * 2, 0);
+    for i in 0..n_elems {
+        let bf = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
+        let f = f32::from_bits((bf as u32) << 16);
+        let clamped = if f.is_finite() && f.abs() > 65_504.0 {
+            65_504.0f32.copysign(f)
+        } else {
+            f
+        };
+        let hb = f32_to_f16(clamped).to_le_bytes();
+        out[2 * i] = hb[0];
+        out[2 * i + 1] = hb[1];
+    }
+}
+
+fn repack_bf16_to_f16_into_par(raw: &[u8], out: &mut Vec<u8>, pool: &Dsv41CpuPool) {
+    debug_assert_eq!(raw.len() & 1, 0);
+    let n_elems = raw.len() >> 1;
+    if n_elems < 65_536 {
+        repack_bf16_to_f16_into(raw, out);
+        return;
+    }
+    out.resize(n_elems * 2, 0);
+    const CHUNK_ELEMS: usize = 16_384;
+    let n_chunks = (n_elems + CHUNK_ELEMS - 1) / CHUNK_ELEMS;
+    struct Ctx {
+        src: usize,
+        dst: usize,
+        n_elems: usize,
+    }
+    let ctx = Ctx {
+        src: raw.as_ptr() as usize,
+        dst: out.as_mut_ptr() as usize,
+        n_elems,
+    };
+    pool.parallel_for(n_chunks, &ctx, |c, ci| {
+        let i0 = ci * CHUNK_ELEMS;
+        let i1 = (i0 + CHUNK_ELEMS).min(c.n_elems);
+        // SAFETY: each chunk owns disjoint 2-byte BF16 input and F16 output ranges within raw and out.
+        unsafe {
+            let sp = c.src as *const u8;
+            let dp = c.dst as *mut u8;
+            for i in i0..i1 {
+                let lo = *sp.add(2 * i);
+                let hi = *sp.add(2 * i + 1);
+                let bf = u16::from_le_bytes([lo, hi]);
+                let f = f32::from_bits((bf as u32) << 16);
+                let clamped = if f.is_finite() && f.abs() > 65_504.0 {
+                    65_504.0f32.copysign(f)
+                } else {
+                    f
+                };
+                let hb = f32_to_f16(clamped).to_le_bytes();
+                *dp.add(2 * i) = hb[0];
+                *dp.add(2 * i + 1) = hb[1];
+            }
+        }
+    });
+}
+
 pub fn repack_q8_0_to_f16_into(raw: &[u8], out: &mut Vec<u8>) {
     debug_assert_eq!(raw.len() % 34, 0);
     let n_blks = raw.len() / 34;
@@ -365,6 +428,27 @@ impl Dspark1017Model {
                               promote_f16: bool|
          -> Result<DsparkDevTensor, String> {
             let slice: &[u8] = owned_src.as_deref().unwrap_or(bytes);
+            if promote_f16 && ty == GgmlType::BF16 && (slice.len() & 1) == 0 {
+                let mut staged = Vec::new();
+                repack_bf16_to_f16_into_par(slice, &mut staged, load_pool);
+                let buf = ctx.alloc_bytes(staged.len())?;
+                // SAFETY: staged is retained in staging._bufs and staging Drop synchronizes stream before freeing.
+                unsafe {
+                    buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
+                }
+                staging.pending_dma = true;
+                staging._bufs.push(staged);
+                let idx = weight_bufs.len();
+                let nbytes = buf.bytes();
+                total_vram_bytes += nbytes;
+                weight_bufs.push(buf);
+                return Ok(DsparkDevTensor {
+                    buf_idx: idx,
+                    ty: GgmlType::F16,
+                    nbytes,
+                    is_q8_0_soa: false,
+                });
+            }
             if promote_f16 && ty == GgmlType::Q8_0 && slice.len() % 34 == 0 {
                 let mut staged = Vec::new();
                 repack_q8_0_to_f16_into_par(slice, &mut staged, load_pool);
@@ -510,7 +594,11 @@ impl Dspark1017Model {
                 wq_b: upload(&lm.wq_b, 1, false)?,
                 wkv: upload(&lm.wkv, 1, false)?,
                 attn_kv_a_norm: upload(&lm.attn_kv_a_norm, 1, false)?,
-                wo_a: upload(&lm.wo_a, cfg.o_group_count, use_woa_f16)?,
+                wo_a: upload(
+                    &lm.wo_a,
+                    cfg.o_group_count,
+                    use_woa_f16 || lm.wo_a.ggml_type == GgmlType::BF16,
+                )?,
                 wo_b: upload(&lm.wo_b, 1, false)?,
                 hc_attn_fn: upload(&lm.hc_attn_fn, 1, false)?,
                 hc_attn_base: upload(&lm.hc_attn_base, 1, false)?,

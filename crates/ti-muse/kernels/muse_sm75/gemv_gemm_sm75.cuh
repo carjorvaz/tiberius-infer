@@ -1,84 +1,8 @@
-template<int MT>
-__device__ __forceinline__ void muse_gemv_q4_k_q8_1_impl(
+__device__ __forceinline__ void muse_gemv_q4_k_small_n_mc8(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
-    int n,
-    int N,
-    int K
-) {
-    const int lane = (int)threadIdx.x & 31;
-    const int half = lane >> 4;
-    const int h_lane = lane & 15;
-    const int grp64 = h_lane >> 2;
-    const int sub = h_lane & 3;
-    const int ib_lo = grp64 * 2;
-    const int ib_hi = ib_lo + 1;
-
-    const int nb = K >> 8;
-    const int nb32 = K >> 5;
-    const uint8_t* wr = W + (size_t)n * (size_t)nb * 144u;
-    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-
-    float acc[MT];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        acc[m] = 0.0f;
-    }
-
-    for (int b0 = 0; b0 < nb; b0 += 2) {
-        const int b = b0 + half;
-        if (b < nb) {
-            const uint8_t* blk = wr + (size_t)b * 144u;
-            const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
-            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk + 16 + h_lane * 8));
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
-            uint8_t sc_lo, mn_lo, sc_hi, mn_hi;
-            muse_get_scale_min_k4_u32(ib_lo, hdr.y, hdr.z, hdr.w, sc_lo, mn_lo);
-            muse_get_scale_min_k4_u32(ib_hi, hdr.y, hdr.z, hdr.w, sc_hi, mn_hi);
-            const float d_sc_lo = dd.x * (float)sc_lo;
-            const float dm_mn_lo = dd.y * (float)mn_lo;
-            const float d_sc_hi = dd.x * (float)sc_hi;
-            const float dm_mn_hi = dd.y * (float)mn_hi;
-            const int w_lo0 = (int)(qv.x & 0x0f0f0f0fu);
-            const int w_lo1 = (int)(qv.y & 0x0f0f0f0fu);
-            const int w_hi0 = (int)((qv.x >> 4) & 0x0f0f0f0fu);
-            const int w_hi1 = (int)((qv.y >> 4) & 0x0f0f0f0fu);
-
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                const muse_block_q8_1* yb_lo = xb + (size_t)m * (size_t)nb32 + (size_t)b * 8u + ib_lo;
-                const muse_block_q8_1* yb_hi = yb_lo + 1;
-                const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(yb_lo->qs) + sub);
-                const float2 ds_lo = __ldg(&yb_lo->ds);
-                const int dp_lo = __dp4a(w_lo0, q8_lo.x, __dp4a(w_lo1, q8_lo.y, 0));
-                acc[m] = fmaf(d_sc_lo * ds_lo.x, (float)dp_lo, acc[m]);
-                const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(yb_hi->qs) + sub);
-                const float2 ds_hi = __ldg(&yb_hi->ds);
-                const int dp_hi = __dp4a(w_hi0, q8_hi.x, __dp4a(w_hi1, q8_hi.y, 0));
-                acc[m] = fmaf(d_sc_hi * ds_hi.x, (float)dp_hi, acc[m]);
-                if (sub == 0) {
-                    acc[m] = fmaf(-dm_mn_lo, ds_lo.y, acc[m]);
-                    acc[m] = fmaf(-dm_mn_hi, ds_hi.y, acc[m]);
-                }
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            Y[(size_t)m * (size_t)N + n] = v;
-        }
-    }
-}
-
-template<int MT>
-__device__ __forceinline__ void muse_gemv_q4_k_small_n_impl(
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
+    int mc,
     int n,
     int N,
     int K,
@@ -99,12 +23,13 @@ __device__ __forceinline__ void muse_gemv_q4_k_small_n_impl(
     const uint8_t* wr = W + (size_t)n * (size_t)nb * 144u;
     const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
 
-    float acc[MT];
+    float acc[8];
     #pragma unroll
-    for (int m = 0; m < MT; ++m) {
+    for (int m = 0; m < 8; ++m) {
         acc[m] = 0.0f;
     }
 
+    #pragma unroll 1
     for (int b0 = wid * 2; b0 < nb; b0 += 16) {
         const int b = b0 + half;
         if (b < nb) {
@@ -116,44 +41,40 @@ __device__ __forceinline__ void muse_gemv_q4_k_small_n_impl(
             muse_get_scale_min_k4_u32(ib_lo, hdr.y, hdr.z, hdr.w, sc_lo, mn_lo);
             muse_get_scale_min_k4_u32(ib_hi, hdr.y, hdr.z, hdr.w, sc_hi, mn_hi);
             const float d_sc_lo = dd.x * (float)sc_lo;
-            const float dm_mn_lo = dd.y * (float)mn_lo;
+            const float dm_mn_lo = (sub == 0) ? -(dd.y * (float)mn_lo) : 0.0f;
             const float d_sc_hi = dd.x * (float)sc_hi;
-            const float dm_mn_hi = dd.y * (float)mn_hi;
-            const int w_lo0 = (int)(qv.x & 0x0f0f0f0fu);
-            const int w_lo1 = (int)(qv.y & 0x0f0f0f0fu);
-            const int w_hi0 = (int)((qv.x >> 4) & 0x0f0f0f0fu);
-            const int w_hi1 = (int)((qv.y >> 4) & 0x0f0f0f0fu);
-
+            const float dm_mn_hi = (sub == 0) ? -(dd.y * (float)mn_hi) : 0.0f;
+            const muse_block_q8_1* ym = xb + (size_t)b * 8u + ib_lo;
             #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                const muse_block_q8_1* yb_lo = xb + (size_t)m * (size_t)nb32 + (size_t)b * 8u + ib_lo;
-                const muse_block_q8_1* yb_hi = yb_lo + 1;
-                const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(yb_lo->qs) + sub);
-                const float2 ds_lo = __ldg(&yb_lo->ds);
-                const int dp_lo = __dp4a(w_lo0, q8_lo.x, __dp4a(w_lo1, q8_lo.y, 0));
-                acc[m] = fmaf(d_sc_lo * ds_lo.x, (float)dp_lo, acc[m]);
-                const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(yb_hi->qs) + sub);
-                const float2 ds_hi = __ldg(&yb_hi->ds);
-                const int dp_hi = __dp4a(w_hi0, q8_hi.x, __dp4a(w_hi1, q8_hi.y, 0));
-                acc[m] = fmaf(d_sc_hi * ds_hi.x, (float)dp_hi, acc[m]);
-                if (sub == 0) {
-                    acc[m] = fmaf(-dm_mn_lo, ds_lo.y, acc[m]);
-                    acc[m] = fmaf(-dm_mn_hi, ds_hi.y, acc[m]);
+            for (int m = 0; m < 8; ++m) {
+                if (m < mc) {
+                    const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                    const float2 ds_lo = __ldg(&ym->ds);
+                    const int dp_lo = __dp4a((int)(qv.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv.y & 0x0f0f0f0fu), q8_lo.y, 0));
+                    acc[m] = fmaf(dm_mn_lo, ds_lo.y, fmaf(d_sc_lo * ds_lo.x, (float)dp_lo, acc[m]));
+                    const muse_block_q8_1* ym_hi = ym + 1;
+                    const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
+                    const float2 ds_hi = __ldg(&ym_hi->ds);
+                    const int dp_hi = __dp4a((int)((qv.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0));
+                    acc[m] = fmaf(dm_mn_hi, ds_hi.y, fmaf(d_sc_hi * ds_hi.x, (float)dp_hi, acc[m]));
                 }
+                ym += nb32;
             }
         }
     }
 
     #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            s_warp[m][wid] = v;
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float v = muse_warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                s_warp[m][wid] = v;
+            }
         }
     }
     __syncthreads();
 
-    if (wid < MT) {
+    if (wid < mc) {
         float tot = (lane < 8) ? s_warp[wid][lane] : 0.0f;
         tot = muse_warp_reduce_sum(tot);
         if (lane == 0) {
@@ -162,77 +83,11 @@ __device__ __forceinline__ void muse_gemv_q4_k_small_n_impl(
     }
 }
 
-template<int MT>
-__device__ __forceinline__ void muse_gemv_q4_0_q8_1_impl(
+__device__ __forceinline__ void muse_gemv_q4_0_small_n_mc8(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
-    int n,
-    int N,
-    int K
-) {
-    const int lane = (int)threadIdx.x & 31;
-    const int nb = K >> 5;
-    const uint8_t* wr = W + (size_t)n * (size_t)nb * 18u;
-    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-    float acc[MT];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        acc[m] = 0.0f;
-    }
-
-    for (int b = lane; b < nb; b += 32) {
-        const uint8_t* blk = wr + (size_t)b * 18u;
-        const uint16_t dh = __ldcs(reinterpret_cast<const uint16_t*>(blk));
-        const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
-        const uint32_t q0 = muse_load_u32_ldcs_aligned2(blk + 2);
-        const uint32_t q1 = muse_load_u32_ldcs_aligned2(blk + 6);
-        const uint32_t q2 = muse_load_u32_ldcs_aligned2(blk + 10);
-        const uint32_t q3 = muse_load_u32_ldcs_aligned2(blk + 14);
-        const int lo0 = (int)(q0 & 0x0f0f0f0fu);
-        const int hi0 = (int)((q0 >> 4) & 0x0f0f0f0fu);
-        const int lo1 = (int)(q1 & 0x0f0f0f0fu);
-        const int hi1 = (int)((q1 >> 4) & 0x0f0f0f0fu);
-        const int lo2 = (int)(q2 & 0x0f0f0f0fu);
-        const int hi2 = (int)((q2 >> 4) & 0x0f0f0f0fu);
-        const int lo3 = (int)(q3 & 0x0f0f0f0fu);
-        const int hi3 = (int)((q3 >> 4) & 0x0f0f0f0fu);
-
-        #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb + (size_t)b;
-            const float2 ds = __ldg(&yb->ds);
-            const int2* qp = reinterpret_cast<const int2*>(yb->qs);
-            const int2 x0 = __ldg(qp + 0);
-            const int2 x1 = __ldg(qp + 1);
-            const int2 x2 = __ldg(qp + 2);
-            const int2 x3 = __ldg(qp + 3);
-            int dp = __dp4a(lo0, x0.x, 0);
-            dp = __dp4a(lo1, x0.y, dp);
-            dp = __dp4a(lo2, x1.x, dp);
-            dp = __dp4a(lo3, x1.y, dp);
-            dp = __dp4a(hi0, x2.x, dp);
-            dp = __dp4a(hi1, x2.y, dp);
-            dp = __dp4a(hi2, x3.x, dp);
-            dp = __dp4a(hi3, x3.y, dp);
-            acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
-        }
-    }
-
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            Y[(size_t)m * (size_t)N + n] = v;
-        }
-    }
-}
-
-template<int MT>
-__device__ __forceinline__ void muse_gemv_q4_0_small_n_impl(
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
+    int mc,
     int n,
     int N,
     int K,
@@ -244,12 +99,13 @@ __device__ __forceinline__ void muse_gemv_q4_0_small_n_impl(
     const int nb = K >> 5;
     const uint8_t* wr = W + (size_t)n * (size_t)nb * 18u;
     const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-    float acc[MT];
+    float acc[8];
     #pragma unroll
-    for (int m = 0; m < MT; ++m) {
+    for (int m = 0; m < 8; ++m) {
         acc[m] = 0.0f;
     }
 
+    #pragma unroll 1
     for (int b = tid; b < nb; b += 256) {
         const uint8_t* blk = wr + (size_t)b * 18u;
         const uint16_t dh = __ldcs(reinterpret_cast<const uint16_t*>(blk));
@@ -258,46 +114,42 @@ __device__ __forceinline__ void muse_gemv_q4_0_small_n_impl(
         const uint32_t q1 = muse_load_u32_ldcs_aligned2(blk + 6);
         const uint32_t q2 = muse_load_u32_ldcs_aligned2(blk + 10);
         const uint32_t q3 = muse_load_u32_ldcs_aligned2(blk + 14);
-        const int lo0 = (int)(q0 & 0x0f0f0f0fu);
-        const int hi0 = (int)((q0 >> 4) & 0x0f0f0f0fu);
-        const int lo1 = (int)(q1 & 0x0f0f0f0fu);
-        const int hi1 = (int)((q1 >> 4) & 0x0f0f0f0fu);
-        const int lo2 = (int)(q2 & 0x0f0f0f0fu);
-        const int hi2 = (int)((q2 >> 4) & 0x0f0f0f0fu);
-        const int lo3 = (int)(q3 & 0x0f0f0f0fu);
-        const int hi3 = (int)((q3 >> 4) & 0x0f0f0f0fu);
-
+        const muse_block_q8_1* ym = xb + b;
         #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb + (size_t)b;
-            const float2 ds = __ldg(&yb->ds);
-            const int2* qp = reinterpret_cast<const int2*>(yb->qs);
-            const int2 x0 = __ldg(qp + 0);
-            const int2 x1 = __ldg(qp + 1);
-            const int2 x2 = __ldg(qp + 2);
-            const int2 x3 = __ldg(qp + 3);
-            int dp = __dp4a(lo0, x0.x, 0);
-            dp = __dp4a(lo1, x0.y, dp);
-            dp = __dp4a(lo2, x1.x, dp);
-            dp = __dp4a(lo3, x1.y, dp);
-            dp = __dp4a(hi0, x2.x, dp);
-            dp = __dp4a(hi1, x2.y, dp);
-            dp = __dp4a(hi2, x3.x, dp);
-            dp = __dp4a(hi3, x3.y, dp);
-            acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const float2 ds = __ldg(&ym->ds);
+                const int2* qp = reinterpret_cast<const int2*>(ym->qs);
+                const int2 x0 = __ldg(qp + 0);
+                const int2 x1 = __ldg(qp + 1);
+                const int2 x2 = __ldg(qp + 2);
+                const int2 x3 = __ldg(qp + 3);
+                int dp = __dp4a((int)(q0 & 0x0f0f0f0fu), x0.x, 0);
+                dp = __dp4a((int)(q1 & 0x0f0f0f0fu), x0.y, dp);
+                dp = __dp4a((int)(q2 & 0x0f0f0f0fu), x1.x, dp);
+                dp = __dp4a((int)(q3 & 0x0f0f0f0fu), x1.y, dp);
+                dp = __dp4a((int)((q0 >> 4) & 0x0f0f0f0fu), x2.x, dp);
+                dp = __dp4a((int)((q1 >> 4) & 0x0f0f0f0fu), x2.y, dp);
+                dp = __dp4a((int)((q2 >> 4) & 0x0f0f0f0fu), x3.x, dp);
+                dp = __dp4a((int)((q3 >> 4) & 0x0f0f0f0fu), x3.y, dp);
+                acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
+            }
+            ym += nb;
         }
     }
 
     #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            s_warp[m][wid] = v;
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float v = muse_warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                s_warp[m][wid] = v;
+            }
         }
     }
     __syncthreads();
 
-    if (wid < MT) {
+    if (wid < mc) {
         float tot = (lane < 8) ? s_warp[wid][lane] : 0.0f;
         tot = muse_warp_reduce_sum(tot);
         if (lane == 0) {
@@ -306,121 +158,11 @@ __device__ __forceinline__ void muse_gemv_q4_0_small_n_impl(
     }
 }
 
-template<int MT>
-__device__ __forceinline__ void muse_gemv_q4_0_soa_q8_1_impl(
-    const uint8_t* __restrict__ W_soa,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
-    int n,
-    int N,
-    int K
-) {
-    const int lane = (int)threadIdx.x & 31;
-    const int nb = K >> 5;
-    const size_t total_blks = (size_t)N * (size_t)nb;
-    const uint4* qs_all = reinterpret_cast<const uint4*>(W_soa);
-    const uint16_t* d_all = reinterpret_cast<const uint16_t*>(W_soa + total_blks * 16u);
-    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-    float acc[MT];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        acc[m] = 0.0f;
-    }
-
-    for (int b = lane; b < nb; b += 32) {
-        const size_t bi = (size_t)n * (size_t)nb + (size_t)b;
-        const uint4 q4 = __ldcs(qs_all + bi);
-        const uint16_t dh = __ldcs(d_all + bi);
-        const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
-        const int lo0 = (int)(q4.x & 0x0f0f0f0fu);
-        const int hi0 = (int)((q4.x >> 4) & 0x0f0f0f0fu);
-        const int lo1 = (int)(q4.y & 0x0f0f0f0fu);
-        const int hi1 = (int)((q4.y >> 4) & 0x0f0f0f0fu);
-        const int lo2 = (int)(q4.z & 0x0f0f0f0fu);
-        const int hi2 = (int)((q4.z >> 4) & 0x0f0f0f0fu);
-        const int lo3 = (int)(q4.w & 0x0f0f0f0fu);
-        const int hi3 = (int)((q4.w >> 4) & 0x0f0f0f0fu);
-
-        #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb + (size_t)b;
-            const float2 ds = __ldg(&yb->ds);
-            const int2* qp = reinterpret_cast<const int2*>(yb->qs);
-            const int2 x0 = __ldg(qp + 0);
-            const int2 x1 = __ldg(qp + 1);
-            const int2 x2 = __ldg(qp + 2);
-            const int2 x3 = __ldg(qp + 3);
-            int dp = __dp4a(lo0, x0.x, 0);
-            dp = __dp4a(lo1, x0.y, dp);
-            dp = __dp4a(lo2, x1.x, dp);
-            dp = __dp4a(lo3, x1.y, dp);
-            dp = __dp4a(hi0, x2.x, dp);
-            dp = __dp4a(hi1, x2.y, dp);
-            dp = __dp4a(hi2, x3.x, dp);
-            dp = __dp4a(hi3, x3.y, dp);
-            acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
-        }
-    }
-
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            Y[(size_t)m * (size_t)N + n] = v;
-        }
-    }
-}
-
-template<int MT>
-__device__ __forceinline__ void muse_gemv_q8_0_q8_1_impl(
+__device__ __forceinline__ void muse_gemv_q8_0_small_n_mc8(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
-    int n,
-    int N,
-    int K
-) {
-    const int lane = (int)threadIdx.x & 31;
-    const int nb = K >> 5;
-    const uint8_t* wr = W + (size_t)n * (size_t)nb * 34u;
-    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-    const int grp = lane >> 3;
-    const int sub = lane & 7;
-
-    float acc[MT];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        acc[m] = 0.0f;
-    }
-
-    for (int b = grp; b < nb; b += 4) {
-        const uint8_t* blk = wr + (size_t)b * 34u;
-        const uint16_t dh = __ldcs(reinterpret_cast<const uint16_t*>(blk));
-        const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
-        const int w4 = (int)muse_load_u32_ldcs_aligned2(blk + 2 + sub * 4);
-        #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb + (size_t)b;
-            const int q4 = __ldg(reinterpret_cast<const int*>(yb->qs) + sub);
-            const int dp = __dp4a(w4, q4, 0);
-            acc[m] = fmaf(dw * __ldg(&yb->ds.x), (float)dp, acc[m]);
-        }
-    }
-
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            Y[(size_t)m * (size_t)N + n] = v;
-        }
-    }
-}
-
-template<int MT>
-__device__ __forceinline__ void muse_gemv_q8_0_small_n_impl(
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
+    int mc,
     int n,
     int N,
     int K,
@@ -435,223 +177,46 @@ __device__ __forceinline__ void muse_gemv_q8_0_small_n_impl(
     const int grp = wid * 4 + (lane >> 3);
     const int sub = lane & 7;
 
-    float acc[MT];
+    float acc[8];
     #pragma unroll
-    for (int m = 0; m < MT; ++m) {
+    for (int m = 0; m < 8; ++m) {
         acc[m] = 0.0f;
     }
 
+    #pragma unroll 1
     for (int b = grp; b < nb; b += 32) {
         const uint8_t* blk = wr + (size_t)b * 34u;
         const uint16_t dh = __ldcs(reinterpret_cast<const uint16_t*>(blk));
         const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
         const int w4 = (int)muse_load_u32_ldcs_aligned2(blk + 2 + sub * 4);
+        const muse_block_q8_1* ym = xb + b;
         #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb + (size_t)b;
-            const int q4 = __ldg(reinterpret_cast<const int*>(yb->qs) + sub);
-            const int dp = __dp4a(w4, q4, 0);
-            acc[m] = fmaf(dw * __ldg(&yb->ds.x), (float)dp, acc[m]);
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const int q4 = __ldg(reinterpret_cast<const int*>(ym->qs) + sub);
+                const int dp = __dp4a(w4, q4, 0);
+                acc[m] = fmaf(dw * __ldg(&ym->ds.x), (float)dp, acc[m]);
+            }
+            ym += nb;
         }
     }
 
     #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            s_warp[m][wid] = v;
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float v = muse_warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                s_warp[m][wid] = v;
+            }
         }
     }
     __syncthreads();
 
-    if (wid < MT) {
+    if (wid < mc) {
         float tot = (lane < 8) ? s_warp[wid][lane] : 0.0f;
         tot = muse_warp_reduce_sum(tot);
         if (lane == 0) {
             Y[(size_t)wid * (size_t)N + n] = tot;
-        }
-    }
-}
-
-template<int MT>
-__device__ __forceinline__ void muse_gemv_q5_k_q8_1_impl(
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
-    int n,
-    int N,
-    int K
-) {
-    const int lane = (int)threadIdx.x & 31;
-    const int nb = K >> 8;
-    const int nb32 = K >> 5;
-    const uint8_t* wr = W + (size_t)n * (size_t)nb * 176u;
-    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-    const int ib = lane >> 2;
-    const int sub = lane & 3;
-    const int is_hi = ib & 1;
-    const int grp64 = ib >> 1;
-
-    float acc[MT];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        acc[m] = 0.0f;
-    }
-
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = wr + (size_t)b * 176u;
-        uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
-        if (lane == 0) {
-            hdr = __ldcs(reinterpret_cast<const uint4*>(blk));
-        }
-        const uint32_t dd_bits = __shfl_sync(0xffffffffu, hdr.x, 0);
-        const uint32_t sc0 = __shfl_sync(0xffffffffu, hdr.y, 0);
-        const uint32_t sc1 = __shfl_sync(0xffffffffu, hdr.z, 0);
-        const uint32_t sc2 = __shfl_sync(0xffffffffu, hdr.w, 0);
-        const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&dd_bits));
-        uint8_t sc, mn;
-        muse_get_scale_min_k4_u32(ib, sc0, sc1, sc2, sc, mn);
-        const float d_sc = dd.x * (float)sc;
-        const float dm_mn = dd.y * (float)mn;
-        const uint2 qh_v = __ldg(reinterpret_cast<const uint2*>(blk + 16 + sub * 8));
-        const uint2 qs_v = __ldg(reinterpret_cast<const uint2*>(blk + 48 + grp64 * 32 + sub * 8));
-        const uint32_t hb0 = ((qh_v.x >> ib) & 0x01010101u) << 4;
-        const uint32_t hb1 = ((qh_v.y >> ib) & 0x01010101u) << 4;
-        const uint32_t w0 = ((is_hi ? (qs_v.x >> 4) : qs_v.x) & 0x0f0f0f0fu) | hb0;
-        const uint32_t w1 = ((is_hi ? (qs_v.y >> 4) : qs_v.y) & 0x0f0f0f0fu) | hb1;
-
-        #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb32 + (size_t)b * 8u + ib;
-            const int2 q8 = __ldg(reinterpret_cast<const int2*>(yb->qs) + sub);
-            const int dp = __dp4a((int)w0, q8.x, __dp4a((int)w1, q8.y, 0));
-            const float2 ds = __ldg(&yb->ds);
-            acc[m] = fmaf(d_sc * ds.x, (float)dp, acc[m]);
-            if (sub == 0) {
-                acc[m] = fmaf(-dm_mn, ds.y, acc[m]);
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            Y[(size_t)m * (size_t)N + n] = v;
-        }
-    }
-}
-
-template<int MT>
-__device__ __forceinline__ void muse_gemv_q6_k_q8_1_impl(
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
-    int n,
-    int N,
-    int K
-) {
-    const int lane = (int)threadIdx.x & 31;
-    const int nb = K >> 8;
-    const int nb32 = K >> 5;
-    const uint8_t* wr = W + (size_t)n * (size_t)nb * 210u;
-    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-    const int ib = lane >> 2;
-    const int sub = lane & 3;
-    const int half_idx = ib >> 2;
-    const int q_part = ib & 3;
-    const int is_hi_nib = q_part >> 1;
-    const int ql_off = (q_part & 1) * 32;
-    const int qh_sh = q_part * 2;
-    const int sc_idx = half_idx * 8 + q_part * 2 + (sub >> 1);
-
-    float acc[MT];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        acc[m] = 0.0f;
-    }
-
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = wr + (size_t)b * 210u;
-        const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk + 208));
-        const float d = __half2float(*reinterpret_cast<const __half*>(&dh));
-        const int8_t sc = (int8_t)__ldg(blk + 192 + sc_idx);
-        const float d_sc = d * (float)sc;
-        const uint8_t* ql = blk + half_idx * 64 + ql_off + sub * 8;
-        const uint8_t* qh = blk + 128 + half_idx * 32 + sub * 8;
-        const uint32_t ql0 = muse_load_u32_ldg_aligned2(ql);
-        const uint32_t ql1 = muse_load_u32_ldg_aligned2(ql + 4);
-        const uint32_t qh0 = muse_load_u32_ldg_aligned2(qh);
-        const uint32_t qh1 = muse_load_u32_ldg_aligned2(qh + 4);
-        const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu)
-            | (((qh0 >> qh_sh) & 0x03030303u) << 4);
-        const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu)
-            | (((qh1 >> qh_sh) & 0x03030303u) << 4);
-        const uint32_t w0 = (u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u);
-        const uint32_t w1 = (u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u);
-
-        #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb32 + (size_t)b * 8u + ib;
-            const int2 q8 = __ldg(reinterpret_cast<const int2*>(yb->qs) + sub);
-            const int dp = __dp4a((int)w0, q8.x, __dp4a((int)w1, q8.y, 0));
-            acc[m] = fmaf(d_sc * __ldg(&yb->ds.x), (float)dp, acc[m]);
-        }
-    }
-
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            Y[(size_t)m * (size_t)N + n] = v;
-        }
-    }
-}
-
-template<int MT>
-__device__ __forceinline__ void muse_gemv_f32_impl(
-    const float* __restrict__ W,
-    const float* __restrict__ X,
-    float* __restrict__ Y,
-    int n,
-    int N,
-    int K
-) {
-    const int lane = (int)threadIdx.x & 31;
-    const float* wr = W + (size_t)n * (size_t)K;
-    float acc[MT];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        acc[m] = 0.0f;
-    }
-
-    const bool aligned16 = ((K & 3) == 0)
-        && ((((uintptr_t)wr | (uintptr_t)X) & 15u) == 0u)
-        && (((size_t)K * sizeof(float) & 15u) == 0u);
-    if (aligned16) {
-        for (int k = lane * 4; k < K; k += 128) {
-            const float4 wv = __ldcs(reinterpret_cast<const float4*>(wr + k));
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                const float4 xv = __ldg(reinterpret_cast<const float4*>(X + (size_t)m * (size_t)K + k));
-                acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
-            }
-        }
-    } else {
-        for (int k = lane; k < K; k += 32) {
-            const float wv = __ldcs(wr + k);
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                acc[m] = fmaf(wv, __ldg(X + (size_t)m * (size_t)K + k), acc[m]);
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float v = muse_warp_reduce_sum(acc[m]);
-        if (lane == 0) {
-            Y[(size_t)m * (size_t)N + n] = v;
         }
     }
 }
@@ -830,7 +395,7 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_m1(
     }
 }
 
-__global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt2(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt2(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -858,12 +423,13 @@ __global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt2(
 
     const bool v1 = (n0 + 1 < N);
     const uint8_t* blk0 = W + (size_t)n0 * row_bytes + (size_t)half * 144u;
-    const uint8_t* blk1 = (v1 ? (W + (size_t)(n0 + 1) * row_bytes) : (W + (size_t)n0 * row_bytes)) + (size_t)half * 144u;
+    const uint8_t* blk1 = (v1 ? (blk0 + row_bytes) : blk0);
     const muse_block_q8_1* yb0 = xb + (size_t)half * 8u + ib_lo;
 
     float a00 = 0.0f, a01 = 0.0f;
     float a10 = 0.0f, a11 = 0.0f;
 
+    #pragma unroll 1
     for (int b0 = 0; b0 < nb; b0 += 2) {
         if (b0 + half < nb) {
             const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
@@ -876,29 +442,20 @@ __global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt2(
             muse_get_scale_min_k4_u32(ib_lo, hdr0.y, hdr0.z, hdr0.w, s0_lo, m0_lo);
             muse_get_scale_min_k4_u32(ib_hi, hdr0.y, hdr0.z, hdr0.w, s0_hi, m0_hi);
             const float d0_lo = dd0.x * (float)s0_lo;
-            const float b0_lo = dd0.y * (float)m0_lo;
+            const float b0_lo = (sub == 0) ? -(dd0.y * (float)m0_lo) : 0.0f;
             const float d0_hi = dd0.x * (float)s0_hi;
-            const float b0_hi = dd0.y * (float)m0_hi;
-            const int w0_lo0 = (int)(qv0.x & 0x0f0f0f0fu);
-            const int w0_lo1 = (int)(qv0.y & 0x0f0f0f0fu);
-            const int w0_hi0 = (int)((qv0.x >> 4) & 0x0f0f0f0fu);
-            const int w0_hi1 = (int)((qv0.y >> 4) & 0x0f0f0f0fu);
+            const float b0_hi = (sub == 0) ? -(dd0.y * (float)m0_hi) : 0.0f;
 
             float d1_lo = 0.0f, b1_lo = 0.0f, d1_hi = 0.0f, b1_hi = 0.0f;
-            int w1_lo0 = 0, w1_lo1 = 0, w1_hi0 = 0, w1_hi1 = 0;
             if (v1) {
                 const float2 dd1 = __half22float2(*reinterpret_cast<const __half2*>(&hdr1.x));
                 uint8_t s1_lo, m1_lo, s1_hi, m1_hi;
                 muse_get_scale_min_k4_u32(ib_lo, hdr1.y, hdr1.z, hdr1.w, s1_lo, m1_lo);
                 muse_get_scale_min_k4_u32(ib_hi, hdr1.y, hdr1.z, hdr1.w, s1_hi, m1_hi);
                 d1_lo = dd1.x * (float)s1_lo;
-                b1_lo = dd1.y * (float)m1_lo;
+                b1_lo = (sub == 0) ? -(dd1.y * (float)m1_lo) : 0.0f;
                 d1_hi = dd1.x * (float)s1_hi;
-                b1_hi = dd1.y * (float)m1_hi;
-                w1_lo0 = (int)(qv1.x & 0x0f0f0f0fu);
-                w1_lo1 = (int)(qv1.y & 0x0f0f0f0fu);
-                w1_hi0 = (int)((qv1.x >> 4) & 0x0f0f0f0fu);
-                w1_hi1 = (int)((qv1.y >> 4) & 0x0f0f0f0fu);
+                b1_hi = (sub == 0) ? -(dd1.y * (float)m1_hi) : 0.0f;
             }
 
             {
@@ -908,19 +465,11 @@ __global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt2(
                 const float2 ds_lo = __ldg(&ym_lo->ds);
                 const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
                 const float2 ds_hi = __ldg(&ym_hi->ds);
-                a00 = fmaf(d0_lo * ds_lo.x, (float)__dp4a(w0_lo0, q8_lo.x, __dp4a(w0_lo1, q8_lo.y, 0)), a00);
-                a00 = fmaf(d0_hi * ds_hi.x, (float)__dp4a(w0_hi0, q8_hi.x, __dp4a(w0_hi1, q8_hi.y, 0)), a00);
-                if (sub == 0) {
-                    a00 = fmaf(-b0_lo, ds_lo.y, a00);
-                    a00 = fmaf(-b0_hi, ds_hi.y, a00);
-                }
+                a00 = fmaf(b0_lo, ds_lo.y, fmaf(d0_lo * ds_lo.x, (float)__dp4a((int)(qv0.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv0.y & 0x0f0f0f0fu), q8_lo.y, 0)), a00));
+                a00 = fmaf(b0_hi, ds_hi.y, fmaf(d0_hi * ds_hi.x, (float)__dp4a((int)((qv0.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv0.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), a00));
                 if (v1) {
-                    a10 = fmaf(d1_lo * ds_lo.x, (float)__dp4a(w1_lo0, q8_lo.x, __dp4a(w1_lo1, q8_lo.y, 0)), a10);
-                    a10 = fmaf(d1_hi * ds_hi.x, (float)__dp4a(w1_hi0, q8_hi.x, __dp4a(w1_hi1, q8_hi.y, 0)), a10);
-                    if (sub == 0) {
-                        a10 = fmaf(-b1_lo, ds_lo.y, a10);
-                        a10 = fmaf(-b1_hi, ds_hi.y, a10);
-                    }
+                    a10 = fmaf(b1_lo, ds_lo.y, fmaf(d1_lo * ds_lo.x, (float)__dp4a((int)(qv1.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv1.y & 0x0f0f0f0fu), q8_lo.y, 0)), a10));
+                    a10 = fmaf(b1_hi, ds_hi.y, fmaf(d1_hi * ds_hi.x, (float)__dp4a((int)((qv1.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv1.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), a10));
                 }
             }
             {
@@ -930,19 +479,11 @@ __global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt2(
                 const float2 ds_lo = __ldg(&ym_lo->ds);
                 const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
                 const float2 ds_hi = __ldg(&ym_hi->ds);
-                a01 = fmaf(d0_lo * ds_lo.x, (float)__dp4a(w0_lo0, q8_lo.x, __dp4a(w0_lo1, q8_lo.y, 0)), a01);
-                a01 = fmaf(d0_hi * ds_hi.x, (float)__dp4a(w0_hi0, q8_hi.x, __dp4a(w0_hi1, q8_hi.y, 0)), a01);
-                if (sub == 0) {
-                    a01 = fmaf(-b0_lo, ds_lo.y, a01);
-                    a01 = fmaf(-b0_hi, ds_hi.y, a01);
-                }
+                a01 = fmaf(b0_lo, ds_lo.y, fmaf(d0_lo * ds_lo.x, (float)__dp4a((int)(qv0.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv0.y & 0x0f0f0f0fu), q8_lo.y, 0)), a01));
+                a01 = fmaf(b0_hi, ds_hi.y, fmaf(d0_hi * ds_hi.x, (float)__dp4a((int)((qv0.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv0.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), a01));
                 if (v1) {
-                    a11 = fmaf(d1_lo * ds_lo.x, (float)__dp4a(w1_lo0, q8_lo.x, __dp4a(w1_lo1, q8_lo.y, 0)), a11);
-                    a11 = fmaf(d1_hi * ds_hi.x, (float)__dp4a(w1_hi0, q8_hi.x, __dp4a(w1_hi1, q8_hi.y, 0)), a11);
-                    if (sub == 0) {
-                        a11 = fmaf(-b1_lo, ds_lo.y, a11);
-                        a11 = fmaf(-b1_hi, ds_hi.y, a11);
-                    }
+                    a11 = fmaf(b1_lo, ds_lo.y, fmaf(d1_lo * ds_lo.x, (float)__dp4a((int)(qv1.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv1.y & 0x0f0f0f0fu), q8_lo.y, 0)), a11));
+                    a11 = fmaf(b1_hi, ds_hi.y, fmaf(d1_hi * ds_hi.x, (float)__dp4a((int)((qv1.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv1.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), a11));
                 }
             }
         }
@@ -965,7 +506,7 @@ __global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt2(
     }
 }
 
-__global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt4(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt4(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -988,13 +529,13 @@ __global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt4(
     const int ib_hi = ib_lo + 1;
 
     const int nb = K >> 8;
-    const size_t nb32 = (size_t)(K >> 5);
+    const int nb32 = K >> 5;
     const size_t row_bytes = (size_t)nb * 144u;
     const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
 
     const bool v1 = (n0 + 1 < N);
     const uint8_t* blk0 = W + (size_t)n0 * row_bytes + (size_t)half * 144u;
-    const uint8_t* blk1 = (v1 ? (W + (size_t)(n0 + 1) * row_bytes) : (W + (size_t)n0 * row_bytes)) + (size_t)half * 144u;
+    const uint8_t* blk1 = (v1 ? (blk0 + row_bytes) : blk0);
     const muse_block_q8_1* yb0 = xb + (size_t)half * 8u + ib_lo;
 
     float acc0[4];
@@ -1005,6 +546,7 @@ __global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt4(
         acc1[m] = 0.0f;
     }
 
+    #pragma unroll 1
     for (int b0 = 0; b0 < nb; b0 += 2) {
         if (b0 + half < nb) {
             const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
@@ -1017,55 +559,39 @@ __global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt4(
             muse_get_scale_min_k4_u32(ib_lo, hdr0.y, hdr0.z, hdr0.w, s0_lo, m0_lo);
             muse_get_scale_min_k4_u32(ib_hi, hdr0.y, hdr0.z, hdr0.w, s0_hi, m0_hi);
             const float d0_lo = dd0.x * (float)s0_lo;
-            const float b0_lo = dd0.y * (float)m0_lo;
+            const float b0_lo = (sub == 0) ? -(dd0.y * (float)m0_lo) : 0.0f;
             const float d0_hi = dd0.x * (float)s0_hi;
-            const float b0_hi = dd0.y * (float)m0_hi;
-            const int w0_lo0 = (int)(qv0.x & 0x0f0f0f0fu);
-            const int w0_lo1 = (int)(qv0.y & 0x0f0f0f0fu);
-            const int w0_hi0 = (int)((qv0.x >> 4) & 0x0f0f0f0fu);
-            const int w0_hi1 = (int)((qv0.y >> 4) & 0x0f0f0f0fu);
+            const float b0_hi = (sub == 0) ? -(dd0.y * (float)m0_hi) : 0.0f;
 
             float d1_lo = 0.0f, b1_lo = 0.0f, d1_hi = 0.0f, b1_hi = 0.0f;
-            int w1_lo0 = 0, w1_lo1 = 0, w1_hi0 = 0, w1_hi1 = 0;
             if (v1) {
                 const float2 dd1 = __half22float2(*reinterpret_cast<const __half2*>(&hdr1.x));
                 uint8_t s1_lo, m1_lo, s1_hi, m1_hi;
                 muse_get_scale_min_k4_u32(ib_lo, hdr1.y, hdr1.z, hdr1.w, s1_lo, m1_lo);
                 muse_get_scale_min_k4_u32(ib_hi, hdr1.y, hdr1.z, hdr1.w, s1_hi, m1_hi);
                 d1_lo = dd1.x * (float)s1_lo;
-                b1_lo = dd1.y * (float)m1_lo;
+                b1_lo = (sub == 0) ? -(dd1.y * (float)m1_lo) : 0.0f;
                 d1_hi = dd1.x * (float)s1_hi;
-                b1_hi = dd1.y * (float)m1_hi;
-                w1_lo0 = (int)(qv1.x & 0x0f0f0f0fu);
-                w1_lo1 = (int)(qv1.y & 0x0f0f0f0fu);
-                w1_hi0 = (int)((qv1.x >> 4) & 0x0f0f0f0fu);
-                w1_hi1 = (int)((qv1.y >> 4) & 0x0f0f0f0fu);
+                b1_hi = (sub == 0) ? -(dd1.y * (float)m1_hi) : 0.0f;
             }
 
+            const muse_block_q8_1* ym_lo = yb0;
             #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 if (m < M) {
-                    const muse_block_q8_1* ym_lo = yb0 + (size_t)m * nb32;
                     const muse_block_q8_1* ym_hi = ym_lo + 1;
                     const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(ym_lo->qs) + sub);
                     const float2 ds_lo = __ldg(&ym_lo->ds);
                     const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
                     const float2 ds_hi = __ldg(&ym_hi->ds);
-                    acc0[m] = fmaf(d0_lo * ds_lo.x, (float)__dp4a(w0_lo0, q8_lo.x, __dp4a(w0_lo1, q8_lo.y, 0)), acc0[m]);
-                    acc0[m] = fmaf(d0_hi * ds_hi.x, (float)__dp4a(w0_hi0, q8_hi.x, __dp4a(w0_hi1, q8_hi.y, 0)), acc0[m]);
-                    if (sub == 0) {
-                        acc0[m] = fmaf(-b0_lo, ds_lo.y, acc0[m]);
-                        acc0[m] = fmaf(-b0_hi, ds_hi.y, acc0[m]);
-                    }
+                    acc0[m] = fmaf(b0_lo, ds_lo.y, fmaf(d0_lo * ds_lo.x, (float)__dp4a((int)(qv0.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv0.y & 0x0f0f0f0fu), q8_lo.y, 0)), acc0[m]));
+                    acc0[m] = fmaf(b0_hi, ds_hi.y, fmaf(d0_hi * ds_hi.x, (float)__dp4a((int)((qv0.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv0.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), acc0[m]));
                     if (v1) {
-                        acc1[m] = fmaf(d1_lo * ds_lo.x, (float)__dp4a(w1_lo0, q8_lo.x, __dp4a(w1_lo1, q8_lo.y, 0)), acc1[m]);
-                        acc1[m] = fmaf(d1_hi * ds_hi.x, (float)__dp4a(w1_hi0, q8_hi.x, __dp4a(w1_hi1, q8_hi.y, 0)), acc1[m]);
-                        if (sub == 0) {
-                            acc1[m] = fmaf(-b1_lo, ds_lo.y, acc1[m]);
-                            acc1[m] = fmaf(-b1_hi, ds_hi.y, acc1[m]);
-                        }
+                        acc1[m] = fmaf(b1_lo, ds_lo.y, fmaf(d1_lo * ds_lo.x, (float)__dp4a((int)(qv1.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv1.y & 0x0f0f0f0fu), q8_lo.y, 0)), acc1[m]));
+                        acc1[m] = fmaf(b1_hi, ds_hi.y, fmaf(d1_hi * ds_hi.x, (float)__dp4a((int)((qv1.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv1.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), acc1[m]));
                     }
                 }
+                ym_lo += nb32;
             }
         }
         blk0 += 288u;
@@ -1088,7 +614,7 @@ __global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt4(
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_k_q8_1_mt8(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt8(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1097,83 +623,108 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_k_q8_1_mt8(
     int K
 ) {
     const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || M > 8 || K <= 0 || (K & 255) != 0) {
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    if (n0 >= N || M <= 0 || M > 8 || K <= 0 || (K & 255) != 0) {
         return;
     }
 
+    const bool v1 = (n0 + 1 < N);
     const int lane = (int)threadIdx.x & 31;
-    const int half = lane >> 4;
-    const int h_lane = lane & 15;
-    const int grp64 = h_lane >> 2;
-    const int sub = h_lane & 3;
-    const int ib_lo = grp64 * 2;
-    const int ib_hi = ib_lo + 1;
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int grp64 = ib >> 1;
+    const int is_hi = ib & 1;
 
     const int nb = K >> 8;
-    const size_t nb32 = (size_t)(K >> 5);
-    const uint8_t* blk = W + (size_t)n * (size_t)nb * 144u + (size_t)half * 144u;
-    const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)half * 8u + ib_lo;
+    const int nb32 = K >> 5;
+    const size_t row_bytes = (size_t)nb * 144u;
+    const uint8_t* blk0 = W + (size_t)n0 * row_bytes;
+    const uint8_t* blk1 = v1 ? (blk0 + row_bytes) : blk0;
+    const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8) + ib;
 
-    float acc[8];
+    float a0[8];
+    float a1[8];
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        acc[m] = 0.0f;
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
     }
 
-    for (int b0 = 0; b0 < nb; b0 += 2) {
-        if (b0 + half < nb) {
-            const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
-            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk + 16 + h_lane * 8));
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
-            uint8_t sc_lo, mn_lo, sc_hi, mn_hi;
-            muse_get_scale_min_k4_u32(ib_lo, hdr.y, hdr.z, hdr.w, sc_lo, mn_lo);
-            muse_get_scale_min_k4_u32(ib_hi, hdr.y, hdr.z, hdr.w, sc_hi, mn_hi);
-            const float d_sc_lo = dd.x * (float)sc_lo;
-            const float dm_mn_lo = dd.y * (float)mn_lo;
-            const float d_sc_hi = dd.x * (float)sc_hi;
-            const float dm_mn_hi = dd.y * (float)mn_hi;
-            const int w_lo0 = (int)(qv.x & 0x0f0f0f0fu);
-            const int w_lo1 = (int)(qv.y & 0x0f0f0f0fu);
-            const int w_hi0 = (int)((qv.x >> 4) & 0x0f0f0f0fu);
-            const int w_hi1 = (int)((qv.y >> 4) & 0x0f0f0f0fu);
+    #pragma unroll 1
+    for (int b = 0; b < nb; ++b) {
+        float d0, bm0, d1 = 0.0f, bm1 = 0.0f;
+        int w00, w01, w10 = 0, w11 = 0;
+        {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldg(reinterpret_cast<const uint4*>(blk0));
+            }
+            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
+            d0 = dd.x * (float)sc;
+            bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + grp64 * 32 + sub * 8));
+            w00 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
+            w01 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+        }
+        if (v1) {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldg(reinterpret_cast<const uint4*>(blk1));
+            }
+            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
+            d1 = dd.x * (float)sc;
+            bm1 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + grp64 * 32 + sub * 8));
+            w10 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
+            w11 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+        }
 
-            #pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                if (m < M) {
-                    const muse_block_q8_1* ym_lo = yb0 + (size_t)m * nb32;
-                    const muse_block_q8_1* ym_hi = ym_lo + 1;
-                    const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(ym_lo->qs) + sub);
-                    const float2 ds_lo = __ldg(&ym_lo->ds);
-                    const int dp_lo = __dp4a(w_lo0, q8_lo.x, __dp4a(w_lo1, q8_lo.y, 0));
-                    acc[m] = fmaf(d_sc_lo * ds_lo.x, (float)dp_lo, acc[m]);
-                    const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
-                    const float2 ds_hi = __ldg(&ym_hi->ds);
-                    const int dp_hi = __dp4a(w_hi0, q8_hi.x, __dp4a(w_hi1, q8_hi.y, 0));
-                    acc[m] = fmaf(d_sc_hi * ds_hi.x, (float)dp_hi, acc[m]);
-                    if (sub == 0) {
-                        acc[m] = fmaf(-dm_mn_lo, ds_lo.y, acc[m]);
-                        acc[m] = fmaf(-dm_mn_hi, ds_hi.y, acc[m]);
-                    }
+        const muse_block_q8_1* ym = yb0;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) {
+                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                const float2 ds = __ldg(&ym->ds);
+                a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
+                if (v1) {
+                    a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
                 }
             }
+            ym += nb32;
         }
-        blk += 288u;
-        yb0 += 16;
+        blk0 += 144u;
+        blk1 += 144u;
+        yb0 += 8;
     }
 
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
         if (m < M) {
-            const float v = muse_warp_reduce_sum(acc[m]);
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
             if (lane == 0) {
-                Y[(size_t)m * (size_t)N + n] = v;
+                Y[(size_t)m * (size_t)N + n0] = r0;
+                if (v1) {
+                    Y[(size_t)m * (size_t)N + n0 + 1] = r1;
+                }
             }
         }
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_k_q8_1_mt16(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt16(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1182,77 +733,102 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_k_q8_1_mt16(
     int K
 ) {
     const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || M > 16 || K <= 0 || (K & 255) != 0) {
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    if (n0 >= N || M <= 0 || M > 16 || K <= 0 || (K & 255) != 0) {
         return;
     }
 
+    const bool v1 = (n0 + 1 < N);
     const int lane = (int)threadIdx.x & 31;
-    const int half = lane >> 4;
-    const int h_lane = lane & 15;
-    const int grp64 = h_lane >> 2;
-    const int sub = h_lane & 3;
-    const int ib_lo = grp64 * 2;
-    const int ib_hi = ib_lo + 1;
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int grp64 = ib >> 1;
+    const int is_hi = ib & 1;
 
     const int nb = K >> 8;
-    const size_t nb32 = (size_t)(K >> 5);
-    const uint8_t* blk = W + (size_t)n * (size_t)nb * 144u + (size_t)half * 144u;
-    const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)half * 8u + ib_lo;
+    const int nb32 = K >> 5;
+    const size_t row_bytes = (size_t)nb * 144u;
+    const uint8_t* blk0 = W + (size_t)n0 * row_bytes;
+    const uint8_t* blk1 = v1 ? (blk0 + row_bytes) : blk0;
+    const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8) + ib;
 
-    float acc[16];
+    float a0[16];
+    float a1[16];
     #pragma unroll
     for (int m = 0; m < 16; ++m) {
-        acc[m] = 0.0f;
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
     }
 
-    for (int b0 = 0; b0 < nb; b0 += 2) {
-        if (b0 + half < nb) {
-            const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
-            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk + 16 + h_lane * 8));
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
-            uint8_t sc_lo, mn_lo, sc_hi, mn_hi;
-            muse_get_scale_min_k4_u32(ib_lo, hdr.y, hdr.z, hdr.w, sc_lo, mn_lo);
-            muse_get_scale_min_k4_u32(ib_hi, hdr.y, hdr.z, hdr.w, sc_hi, mn_hi);
-            const float d_sc_lo = dd.x * (float)sc_lo;
-            const float dm_mn_lo = dd.y * (float)mn_lo;
-            const float d_sc_hi = dd.x * (float)sc_hi;
-            const float dm_mn_hi = dd.y * (float)mn_hi;
-            const int w_lo0 = (int)(qv.x & 0x0f0f0f0fu);
-            const int w_lo1 = (int)(qv.y & 0x0f0f0f0fu);
-            const int w_hi0 = (int)((qv.x >> 4) & 0x0f0f0f0fu);
-            const int w_hi1 = (int)((qv.y >> 4) & 0x0f0f0f0fu);
+    #pragma unroll 1
+    for (int b = 0; b < nb; ++b) {
+        float d0, bm0, d1 = 0.0f, bm1 = 0.0f;
+        int w00, w01, w10 = 0, w11 = 0;
+        {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldg(reinterpret_cast<const uint4*>(blk0));
+            }
+            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
+            d0 = dd.x * (float)sc;
+            bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + grp64 * 32 + sub * 8));
+            w00 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
+            w01 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+        }
+        if (v1) {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldg(reinterpret_cast<const uint4*>(blk1));
+            }
+            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
+            d1 = dd.x * (float)sc;
+            bm1 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + grp64 * 32 + sub * 8));
+            w10 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
+            w11 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+        }
 
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                if (m < M) {
-                    const muse_block_q8_1* ym_lo = yb0 + (size_t)m * nb32;
-                    const muse_block_q8_1* ym_hi = ym_lo + 1;
-                    const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(ym_lo->qs) + sub);
-                    const float2 ds_lo = __ldg(&ym_lo->ds);
-                    const int dp_lo = __dp4a(w_lo0, q8_lo.x, __dp4a(w_lo1, q8_lo.y, 0));
-                    acc[m] = fmaf(d_sc_lo * ds_lo.x, (float)dp_lo, acc[m]);
-                    const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
-                    const float2 ds_hi = __ldg(&ym_hi->ds);
-                    const int dp_hi = __dp4a(w_hi0, q8_hi.x, __dp4a(w_hi1, q8_hi.y, 0));
-                    acc[m] = fmaf(d_sc_hi * ds_hi.x, (float)dp_hi, acc[m]);
-                    if (sub == 0) {
-                        acc[m] = fmaf(-dm_mn_lo, ds_lo.y, acc[m]);
-                        acc[m] = fmaf(-dm_mn_hi, ds_hi.y, acc[m]);
-                    }
+        const muse_block_q8_1* ym = yb0;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < M) {
+                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                const float2 ds = __ldg(&ym->ds);
+                a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
+                if (v1) {
+                    a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
                 }
             }
+            ym += nb32;
         }
-        blk += 288u;
-        yb0 += 16;
+        blk0 += 144u;
+        blk1 += 144u;
+        yb0 += 8;
     }
 
     #pragma unroll
     for (int m = 0; m < 16; ++m) {
         if (m < M) {
-            const float v = muse_warp_reduce_sum(acc[m]);
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
             if (lane == 0) {
-                Y[(size_t)m * (size_t)N + n] = v;
+                Y[(size_t)m * (size_t)N + n0] = r0;
+                if (v1) {
+                    Y[(size_t)m * (size_t)N + n0 + 1] = r1;
+                }
             }
         }
     }
@@ -1622,7 +1198,7 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_k_swiglu_q8_1_mt16(
     muse_gemv_q4_k_swiglu_q8_1_mt_impl<16>(W_gate, W_up, X_q8, out_f32, out_q8_1, M, N, K, s_mid);
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_k_q8_1(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1631,29 +1207,104 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_k_q8_1(
     int K
 ) {
     const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 255) != 0) {
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    const int m0 = (int)blockIdx.y * 8;
+    if (n0 >= N || m0 >= M || K <= 0 || (K & 255) != 0) {
         return;
     }
-    const size_t x_stride = (size_t)(K >> 5) * sizeof(muse_block_q8_1);
-    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
-        const int mc = min(8, M - m0);
-        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
-        float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_q4_k_q8_1_impl<1>(W, xm, ym, n, N, K); break;
-            case 2: muse_gemv_q4_k_q8_1_impl<2>(W, xm, ym, n, N, K); break;
-            case 3: muse_gemv_q4_k_q8_1_impl<3>(W, xm, ym, n, N, K); break;
-            case 4: muse_gemv_q4_k_q8_1_impl<4>(W, xm, ym, n, N, K); break;
-            case 5: muse_gemv_q4_k_q8_1_impl<5>(W, xm, ym, n, N, K); break;
-            case 6: muse_gemv_q4_k_q8_1_impl<6>(W, xm, ym, n, N, K); break;
-            case 7: muse_gemv_q4_k_q8_1_impl<7>(W, xm, ym, n, N, K); break;
-            default: muse_gemv_q4_k_q8_1_impl<8>(W, xm, ym, n, N, K); break;
+    const int mc = min(8, M - m0);
+    const bool v1 = (n0 + 1 < N);
+    const int lane = (int)threadIdx.x & 31;
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int grp64 = ib >> 1;
+    const int is_hi = ib & 1;
+    const int nb = K >> 8;
+    const int nb32 = K >> 5;
+    const size_t row_bytes = (size_t)nb * 144u;
+    const uint8_t* blk0 = W + (size_t)n0 * row_bytes;
+    const uint8_t* blk1 = v1 ? (blk0 + row_bytes) : blk0;
+    const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb32 + ib;
+    float a0[8];
+    float a1[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = 0; b < nb; ++b) {
+        float d0, bm0, d1 = 0.0f, bm1 = 0.0f;
+        int w00, w01, w10 = 0, w11 = 0;
+        {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldg(reinterpret_cast<const uint4*>(blk0));
+            }
+            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
+            d0 = dd.x * (float)sc;
+            bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + grp64 * 32 + sub * 8));
+            w00 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
+            w01 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+        }
+        if (v1) {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldg(reinterpret_cast<const uint4*>(blk1));
+            }
+            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
+            d1 = dd.x * (float)sc;
+            bm1 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + grp64 * 32 + sub * 8));
+            w10 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
+            w11 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+        }
+        const muse_block_q8_1* ym = yb0;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                const float2 ds = __ldg(&ym->ds);
+                a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
+                if (v1) {
+                    a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
+                }
+            }
+            ym += nb32;
+        }
+        blk0 += 144u;
+        blk1 += 144u;
+        yb0 += 8;
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n0] = r0;
+                if (v1) {
+                    Y[(size_t)(m0 + m) * (size_t)N + n0 + 1] = r1;
+                }
+            }
         }
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_k_small_n_q8_1(
+__global__ void __launch_bounds__(256, 4) k_muse_gemv_q4_k_small_n_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1671,21 +1322,12 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_k_small_n_q8_1(
         const int mc = min(8, M - m0);
         const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
         float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_q4_k_small_n_impl<1>(W, xm, ym, n, N, K, s_warp); break;
-            case 2: muse_gemv_q4_k_small_n_impl<2>(W, xm, ym, n, N, K, s_warp); break;
-            case 3: muse_gemv_q4_k_small_n_impl<3>(W, xm, ym, n, N, K, s_warp); break;
-            case 4: muse_gemv_q4_k_small_n_impl<4>(W, xm, ym, n, N, K, s_warp); break;
-            case 5: muse_gemv_q4_k_small_n_impl<5>(W, xm, ym, n, N, K, s_warp); break;
-            case 6: muse_gemv_q4_k_small_n_impl<6>(W, xm, ym, n, N, K, s_warp); break;
-            case 7: muse_gemv_q4_k_small_n_impl<7>(W, xm, ym, n, N, K, s_warp); break;
-            default: muse_gemv_q4_k_small_n_impl<8>(W, xm, ym, n, N, K, s_warp); break;
-        }
+        muse_gemv_q4_k_small_n_mc8(W, xm, ym, mc, n, N, K, s_warp);
         __syncthreads();
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_0_q8_1(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_0_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1694,29 +1336,65 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_0_q8_1(
     int K
 ) {
     const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 31) != 0) {
+    const int n = (int)blockIdx.x * 4 + wid;
+    const int m0 = (int)blockIdx.y * 8;
+    if (n >= N || m0 >= M || K <= 0 || (K & 31) != 0) {
         return;
     }
-    const size_t x_stride = (size_t)(K >> 5) * sizeof(muse_block_q8_1);
-    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
-        const int mc = min(8, M - m0);
-        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
-        float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_q4_0_q8_1_impl<1>(W, xm, ym, n, N, K); break;
-            case 2: muse_gemv_q4_0_q8_1_impl<2>(W, xm, ym, n, N, K); break;
-            case 3: muse_gemv_q4_0_q8_1_impl<3>(W, xm, ym, n, N, K); break;
-            case 4: muse_gemv_q4_0_q8_1_impl<4>(W, xm, ym, n, N, K); break;
-            case 5: muse_gemv_q4_0_q8_1_impl<5>(W, xm, ym, n, N, K); break;
-            case 6: muse_gemv_q4_0_q8_1_impl<6>(W, xm, ym, n, N, K); break;
-            case 7: muse_gemv_q4_0_q8_1_impl<7>(W, xm, ym, n, N, K); break;
-            default: muse_gemv_q4_0_q8_1_impl<8>(W, xm, ym, n, N, K); break;
+    const int mc = min(8, M - m0);
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 5;
+    const uint8_t* wr = W + (size_t)n * (size_t)nb * 18u;
+    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb;
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        acc[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t* blk = wr + (size_t)b * 18u;
+        const uint16_t dh = __ldcs(reinterpret_cast<const uint16_t*>(blk));
+        const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
+        const uint32_t q0 = muse_load_u32_ldcs_aligned2(blk + 2);
+        const uint32_t q1 = muse_load_u32_ldcs_aligned2(blk + 6);
+        const uint32_t q2 = muse_load_u32_ldcs_aligned2(blk + 10);
+        const uint32_t q3 = muse_load_u32_ldcs_aligned2(blk + 14);
+        const muse_block_q8_1* ym = xb + b;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const float2 ds = __ldg(&ym->ds);
+                const int2* qp = reinterpret_cast<const int2*>(ym->qs);
+                const int2 x0 = __ldg(qp + 0);
+                const int2 x1 = __ldg(qp + 1);
+                const int2 x2 = __ldg(qp + 2);
+                const int2 x3 = __ldg(qp + 3);
+                int dp = __dp4a((int)(q0 & 0x0f0f0f0fu), x0.x, 0);
+                dp = __dp4a((int)(q1 & 0x0f0f0f0fu), x0.y, dp);
+                dp = __dp4a((int)(q2 & 0x0f0f0f0fu), x1.x, dp);
+                dp = __dp4a((int)(q3 & 0x0f0f0f0fu), x1.y, dp);
+                dp = __dp4a((int)((q0 >> 4) & 0x0f0f0f0fu), x2.x, dp);
+                dp = __dp4a((int)((q1 >> 4) & 0x0f0f0f0fu), x2.y, dp);
+                dp = __dp4a((int)((q2 >> 4) & 0x0f0f0f0fu), x3.x, dp);
+                dp = __dp4a((int)((q3 >> 4) & 0x0f0f0f0fu), x3.y, dp);
+                acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
+            }
+            ym += nb;
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float v = muse_warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n] = v;
+            }
         }
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_0_small_n_q8_1(
+__global__ void __launch_bounds__(256, 4) k_muse_gemv_q4_0_small_n_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1734,16 +1412,7 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_0_small_n_q8_1(
         const int mc = min(8, M - m0);
         const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
         float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_q4_0_small_n_impl<1>(W, xm, ym, n, N, K, s_warp); break;
-            case 2: muse_gemv_q4_0_small_n_impl<2>(W, xm, ym, n, N, K, s_warp); break;
-            case 3: muse_gemv_q4_0_small_n_impl<3>(W, xm, ym, n, N, K, s_warp); break;
-            case 4: muse_gemv_q4_0_small_n_impl<4>(W, xm, ym, n, N, K, s_warp); break;
-            case 5: muse_gemv_q4_0_small_n_impl<5>(W, xm, ym, n, N, K, s_warp); break;
-            case 6: muse_gemv_q4_0_small_n_impl<6>(W, xm, ym, n, N, K, s_warp); break;
-            case 7: muse_gemv_q4_0_small_n_impl<7>(W, xm, ym, n, N, K, s_warp); break;
-            default: muse_gemv_q4_0_small_n_impl<8>(W, xm, ym, n, N, K, s_warp); break;
-        }
+        muse_gemv_q4_0_small_n_mc8(W, xm, ym, mc, n, N, K, s_warp);
         __syncthreads();
     }
 }
@@ -1769,7 +1438,7 @@ __global__ void __launch_bounds__(256, 4) k_muse_repack_q4_0_to_soa(
     qs_out[bi] = q4;
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_0_soa_q8_1(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_0_soa_q8_1(
     const uint8_t* __restrict__ W_soa,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1778,29 +1447,90 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_0_soa_q8_1(
     int K
 ) {
     const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 31) != 0) {
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    const int m0 = (int)blockIdx.y * 8;
+    if (n0 >= N || m0 >= M || K <= 0 || (K & 31) != 0) {
         return;
     }
-    const size_t x_stride = (size_t)(K >> 5) * sizeof(muse_block_q8_1);
-    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
-        const int mc = min(8, M - m0);
-        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
-        float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_q4_0_soa_q8_1_impl<1>(W_soa, xm, ym, n, N, K); break;
-            case 2: muse_gemv_q4_0_soa_q8_1_impl<2>(W_soa, xm, ym, n, N, K); break;
-            case 3: muse_gemv_q4_0_soa_q8_1_impl<3>(W_soa, xm, ym, n, N, K); break;
-            case 4: muse_gemv_q4_0_soa_q8_1_impl<4>(W_soa, xm, ym, n, N, K); break;
-            case 5: muse_gemv_q4_0_soa_q8_1_impl<5>(W_soa, xm, ym, n, N, K); break;
-            case 6: muse_gemv_q4_0_soa_q8_1_impl<6>(W_soa, xm, ym, n, N, K); break;
-            case 7: muse_gemv_q4_0_soa_q8_1_impl<7>(W_soa, xm, ym, n, N, K); break;
-            default: muse_gemv_q4_0_soa_q8_1_impl<8>(W_soa, xm, ym, n, N, K); break;
+    const int mc = min(8, M - m0);
+    const bool has1 = (n0 + 1 < N);
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 5;
+    const size_t total_blks = (size_t)N * (size_t)nb;
+    const uint4* qs_all = reinterpret_cast<const uint4*>(W_soa);
+    const uint16_t* d_all = reinterpret_cast<const uint16_t*>(W_soa + total_blks * 16u);
+    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb;
+    float a0[8];
+    float a1[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = lane; b < nb; b += 32) {
+        const size_t bi0 = (size_t)n0 * (size_t)nb + (size_t)b;
+        const uint4 q0 = __ldcs(qs_all + bi0);
+        const uint16_t dh0 = __ldcs(d_all + bi0);
+        const float dw0 = __half2float(*reinterpret_cast<const __half*>(&dh0));
+        uint4 q1 = make_uint4(0u, 0u, 0u, 0u);
+        float dw1 = 0.0f;
+        if (has1) {
+            const size_t bi1 = bi0 + (size_t)nb;
+            q1 = __ldcs(qs_all + bi1);
+            const uint16_t dh1 = __ldcs(d_all + bi1);
+            dw1 = __half2float(*reinterpret_cast<const __half*>(&dh1));
+        }
+        const muse_block_q8_1* ym = xb + b;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const float2 ds = __ldg(&ym->ds);
+                const int2* qp = reinterpret_cast<const int2*>(ym->qs);
+                const int2 x0 = __ldg(qp + 0);
+                const int2 x1 = __ldg(qp + 1);
+                const int2 x2 = __ldg(qp + 2);
+                const int2 x3 = __ldg(qp + 3);
+                int dp0 = __dp4a((int)(q0.x & 0x0f0f0f0fu), x0.x, 0);
+                dp0 = __dp4a((int)(q0.y & 0x0f0f0f0fu), x0.y, dp0);
+                dp0 = __dp4a((int)(q0.z & 0x0f0f0f0fu), x1.x, dp0);
+                dp0 = __dp4a((int)(q0.w & 0x0f0f0f0fu), x1.y, dp0);
+                dp0 = __dp4a((int)((q0.x >> 4) & 0x0f0f0f0fu), x2.x, dp0);
+                dp0 = __dp4a((int)((q0.y >> 4) & 0x0f0f0f0fu), x2.y, dp0);
+                dp0 = __dp4a((int)((q0.z >> 4) & 0x0f0f0f0fu), x3.x, dp0);
+                dp0 = __dp4a((int)((q0.w >> 4) & 0x0f0f0f0fu), x3.y, dp0);
+                a0[m] = fmaf(dw0, fmaf(ds.x, (float)dp0, -8.0f * ds.y), a0[m]);
+                if (has1) {
+                    int dp1 = __dp4a((int)(q1.x & 0x0f0f0f0fu), x0.x, 0);
+                    dp1 = __dp4a((int)(q1.y & 0x0f0f0f0fu), x0.y, dp1);
+                    dp1 = __dp4a((int)(q1.z & 0x0f0f0f0fu), x1.x, dp1);
+                    dp1 = __dp4a((int)(q1.w & 0x0f0f0f0fu), x1.y, dp1);
+                    dp1 = __dp4a((int)((q1.x >> 4) & 0x0f0f0f0fu), x2.x, dp1);
+                    dp1 = __dp4a((int)((q1.y >> 4) & 0x0f0f0f0fu), x2.y, dp1);
+                    dp1 = __dp4a((int)((q1.z >> 4) & 0x0f0f0f0fu), x3.x, dp1);
+                    dp1 = __dp4a((int)((q1.w >> 4) & 0x0f0f0f0fu), x3.y, dp1);
+                    a1[m] = fmaf(dw1, fmaf(ds.x, (float)dp1, -8.0f * ds.y), a1[m]);
+                }
+            }
+            ym += nb;
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n0] = r0;
+                if (has1) {
+                    Y[(size_t)(m0 + m) * (size_t)N + n0 + 1] = r1;
+                }
+            }
         }
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q8_0_q8_1(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q8_0_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1809,29 +1539,72 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q8_0_q8_1(
     int K
 ) {
     const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 31) != 0) {
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    const int m0 = (int)blockIdx.y * 8;
+    if (n0 >= N || m0 >= M || K <= 0 || (K & 31) != 0) {
         return;
     }
-    const size_t x_stride = (size_t)(K >> 5) * sizeof(muse_block_q8_1);
-    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
-        const int mc = min(8, M - m0);
-        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
-        float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_q8_0_q8_1_impl<1>(W, xm, ym, n, N, K); break;
-            case 2: muse_gemv_q8_0_q8_1_impl<2>(W, xm, ym, n, N, K); break;
-            case 3: muse_gemv_q8_0_q8_1_impl<3>(W, xm, ym, n, N, K); break;
-            case 4: muse_gemv_q8_0_q8_1_impl<4>(W, xm, ym, n, N, K); break;
-            case 5: muse_gemv_q8_0_q8_1_impl<5>(W, xm, ym, n, N, K); break;
-            case 6: muse_gemv_q8_0_q8_1_impl<6>(W, xm, ym, n, N, K); break;
-            case 7: muse_gemv_q8_0_q8_1_impl<7>(W, xm, ym, n, N, K); break;
-            default: muse_gemv_q8_0_q8_1_impl<8>(W, xm, ym, n, N, K); break;
+    const int mc = min(8, M - m0);
+    const bool has1 = (n0 + 1 < N);
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 5;
+    const size_t rb = (size_t)nb * 34u;
+    const uint8_t* wr0 = W + (size_t)n0 * rb;
+    const uint8_t* wr1 = has1 ? (wr0 + rb) : wr0;
+    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb;
+    const int grp = lane >> 3;
+    const int sub = lane & 7;
+    float a0[8];
+    float a1[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = grp; b < nb; b += 4) {
+        const uint8_t* b0 = wr0 + (size_t)b * 34u;
+        const uint16_t dh0 = __ldcs(reinterpret_cast<const uint16_t*>(b0));
+        const float dw0 = __half2float(*reinterpret_cast<const __half*>(&dh0));
+        const int w0 = (int)muse_load_u32_ldcs_aligned2(b0 + 2 + sub * 4);
+        float dw1 = 0.0f;
+        int w1 = 0;
+        if (has1) {
+            const uint8_t* b1 = wr1 + (size_t)b * 34u;
+            const uint16_t dh1 = __ldcs(reinterpret_cast<const uint16_t*>(b1));
+            dw1 = __half2float(*reinterpret_cast<const __half*>(&dh1));
+            w1 = (int)muse_load_u32_ldcs_aligned2(b1 + 2 + sub * 4);
+        }
+        const muse_block_q8_1* ym = xb + b;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const int q4 = __ldg(reinterpret_cast<const int*>(ym->qs) + sub);
+                const float dx = __ldg(&ym->ds.x);
+                a0[m] = fmaf(dw0 * dx, (float)__dp4a(w0, q4, 0), a0[m]);
+                if (has1) {
+                    a1[m] = fmaf(dw1 * dx, (float)__dp4a(w1, q4, 0), a1[m]);
+                }
+            }
+            ym += nb;
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n0] = r0;
+                if (has1) {
+                    Y[(size_t)(m0 + m) * (size_t)N + n0 + 1] = r1;
+                }
+            }
         }
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q8_0_small_n_q8_1(
+__global__ void __launch_bounds__(256, 4) k_muse_gemv_q8_0_small_n_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1849,21 +1622,12 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q8_0_small_n_q8_1(
         const int mc = min(8, M - m0);
         const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
         float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_q8_0_small_n_impl<1>(W, xm, ym, n, N, K, s_warp); break;
-            case 2: muse_gemv_q8_0_small_n_impl<2>(W, xm, ym, n, N, K, s_warp); break;
-            case 3: muse_gemv_q8_0_small_n_impl<3>(W, xm, ym, n, N, K, s_warp); break;
-            case 4: muse_gemv_q8_0_small_n_impl<4>(W, xm, ym, n, N, K, s_warp); break;
-            case 5: muse_gemv_q8_0_small_n_impl<5>(W, xm, ym, n, N, K, s_warp); break;
-            case 6: muse_gemv_q8_0_small_n_impl<6>(W, xm, ym, n, N, K, s_warp); break;
-            case 7: muse_gemv_q8_0_small_n_impl<7>(W, xm, ym, n, N, K, s_warp); break;
-            default: muse_gemv_q8_0_small_n_impl<8>(W, xm, ym, n, N, K, s_warp); break;
-        }
+        muse_gemv_q8_0_small_n_mc8(W, xm, ym, mc, n, N, K, s_warp);
         __syncthreads();
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q5_k_q8_1(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q5_k_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -1872,297 +1636,39 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q5_k_q8_1(
     int K
 ) {
     const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 255) != 0) {
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    const int m0 = (int)blockIdx.y * 8;
+    if (n0 >= N || m0 >= M || K <= 0 || (K & 255) != 0) {
         return;
     }
-    const size_t x_stride = (size_t)(K >> 5) * sizeof(muse_block_q8_1);
-    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
-        const int mc = min(8, M - m0);
-        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
-        float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_q5_k_q8_1_impl<1>(W, xm, ym, n, N, K); break;
-            case 2: muse_gemv_q5_k_q8_1_impl<2>(W, xm, ym, n, N, K); break;
-            case 3: muse_gemv_q5_k_q8_1_impl<3>(W, xm, ym, n, N, K); break;
-            case 4: muse_gemv_q5_k_q8_1_impl<4>(W, xm, ym, n, N, K); break;
-            case 5: muse_gemv_q5_k_q8_1_impl<5>(W, xm, ym, n, N, K); break;
-            case 6: muse_gemv_q5_k_q8_1_impl<6>(W, xm, ym, n, N, K); break;
-            case 7: muse_gemv_q5_k_q8_1_impl<7>(W, xm, ym, n, N, K); break;
-            default: muse_gemv_q5_k_q8_1_impl<8>(W, xm, ym, n, N, K); break;
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q6_k_q8_1(
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
-    int M,
-    int N,
-    int K
-) {
-    const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 255) != 0) {
-        return;
-    }
-    const size_t x_stride = (size_t)(K >> 5) * sizeof(muse_block_q8_1);
-    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
-        const int mc = min(8, M - m0);
-        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
-        float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_q6_k_q8_1_impl<1>(W, xm, ym, n, N, K); break;
-            case 2: muse_gemv_q6_k_q8_1_impl<2>(W, xm, ym, n, N, K); break;
-            case 3: muse_gemv_q6_k_q8_1_impl<3>(W, xm, ym, n, N, K); break;
-            case 4: muse_gemv_q6_k_q8_1_impl<4>(W, xm, ym, n, N, K); break;
-            case 5: muse_gemv_q6_k_q8_1_impl<5>(W, xm, ym, n, N, K); break;
-            case 6: muse_gemv_q6_k_q8_1_impl<6>(W, xm, ym, n, N, K); break;
-            case 7: muse_gemv_q6_k_q8_1_impl<7>(W, xm, ym, n, N, K); break;
-            default: muse_gemv_q6_k_q8_1_impl<8>(W, xm, ym, n, N, K); break;
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_0_q8_1_mt16(
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
-    int M,
-    int N,
-    int K
-) {
-    const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 31) != 0) {
-        return;
-    }
-    const int lane = (int)threadIdx.x & 31;
-    const int nb = K >> 5;
-    const uint8_t* wr = W + (size_t)n * (size_t)nb * 18u;
-    const muse_block_q8_1* x_all = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-    for (int m0 = (int)blockIdx.y * 16; m0 < M; m0 += (int)gridDim.y * 16) {
-        const int mc = min(16, M - m0);
-        const muse_block_q8_1* xb = x_all + (size_t)m0 * (size_t)nb;
-        float acc[16];
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            acc[m] = 0.0f;
-        }
-        for (int b = lane; b < nb; b += 32) {
-            const uint8_t* blk = wr + (size_t)b * 18u;
-            const uint16_t dh = __ldcs(reinterpret_cast<const uint16_t*>(blk));
-            const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
-            const uint32_t q0 = muse_load_u32_ldcs_aligned2(blk + 2);
-            const uint32_t q1 = muse_load_u32_ldcs_aligned2(blk + 6);
-            const uint32_t q2 = muse_load_u32_ldcs_aligned2(blk + 10);
-            const uint32_t q3 = muse_load_u32_ldcs_aligned2(blk + 14);
-            const int lo0 = (int)(q0 & 0x0f0f0f0fu);
-            const int hi0 = (int)((q0 >> 4) & 0x0f0f0f0fu);
-            const int lo1 = (int)(q1 & 0x0f0f0f0fu);
-            const int hi1 = (int)((q1 >> 4) & 0x0f0f0f0fu);
-            const int lo2 = (int)(q2 & 0x0f0f0f0fu);
-            const int hi2 = (int)((q2 >> 4) & 0x0f0f0f0fu);
-            const int lo3 = (int)(q3 & 0x0f0f0f0fu);
-            const int hi3 = (int)((q3 >> 4) & 0x0f0f0f0fu);
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                if (m < mc) {
-                    const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb + (size_t)b;
-                    const float2 ds = __ldg(&yb->ds);
-                    const int2* qp = reinterpret_cast<const int2*>(yb->qs);
-                    const int2 x0 = __ldg(qp + 0);
-                    const int2 x1 = __ldg(qp + 1);
-                    const int2 x2 = __ldg(qp + 2);
-                    const int2 x3 = __ldg(qp + 3);
-                    int dp = __dp4a(lo0, x0.x, 0);
-                    dp = __dp4a(lo1, x0.y, dp);
-                    dp = __dp4a(lo2, x1.x, dp);
-                    dp = __dp4a(lo3, x1.y, dp);
-                    dp = __dp4a(hi0, x2.x, dp);
-                    dp = __dp4a(hi1, x2.y, dp);
-                    dp = __dp4a(hi2, x3.x, dp);
-                    dp = __dp4a(hi3, x3.y, dp);
-                    acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
-                }
-            }
-        }
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            if (m < mc) {
-                const float v = muse_warp_reduce_sum(acc[m]);
-                if (lane == 0) {
-                    Y[(size_t)(m0 + m) * (size_t)N + n] = v;
-                }
-            }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q4_0_soa_q8_1_mt16(
-    const uint8_t* __restrict__ W_soa,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
-    int M,
-    int N,
-    int K
-) {
-    const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 31) != 0) {
-        return;
-    }
-    const int lane = (int)threadIdx.x & 31;
-    const int nb = K >> 5;
-    const size_t total_blks = (size_t)N * (size_t)nb;
-    const uint4* qs_all = reinterpret_cast<const uint4*>(W_soa);
-    const uint16_t* d_all = reinterpret_cast<const uint16_t*>(W_soa + total_blks * 16u);
-    const muse_block_q8_1* x_all = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-    for (int m0 = (int)blockIdx.y * 16; m0 < M; m0 += (int)gridDim.y * 16) {
-        const int mc = min(16, M - m0);
-        const muse_block_q8_1* xb = x_all + (size_t)m0 * (size_t)nb;
-        float acc[16];
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            acc[m] = 0.0f;
-        }
-        for (int b = lane; b < nb; b += 32) {
-            const size_t bi = (size_t)n * (size_t)nb + (size_t)b;
-            const uint4 q4 = __ldcs(qs_all + bi);
-            const uint16_t dh = __ldcs(d_all + bi);
-            const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
-            const int lo0 = (int)(q4.x & 0x0f0f0f0fu);
-            const int hi0 = (int)((q4.x >> 4) & 0x0f0f0f0fu);
-            const int lo1 = (int)(q4.y & 0x0f0f0f0fu);
-            const int hi1 = (int)((q4.y >> 4) & 0x0f0f0f0fu);
-            const int lo2 = (int)(q4.z & 0x0f0f0f0fu);
-            const int hi2 = (int)((q4.z >> 4) & 0x0f0f0f0fu);
-            const int lo3 = (int)(q4.w & 0x0f0f0f0fu);
-            const int hi3 = (int)((q4.w >> 4) & 0x0f0f0f0fu);
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                if (m < mc) {
-                    const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb + (size_t)b;
-                    const float2 ds = __ldg(&yb->ds);
-                    const int2* qp = reinterpret_cast<const int2*>(yb->qs);
-                    const int2 x0 = __ldg(qp + 0);
-                    const int2 x1 = __ldg(qp + 1);
-                    const int2 x2 = __ldg(qp + 2);
-                    const int2 x3 = __ldg(qp + 3);
-                    int dp = __dp4a(lo0, x0.x, 0);
-                    dp = __dp4a(lo1, x0.y, dp);
-                    dp = __dp4a(lo2, x1.x, dp);
-                    dp = __dp4a(lo3, x1.y, dp);
-                    dp = __dp4a(hi0, x2.x, dp);
-                    dp = __dp4a(hi1, x2.y, dp);
-                    dp = __dp4a(hi2, x3.x, dp);
-                    dp = __dp4a(hi3, x3.y, dp);
-                    acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
-                }
-            }
-        }
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            if (m < mc) {
-                const float v = muse_warp_reduce_sum(acc[m]);
-                if (lane == 0) {
-                    Y[(size_t)(m0 + m) * (size_t)N + n] = v;
-                }
-            }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q8_0_q8_1_mt16(
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
-    int M,
-    int N,
-    int K
-) {
-    const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 31) != 0) {
-        return;
-    }
-    const int lane = (int)threadIdx.x & 31;
-    const int nb = K >> 5;
-    const uint8_t* wr = W + (size_t)n * (size_t)nb * 34u;
-    const muse_block_q8_1* x_all = reinterpret_cast<const muse_block_q8_1*>(X_q8);
-    const int grp = lane >> 3;
-    const int sub = lane & 7;
-    for (int m0 = (int)blockIdx.y * 16; m0 < M; m0 += (int)gridDim.y * 16) {
-        const int mc = min(16, M - m0);
-        const muse_block_q8_1* xb = x_all + (size_t)m0 * (size_t)nb;
-        float acc[16];
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            acc[m] = 0.0f;
-        }
-        for (int b = grp; b < nb; b += 4) {
-            const uint8_t* blk = wr + (size_t)b * 34u;
-            const uint16_t dh = __ldcs(reinterpret_cast<const uint16_t*>(blk));
-            const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
-            const int w4 = (int)muse_load_u32_ldcs_aligned2(blk + 2 + sub * 4);
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                if (m < mc) {
-                    const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb + (size_t)b;
-                    const int q4 = __ldg(reinterpret_cast<const int*>(yb->qs) + sub);
-                    const int dp = __dp4a(w4, q4, 0);
-                    acc[m] = fmaf(dw * __ldg(&yb->ds.x), (float)dp, acc[m]);
-                }
-            }
-        }
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            if (m < mc) {
-                const float v = muse_warp_reduce_sum(acc[m]);
-                if (lane == 0) {
-                    Y[(size_t)(m0 + m) * (size_t)N + n] = v;
-                }
-            }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q5_k_q8_1_mt16(
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ X_q8,
-    float* __restrict__ Y,
-    int M,
-    int N,
-    int K
-) {
-    const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 255) != 0) {
-        return;
-    }
+    const int mc = min(8, M - m0);
+    const bool has1 = (n0 + 1 < N);
     const int lane = (int)threadIdx.x & 31;
     const int nb = K >> 8;
     const int nb32 = K >> 5;
-    const uint8_t* wr = W + (size_t)n * (size_t)nb * 176u;
-    const muse_block_q8_1* x_all = reinterpret_cast<const muse_block_q8_1*>(X_q8);
+    const size_t rb = (size_t)nb * 176u;
+    const uint8_t* blk0 = W + (size_t)n0 * rb;
+    const uint8_t* blk1 = has1 ? (blk0 + rb) : blk0;
     const int ib = lane >> 2;
     const int sub = lane & 3;
     const int is_hi = ib & 1;
     const int grp64 = ib >> 1;
-    for (int m0 = (int)blockIdx.y * 16; m0 < M; m0 += (int)gridDim.y * 16) {
-        const int mc = min(16, M - m0);
-        const muse_block_q8_1* xb = x_all + (size_t)m0 * (size_t)nb32;
-        float acc[16];
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            acc[m] = 0.0f;
-        }
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = wr + (size_t)b * 176u;
+    const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb32 + ib;
+    float a0[8];
+    float a1[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = 0; b < nb; ++b) {
+        float d0, bm0, d1 = 0.0f, bm1 = 0.0f;
+        int w00, w01, w10 = 0, w11 = 0;
+        {
             uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
             if (lane == 0) {
-                hdr = __ldcs(reinterpret_cast<const uint4*>(blk));
+                hdr = __ldcs(reinterpret_cast<const uint4*>(blk0));
             }
             const uint32_t dd_bits = __shfl_sync(0xffffffffu, hdr.x, 0);
             const uint32_t sc0 = __shfl_sync(0xffffffffu, hdr.y, 0);
@@ -2171,41 +1677,65 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q5_k_q8_1_mt16(
             const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&dd_bits));
             uint8_t sc, mn;
             muse_get_scale_min_k4_u32(ib, sc0, sc1, sc2, sc, mn);
-            const float d_sc = dd.x * (float)sc;
-            const float dm_mn = dd.y * (float)mn;
-            const uint2 qh_v = __ldg(reinterpret_cast<const uint2*>(blk + 16 + sub * 8));
-            const uint2 qs_v = __ldg(reinterpret_cast<const uint2*>(blk + 48 + grp64 * 32 + sub * 8));
-            const uint32_t hb0 = ((qh_v.x >> ib) & 0x01010101u) << 4;
-            const uint32_t hb1 = ((qh_v.y >> ib) & 0x01010101u) << 4;
-            const uint32_t w0 = ((is_hi ? (qs_v.x >> 4) : qs_v.x) & 0x0f0f0f0fu) | hb0;
-            const uint32_t w1 = ((is_hi ? (qs_v.y >> 4) : qs_v.y) & 0x0f0f0f0fu) | hb1;
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                if (m < mc) {
-                    const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb32 + (size_t)b * 8u + ib;
-                    const int2 q8 = __ldg(reinterpret_cast<const int2*>(yb->qs) + sub);
-                    const int dp = __dp4a((int)w0, q8.x, __dp4a((int)w1, q8.y, 0));
-                    const float2 ds = __ldg(&yb->ds);
-                    acc[m] = fmaf(d_sc * ds.x, (float)dp, acc[m]);
-                    if (sub == 0) {
-                        acc[m] = fmaf(-dm_mn, ds.y, acc[m]);
-                    }
+            d0 = dd.x * (float)sc;
+            bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qh_v = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + sub * 8));
+            const uint2 qs_v = __ldg(reinterpret_cast<const uint2*>(blk0 + 48 + grp64 * 32 + sub * 8));
+            w00 = (int)(((is_hi ? (qs_v.x >> 4) : qs_v.x) & 0x0f0f0f0fu) | (((qh_v.x >> ib) & 0x01010101u) << 4));
+            w01 = (int)(((is_hi ? (qs_v.y >> 4) : qs_v.y) & 0x0f0f0f0fu) | (((qh_v.y >> ib) & 0x01010101u) << 4));
+        }
+        if (has1) {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldcs(reinterpret_cast<const uint4*>(blk1));
+            }
+            const uint32_t dd_bits = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t sc0 = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t sc1 = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t sc2 = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&dd_bits));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, sc0, sc1, sc2, sc, mn);
+            d1 = dd.x * (float)sc;
+            bm1 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qh_v = __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + sub * 8));
+            const uint2 qs_v = __ldg(reinterpret_cast<const uint2*>(blk1 + 48 + grp64 * 32 + sub * 8));
+            w10 = (int)(((is_hi ? (qs_v.x >> 4) : qs_v.x) & 0x0f0f0f0fu) | (((qh_v.x >> ib) & 0x01010101u) << 4));
+            w11 = (int)(((is_hi ? (qs_v.y >> 4) : qs_v.y) & 0x0f0f0f0fu) | (((qh_v.y >> ib) & 0x01010101u) << 4));
+        }
+        const muse_block_q8_1* ym = yb0;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                const float2 ds = __ldg(&ym->ds);
+                a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
+                if (has1) {
+                    a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
                 }
             }
+            ym += nb32;
         }
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            if (m < mc) {
-                const float v = muse_warp_reduce_sum(acc[m]);
-                if (lane == 0) {
-                    Y[(size_t)(m0 + m) * (size_t)N + n] = v;
+        blk0 += 176u;
+        blk1 += 176u;
+        yb0 += 8;
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n0] = r0;
+                if (has1) {
+                    Y[(size_t)(m0 + m) * (size_t)N + n0 + 1] = r1;
                 }
             }
         }
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_q6_k_q8_1_mt16(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q6_k_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -2214,72 +1744,511 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_q6_k_q8_1_mt16(
     int K
 ) {
     const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0 || (K & 255) != 0) {
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    const int m0 = (int)blockIdx.y * 8;
+    if (n0 >= N || m0 >= M || K <= 0 || (K & 255) != 0) {
         return;
     }
+    const int mc = min(8, M - m0);
+    const bool has1 = (n0 + 1 < N);
     const int lane = (int)threadIdx.x & 31;
     const int nb = K >> 8;
     const int nb32 = K >> 5;
-    const uint8_t* wr = W + (size_t)n * (size_t)nb * 210u;
-    const muse_block_q8_1* x_all = reinterpret_cast<const muse_block_q8_1*>(X_q8);
+    const size_t rb = (size_t)nb * 210u;
+    const uint8_t* blk0 = W + (size_t)n0 * rb;
+    const uint8_t* blk1 = has1 ? (blk0 + rb) : blk0;
     const int ib = lane >> 2;
     const int sub = lane & 3;
     const int half_idx = ib >> 2;
     const int q_part = ib & 3;
     const int is_hi_nib = q_part >> 1;
-    const int ql_off = (q_part & 1) * 32;
+    const int ql_off = half_idx * 64 + (q_part & 1) * 32 + sub * 8;
+    const int qh_off = 128 + half_idx * 32 + sub * 8;
     const int qh_sh = q_part * 2;
-    const int sc_idx = half_idx * 8 + q_part * 2 + (sub >> 1);
-    for (int m0 = (int)blockIdx.y * 16; m0 < M; m0 += (int)gridDim.y * 16) {
-        const int mc = min(16, M - m0);
-        const muse_block_q8_1* xb = x_all + (size_t)m0 * (size_t)nb32;
-        float acc[16];
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            acc[m] = 0.0f;
+    const int sc_off = 192 + half_idx * 8 + q_part * 2 + (sub >> 1);
+    const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb32 + ib;
+    float a0[8];
+    float a1[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = 0; b < nb; ++b) {
+        int w00, w01, w10 = 0, w11 = 0;
+        float ds0, ds1 = 0.0f;
+        {
+            const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk0 + 208));
+            ds0 = __half2float(*reinterpret_cast<const __half*>(&dh)) * (float)(int8_t)__ldg(blk0 + sc_off);
+            const uint32_t ql0 = muse_load_u32_ldg_aligned2(blk0 + ql_off);
+            const uint32_t ql1 = muse_load_u32_ldg_aligned2(blk0 + ql_off + 4);
+            const uint32_t qh0 = muse_load_u32_ldg_aligned2(blk0 + qh_off);
+            const uint32_t qh1 = muse_load_u32_ldg_aligned2(blk0 + qh_off + 4);
+            const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu) | (((qh0 >> qh_sh) & 0x03030303u) << 4);
+            const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu) | (((qh1 >> qh_sh) & 0x03030303u) << 4);
+            w00 = (int)((u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u));
+            w01 = (int)((u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u));
         }
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = wr + (size_t)b * 210u;
-            const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk + 208));
-            const float d = __half2float(*reinterpret_cast<const __half*>(&dh));
-            const int8_t sc = (int8_t)__ldg(blk + 192 + sc_idx);
-            const float d_sc = d * (float)sc;
-            const uint8_t* ql = blk + half_idx * 64 + ql_off + sub * 8;
-            const uint8_t* qh = blk + 128 + half_idx * 32 + sub * 8;
-            const uint32_t ql0 = muse_load_u32_ldg_aligned2(ql);
-            const uint32_t ql1 = muse_load_u32_ldg_aligned2(ql + 4);
-            const uint32_t qh0 = muse_load_u32_ldg_aligned2(qh);
-            const uint32_t qh1 = muse_load_u32_ldg_aligned2(qh + 4);
-            const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu)
-                | (((qh0 >> qh_sh) & 0x03030303u) << 4);
-            const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu)
-                | (((qh1 >> qh_sh) & 0x03030303u) << 4);
-            const uint32_t w0 = (u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u);
-            const uint32_t w1 = (u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u);
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                if (m < mc) {
-                    const muse_block_q8_1* yb = xb + (size_t)m * (size_t)nb32 + (size_t)b * 8u + ib;
-                    const int2 q8 = __ldg(reinterpret_cast<const int2*>(yb->qs) + sub);
-                    const int dp = __dp4a((int)w0, q8.x, __dp4a((int)w1, q8.y, 0));
-                    acc[m] = fmaf(d_sc * __ldg(&yb->ds.x), (float)dp, acc[m]);
+        if (has1) {
+            const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk1 + 208));
+            ds1 = __half2float(*reinterpret_cast<const __half*>(&dh)) * (float)(int8_t)__ldg(blk1 + sc_off);
+            const uint32_t ql0 = muse_load_u32_ldg_aligned2(blk1 + ql_off);
+            const uint32_t ql1 = muse_load_u32_ldg_aligned2(blk1 + ql_off + 4);
+            const uint32_t qh0 = muse_load_u32_ldg_aligned2(blk1 + qh_off);
+            const uint32_t qh1 = muse_load_u32_ldg_aligned2(blk1 + qh_off + 4);
+            const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu) | (((qh0 >> qh_sh) & 0x03030303u) << 4);
+            const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu) | (((qh1 >> qh_sh) & 0x03030303u) << 4);
+            w10 = (int)((u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u));
+            w11 = (int)((u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u));
+        }
+        const muse_block_q8_1* ym = yb0;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < mc) {
+                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                const float dx = __ldg(&ym->ds.x);
+                a0[m] = fmaf(ds0 * dx, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]);
+                if (has1) {
+                    a1[m] = fmaf(ds1 * dx, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]);
                 }
             }
+            ym += nb32;
         }
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            if (m < mc) {
-                const float v = muse_warp_reduce_sum(acc[m]);
-                if (lane == 0) {
-                    Y[(size_t)(m0 + m) * (size_t)N + n] = v;
+        blk0 += 210u;
+        blk1 += 210u;
+        yb0 += 8;
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n0] = r0;
+                if (has1) {
+                    Y[(size_t)(m0 + m) * (size_t)N + n0 + 1] = r1;
                 }
             }
         }
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_muse_gemv_f32_f32(
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_0_q8_1_mt16(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int n = (int)blockIdx.x * 4 + wid;
+    const int m0 = (int)blockIdx.y * 16;
+    if (n >= N || m0 >= M || K <= 0 || (K & 31) != 0) {
+        return;
+    }
+    const int mc = min(16, M - m0);
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 5;
+    const uint8_t* wr = W + (size_t)n * (size_t)nb * 18u;
+    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb;
+    float acc[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        acc[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t* blk = wr + (size_t)b * 18u;
+        const uint16_t dh = __ldcs(reinterpret_cast<const uint16_t*>(blk));
+        const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
+        const uint32_t q0 = muse_load_u32_ldcs_aligned2(blk + 2);
+        const uint32_t q1 = muse_load_u32_ldcs_aligned2(blk + 6);
+        const uint32_t q2 = muse_load_u32_ldcs_aligned2(blk + 10);
+        const uint32_t q3 = muse_load_u32_ldcs_aligned2(blk + 14);
+        const muse_block_q8_1* ym = xb + b;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < mc) {
+                const float2 ds = __ldg(&ym->ds);
+                const int2* qp = reinterpret_cast<const int2*>(ym->qs);
+                const int2 x0 = __ldg(qp + 0);
+                const int2 x1 = __ldg(qp + 1);
+                const int2 x2 = __ldg(qp + 2);
+                const int2 x3 = __ldg(qp + 3);
+                int dp = __dp4a((int)(q0 & 0x0f0f0f0fu), x0.x, 0);
+                dp = __dp4a((int)(q1 & 0x0f0f0f0fu), x0.y, dp);
+                dp = __dp4a((int)(q2 & 0x0f0f0f0fu), x1.x, dp);
+                dp = __dp4a((int)(q3 & 0x0f0f0f0fu), x1.y, dp);
+                dp = __dp4a((int)((q0 >> 4) & 0x0f0f0f0fu), x2.x, dp);
+                dp = __dp4a((int)((q1 >> 4) & 0x0f0f0f0fu), x2.y, dp);
+                dp = __dp4a((int)((q2 >> 4) & 0x0f0f0f0fu), x3.x, dp);
+                dp = __dp4a((int)((q3 >> 4) & 0x0f0f0f0fu), x3.y, dp);
+                acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
+            }
+            ym += nb;
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (m < mc) {
+            const float v = muse_warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n] = v;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_0_soa_q8_1_mt16(
+    const uint8_t* __restrict__ W_soa,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int n = (int)blockIdx.x * 4 + wid;
+    const int m0 = (int)blockIdx.y * 16;
+    if (n >= N || m0 >= M || K <= 0 || (K & 31) != 0) {
+        return;
+    }
+    const int mc = min(16, M - m0);
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 5;
+    const size_t total_blks = (size_t)N * (size_t)nb;
+    const uint4* qs_all = reinterpret_cast<const uint4*>(W_soa);
+    const uint16_t* d_all = reinterpret_cast<const uint16_t*>(W_soa + total_blks * 16u);
+    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb;
+    float acc[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        acc[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = lane; b < nb; b += 32) {
+        const size_t bi = (size_t)n * (size_t)nb + (size_t)b;
+        const uint4 q4 = __ldcs(qs_all + bi);
+        const uint16_t dh = __ldcs(d_all + bi);
+        const float dw = __half2float(*reinterpret_cast<const __half*>(&dh));
+        const muse_block_q8_1* ym = xb + b;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < mc) {
+                const float2 ds = __ldg(&ym->ds);
+                const int2* qp = reinterpret_cast<const int2*>(ym->qs);
+                const int2 x0 = __ldg(qp + 0);
+                const int2 x1 = __ldg(qp + 1);
+                const int2 x2 = __ldg(qp + 2);
+                const int2 x3 = __ldg(qp + 3);
+                int dp = __dp4a((int)(q4.x & 0x0f0f0f0fu), x0.x, 0);
+                dp = __dp4a((int)(q4.y & 0x0f0f0f0fu), x0.y, dp);
+                dp = __dp4a((int)(q4.z & 0x0f0f0f0fu), x1.x, dp);
+                dp = __dp4a((int)(q4.w & 0x0f0f0f0fu), x1.y, dp);
+                dp = __dp4a((int)((q4.x >> 4) & 0x0f0f0f0fu), x2.x, dp);
+                dp = __dp4a((int)((q4.y >> 4) & 0x0f0f0f0fu), x2.y, dp);
+                dp = __dp4a((int)((q4.z >> 4) & 0x0f0f0f0fu), x3.x, dp);
+                dp = __dp4a((int)((q4.w >> 4) & 0x0f0f0f0fu), x3.y, dp);
+                acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
+            }
+            ym += nb;
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (m < mc) {
+            const float v = muse_warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n] = v;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q8_0_q8_1_mt16(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    const int m0 = (int)blockIdx.y * 16;
+    if (n0 >= N || m0 >= M || K <= 0 || (K & 31) != 0) {
+        return;
+    }
+    const int mc = min(16, M - m0);
+    const bool has1 = (n0 + 1 < N);
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 5;
+    const size_t rb = (size_t)nb * 34u;
+    const uint8_t* wr0 = W + (size_t)n0 * rb;
+    const uint8_t* wr1 = has1 ? (wr0 + rb) : wr0;
+    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb;
+    const int grp = lane >> 3;
+    const int sub = lane & 7;
+    float a0[16];
+    float a1[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = grp; b < nb; b += 4) {
+        const uint8_t* b0 = wr0 + (size_t)b * 34u;
+        const uint16_t dh0 = __ldcs(reinterpret_cast<const uint16_t*>(b0));
+        const float dw0 = __half2float(*reinterpret_cast<const __half*>(&dh0));
+        const int w0 = (int)muse_load_u32_ldcs_aligned2(b0 + 2 + sub * 4);
+        float dw1 = 0.0f;
+        int w1 = 0;
+        if (has1) {
+            const uint8_t* b1 = wr1 + (size_t)b * 34u;
+            const uint16_t dh1 = __ldcs(reinterpret_cast<const uint16_t*>(b1));
+            dw1 = __half2float(*reinterpret_cast<const __half*>(&dh1));
+            w1 = (int)muse_load_u32_ldcs_aligned2(b1 + 2 + sub * 4);
+        }
+        const muse_block_q8_1* ym = xb + b;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < mc) {
+                const int q4 = __ldg(reinterpret_cast<const int*>(ym->qs) + sub);
+                const float dx = __ldg(&ym->ds.x);
+                a0[m] = fmaf(dw0 * dx, (float)__dp4a(w0, q4, 0), a0[m]);
+                if (has1) {
+                    a1[m] = fmaf(dw1 * dx, (float)__dp4a(w1, q4, 0), a1[m]);
+                }
+            }
+            ym += nb;
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (m < mc) {
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n0] = r0;
+                if (has1) {
+                    Y[(size_t)(m0 + m) * (size_t)N + n0 + 1] = r1;
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q5_k_q8_1_mt16(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    const int m0 = (int)blockIdx.y * 16;
+    if (n0 >= N || m0 >= M || K <= 0 || (K & 255) != 0) {
+        return;
+    }
+    const int mc = min(16, M - m0);
+    const bool has1 = (n0 + 1 < N);
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 8;
+    const int nb32 = K >> 5;
+    const size_t rb = (size_t)nb * 176u;
+    const uint8_t* blk0 = W + (size_t)n0 * rb;
+    const uint8_t* blk1 = has1 ? (blk0 + rb) : blk0;
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int is_hi = ib & 1;
+    const int grp64 = ib >> 1;
+    const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb32 + ib;
+    float a0[16];
+    float a1[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = 0; b < nb; ++b) {
+        float d0, bm0, d1 = 0.0f, bm1 = 0.0f;
+        int w00, w01, w10 = 0, w11 = 0;
+        {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldcs(reinterpret_cast<const uint4*>(blk0));
+            }
+            const uint32_t dd_bits = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t sc0 = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t sc1 = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t sc2 = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&dd_bits));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, sc0, sc1, sc2, sc, mn);
+            d0 = dd.x * (float)sc;
+            bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qh_v = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + sub * 8));
+            const uint2 qs_v = __ldg(reinterpret_cast<const uint2*>(blk0 + 48 + grp64 * 32 + sub * 8));
+            w00 = (int)(((is_hi ? (qs_v.x >> 4) : qs_v.x) & 0x0f0f0f0fu) | (((qh_v.x >> ib) & 0x01010101u) << 4));
+            w01 = (int)(((is_hi ? (qs_v.y >> 4) : qs_v.y) & 0x0f0f0f0fu) | (((qh_v.y >> ib) & 0x01010101u) << 4));
+        }
+        if (has1) {
+            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                hdr = __ldcs(reinterpret_cast<const uint4*>(blk1));
+            }
+            const uint32_t dd_bits = __shfl_sync(0xffffffffu, hdr.x, 0);
+            const uint32_t sc0 = __shfl_sync(0xffffffffu, hdr.y, 0);
+            const uint32_t sc1 = __shfl_sync(0xffffffffu, hdr.z, 0);
+            const uint32_t sc2 = __shfl_sync(0xffffffffu, hdr.w, 0);
+            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&dd_bits));
+            uint8_t sc, mn;
+            muse_get_scale_min_k4_u32(ib, sc0, sc1, sc2, sc, mn);
+            d1 = dd.x * (float)sc;
+            bm1 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
+            const uint2 qh_v = __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + sub * 8));
+            const uint2 qs_v = __ldg(reinterpret_cast<const uint2*>(blk1 + 48 + grp64 * 32 + sub * 8));
+            w10 = (int)(((is_hi ? (qs_v.x >> 4) : qs_v.x) & 0x0f0f0f0fu) | (((qh_v.x >> ib) & 0x01010101u) << 4));
+            w11 = (int)(((is_hi ? (qs_v.y >> 4) : qs_v.y) & 0x0f0f0f0fu) | (((qh_v.y >> ib) & 0x01010101u) << 4));
+        }
+        const muse_block_q8_1* ym = yb0;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < mc) {
+                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                const float2 ds = __ldg(&ym->ds);
+                a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
+                if (has1) {
+                    a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
+                }
+            }
+            ym += nb32;
+        }
+        blk0 += 176u;
+        blk1 += 176u;
+        yb0 += 8;
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (m < mc) {
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n0] = r0;
+                if (has1) {
+                    Y[(size_t)(m0 + m) * (size_t)N + n0 + 1] = r1;
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_q6_k_q8_1_mt16(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int n0 = ((int)blockIdx.x * 4 + wid) * 2;
+    const int m0 = (int)blockIdx.y * 16;
+    if (n0 >= N || m0 >= M || K <= 0 || (K & 255) != 0) {
+        return;
+    }
+    const int mc = min(16, M - m0);
+    const bool has1 = (n0 + 1 < N);
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 8;
+    const int nb32 = K >> 5;
+    const size_t rb = (size_t)nb * 210u;
+    const uint8_t* blk0 = W + (size_t)n0 * rb;
+    const uint8_t* blk1 = has1 ? (blk0 + rb) : blk0;
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int half_idx = ib >> 2;
+    const int q_part = ib & 3;
+    const int is_hi_nib = q_part >> 1;
+    const int ql_off = half_idx * 64 + (q_part & 1) * 32 + sub * 8;
+    const int qh_off = 128 + half_idx * 32 + sub * 8;
+    const int qh_sh = q_part * 2;
+    const int sc_off = 192 + half_idx * 8 + q_part * 2 + (sub >> 1);
+    const muse_block_q8_1* yb0 = reinterpret_cast<const muse_block_q8_1*>(X_q8) + (size_t)m0 * (size_t)nb32 + ib;
+    float a0[16];
+    float a1[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        a0[m] = 0.0f;
+        a1[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b = 0; b < nb; ++b) {
+        int w00, w01, w10 = 0, w11 = 0;
+        float ds0, ds1 = 0.0f;
+        {
+            const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk0 + 208));
+            ds0 = __half2float(*reinterpret_cast<const __half*>(&dh)) * (float)(int8_t)__ldg(blk0 + sc_off);
+            const uint32_t ql0 = muse_load_u32_ldg_aligned2(blk0 + ql_off);
+            const uint32_t ql1 = muse_load_u32_ldg_aligned2(blk0 + ql_off + 4);
+            const uint32_t qh0 = muse_load_u32_ldg_aligned2(blk0 + qh_off);
+            const uint32_t qh1 = muse_load_u32_ldg_aligned2(blk0 + qh_off + 4);
+            const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu) | (((qh0 >> qh_sh) & 0x03030303u) << 4);
+            const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu) | (((qh1 >> qh_sh) & 0x03030303u) << 4);
+            w00 = (int)((u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u));
+            w01 = (int)((u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u));
+        }
+        if (has1) {
+            const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk1 + 208));
+            ds1 = __half2float(*reinterpret_cast<const __half*>(&dh)) * (float)(int8_t)__ldg(blk1 + sc_off);
+            const uint32_t ql0 = muse_load_u32_ldg_aligned2(blk1 + ql_off);
+            const uint32_t ql1 = muse_load_u32_ldg_aligned2(blk1 + ql_off + 4);
+            const uint32_t qh0 = muse_load_u32_ldg_aligned2(blk1 + qh_off);
+            const uint32_t qh1 = muse_load_u32_ldg_aligned2(blk1 + qh_off + 4);
+            const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu) | (((qh0 >> qh_sh) & 0x03030303u) << 4);
+            const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu) | (((qh1 >> qh_sh) & 0x03030303u) << 4);
+            w10 = (int)((u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u));
+            w11 = (int)((u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u));
+        }
+        const muse_block_q8_1* ym = yb0;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < mc) {
+                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                const float dx = __ldg(&ym->ds.x);
+                a0[m] = fmaf(ds0 * dx, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]);
+                if (has1) {
+                    a1[m] = fmaf(ds1 * dx, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]);
+                }
+            }
+            ym += nb32;
+        }
+        blk0 += 210u;
+        blk1 += 210u;
+        yb0 += 8;
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (m < mc) {
+            const float r0 = muse_warp_reduce_sum(a0[m]);
+            const float r1 = muse_warp_reduce_sum(a1[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n0] = r0;
+                if (has1) {
+                    Y[(size_t)(m0 + m) * (size_t)N + n0 + 1] = r1;
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) k_muse_gemv_f32_f32(
     const float* __restrict__ W,
     const float* __restrict__ X,
     float* __restrict__ Y,
@@ -2288,23 +2257,58 @@ __global__ void __launch_bounds__(256, 2) k_muse_gemv_f32_f32(
     int K
 ) {
     const int wid = (int)threadIdx.x >> 5;
-    const int n = (int)blockIdx.x * 8 + wid;
-    if (n >= N || M <= 0 || K <= 0) {
+    const int n = (int)blockIdx.x * 4 + wid;
+    const int m0 = (int)blockIdx.y * 8;
+    if (n >= N || m0 >= M || K <= 0) {
         return;
     }
-    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
-        const int mc = min(8, M - m0);
-        const float* xm = X + (size_t)m0 * (size_t)K;
-        float* ym = Y + (size_t)m0 * (size_t)N;
-        switch (mc) {
-            case 1: muse_gemv_f32_impl<1>(W, xm, ym, n, N, K); break;
-            case 2: muse_gemv_f32_impl<2>(W, xm, ym, n, N, K); break;
-            case 3: muse_gemv_f32_impl<3>(W, xm, ym, n, N, K); break;
-            case 4: muse_gemv_f32_impl<4>(W, xm, ym, n, N, K); break;
-            case 5: muse_gemv_f32_impl<5>(W, xm, ym, n, N, K); break;
-            case 6: muse_gemv_f32_impl<6>(W, xm, ym, n, N, K); break;
-            case 7: muse_gemv_f32_impl<7>(W, xm, ym, n, N, K); break;
-            default: muse_gemv_f32_impl<8>(W, xm, ym, n, N, K); break;
+    const int mc = min(8, M - m0);
+    const int lane = (int)threadIdx.x & 31;
+    const float* wr = W + (size_t)n * (size_t)K;
+    const float* xm = X + (size_t)m0 * (size_t)K;
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        acc[m] = 0.0f;
+    }
+    const bool aligned16 = ((K & 3) == 0)
+        && ((((uintptr_t)wr | (uintptr_t)xm) & 15u) == 0u)
+        && (((size_t)K * sizeof(float) & 15u) == 0u);
+    if (aligned16) {
+        #pragma unroll 1
+        for (int k = lane * 4; k < K; k += 128) {
+            const float4 wv = __ldcs(reinterpret_cast<const float4*>(wr + k));
+            const float* xp = xm + k;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < mc) {
+                    const float4 xv = __ldg(reinterpret_cast<const float4*>(xp));
+                    acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
+                }
+                xp += K;
+            }
+        }
+    } else {
+        #pragma unroll 1
+        for (int k = lane; k < K; k += 32) {
+            const float wv = __ldcs(wr + k);
+            const float* xp = xm + k;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < mc) {
+                    acc[m] = fmaf(wv, __ldg(xp), acc[m]);
+                }
+                xp += K;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < mc) {
+            const float v = muse_warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                Y[(size_t)(m0 + m) * (size_t)N + n] = v;
+            }
         }
     }
 }

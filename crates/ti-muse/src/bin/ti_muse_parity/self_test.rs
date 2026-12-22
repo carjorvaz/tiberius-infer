@@ -826,7 +826,7 @@ fn synth_quant_matrix(
             let d_bits = scales_f16[(rng.next_u64() as usize) & 7];
             let dm_bits = scales_f16[((rng.next_u64() >> 8) as usize) & 7];
             match ty {
-                GgmlType::Q5_K => {
+                GgmlType::Q4_K | GgmlType::Q5_K => {
                     blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
                     blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
                 }
@@ -1030,6 +1030,99 @@ fn test_gsq_rco_all_11_dtypes(
             if tc_err > 1e-2 {
                 return Err(format!(
                     "gemm_{ty:?}_f16_tc(m={m_max}) vs CPU rel_l2={tc_err:.4} > 1e-2"
+                ));
+            }
+        }
+    }
+
+    let odd_n = 63usize;
+    let odd_k = 768usize;
+    let odd_m_max = 16usize;
+    let odd_x: Vec<f32> = (0..odd_m_max * odd_k).map(|_| rng.next_f32(1.0)).collect();
+    let d_odd_x = ctx.alloc_bytes(odd_x.len() * 4)?;
+    let odd_q8_row_b = (odd_k / 32) * MUSE_BLOCK_Q8_1_BYTES;
+    let d_odd_xq8 = ctx.alloc_bytes(odd_m_max * odd_q8_row_b)?;
+    let d_odd_y = ctx.alloc_bytes(odd_m_max * odd_n * 4)?;
+    let d_odd_y_m1 = ctx.alloc_bytes(odd_m_max * odd_n * 4)?;
+    d_odd_x.upload_async(&odd_x, stream)?;
+    ptx.quantize_q8_1(
+        d_odd_x.as_device_ptr(),
+        d_odd_xq8.as_device_ptr(),
+        odd_m_max,
+        odd_k,
+        stream,
+    )?;
+
+    let odd_dtypes: [GgmlType; 7] = [
+        GgmlType::Q4_K,
+        GgmlType::IQ3_S,
+        GgmlType::IQ3_XXS,
+        GgmlType::Q3_K,
+        GgmlType::IQ4_XS,
+        GgmlType::Q2_K,
+        GgmlType::IQ2_S,
+    ];
+    for &ty in &odd_dtypes {
+        let raw = synth_quant_matrix(&mut rng, ty, odd_n, odd_k)?;
+        let mut vram_used = 0usize;
+        let mat = MuseGpuMatrix::upload_raw(
+            ctx,
+            stream,
+            ty,
+            odd_n,
+            odd_k,
+            &raw,
+            &mut vram_used,
+            64 * 1024 * 1024,
+        )?;
+        let mut cpu_y = vec![0.0f32; odd_m_max * odd_n];
+        for r in 0..odd_m_max {
+            gemv_any_f32(
+                ty,
+                &raw,
+                odd_n,
+                odd_k,
+                &odd_x[r * odd_k..(r + 1) * odd_k],
+                &mut cpu_y[r * odd_n..(r + 1) * odd_n],
+            )?;
+        }
+        for r in 0..odd_m_max {
+            let xp = d_odd_xq8.as_device_ptr() + (r * odd_q8_row_b) as u64;
+            let yp = d_odd_y_m1.as_device_ptr() + (r * odd_n * 4) as u64;
+            mat.matmul_from_q8_1(ptx, &gemm_ctx, 0, xp, yp, 1, stream)?;
+        }
+        let mut gpu_m1 = vec![0.0f32; odd_m_max * odd_n];
+        d_odd_y_m1.download_async(&mut gpu_m1, stream)?;
+        stream.synchronize()?;
+        let m1_err = rel_l2(&gpu_m1, &cpu_y);
+        if m1_err > 2.5e-2 {
+            return Err(format!(
+                "odd-dim gemv_{ty:?}_q8_1(m=1, n={odd_n}, k={odd_k}) vs CPU rel_l2={m1_err:.4} > 2.5e-2"
+            ));
+        }
+        for &tm in &[4usize, 8, 16] {
+            mat.matmul_from_q8_1(
+                ptx,
+                &gemm_ctx,
+                d_odd_x.as_device_ptr(),
+                d_odd_xq8.as_device_ptr(),
+                d_odd_y.as_device_ptr(),
+                tm,
+                stream,
+            )?;
+            let mut got = vec![0.0f32; tm * odd_n];
+            d_odd_y.download_async(&mut got, stream)?;
+            stream.synchronize()?;
+            let err_m1 = rel_l2(&got, &gpu_m1[..tm * odd_n]);
+            if err_m1 > 1e-4 {
+                return Err(format!(
+                    "odd-dim gemv_{ty:?}_q8_1(m={tm}, n={odd_n}, k={odd_k}) vs m=1 rel_l2={err_m1:.3e} > 1e-4"
+                ));
+            }
+            let err_cpu = rel_l2(&got, &cpu_y[..tm * odd_n]);
+            if err_cpu > 2.5e-2 {
+                return Err(format!(
+                    "odd-dim gemv_{ty:?}_q8_1(m={tm}, n={odd_n}, k={odd_k}) vs CPU rel_l2={err_cpu:.4} > 2.5e-2"
                 ));
             }
         }

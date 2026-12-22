@@ -4482,3 +4482,114 @@ pub(super) fn run_dsv41_wave_a3_compact_with_z_and_ranked_shortlist_dst(
 
     Ok((checks, trace_hash))
 }
+
+pub(super) fn run_dsv41_wave_a7_corpus_shortlist_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_a7_corpus_shortlist";
+    let mut rng = SimRng::new(seed ^ 0xA707_4453_504B);
+    let mut checks = 0u64;
+    let mut trace_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        trace_hash ^= v;
+        trace_hash = trace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    let vocab = 512usize;
+    let target_size = 128usize;
+    let mut tokens: Vec<String> = (0..vocab).map(|i| format!("tok_{i:04}")).collect();
+    let mut types = vec![1i32; vocab];
+    tokens[0] = "<|bos|>".to_string();
+    types[0] = 3;
+    tokens[1] = "<|eos|>".to_string();
+    types[1] = 3;
+    tokens[2] = "<0x0A>".to_string();
+    types[2] = 6;
+    tokens[3] = "<think>".to_string();
+    tokens[4] = "</think>".to_string();
+    for i in 0..16usize {
+        tokens[8 + i] = char::from(b'a' + (i as u8)).to_string();
+    }
+    let merges: Vec<String> = (0..32usize)
+        .map(|i| format!("tok_ {:04}", 256 + i))
+        .collect();
+
+    let high_base = 256usize;
+    let n_stream = 2_400usize;
+    let mut stream = Vec::with_capacity(n_stream);
+    for _ in 0..n_stream {
+        let u = rng.next_u32() % 1000;
+        let tok = if u < 100 {
+            8 + (rng.next_u32() as usize) % 16
+        } else if u < 930 {
+            let r = (rng.next_u32() as usize) % 64;
+            high_base + ((r * r) / 64)
+        } else {
+            24 + (rng.next_u32() as usize) % (vocab - 24)
+        };
+        stream.push(tok as i32);
+    }
+    let split = (stream.len() * 9) / 10;
+    let train = &stream[..split];
+    let heldout = &stream[split..];
+
+    let mut counts = vec![0u64; vocab];
+    for &t in train {
+        counts[t as usize] += 1;
+    }
+    let mut counts_rev = vec![0u64; vocab];
+    for &t in train.iter().rev() {
+        counts_rev[t as usize] += 1;
+    }
+
+    let pv1 = PrunedDraftVocab::build_from_corpus_counts(
+        &tokens,
+        &merges,
+        Some(&types),
+        &[1, 0],
+        &counts,
+        target_size,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "build_from_corpus_counts 1", e))?;
+    let pv2 = PrunedDraftVocab::build_from_corpus_counts(
+        &tokens,
+        &merges,
+        Some(&types),
+        &[1, 0],
+        &counts_rev,
+        target_size,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "build_from_corpus_counts 2", e))?;
+
+    let text = pv1.format_shortlist_text(Some("dsv41 wave a7 dst shortlist"));
+    let parsed = PrunedDraftVocab::parse_shortlist_text(&text, vocab)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "parse_shortlist_text", e))?;
+
+    let (ho_cov, ho_valid) = pv1.coverage_stats(heldout);
+    let prefix_pv = PrunedDraftVocab::build(vocab, target_size, &[1, 0], None);
+    let (pre_cov, pre_valid) = prefix_pv.coverage_stats(heldout);
+
+    let sl = pv1.shortlist_ids();
+    let core_present = [0u32, 1, 2, 3, 4].iter().all(|id| sl.contains(id))
+        && (8u32..24).all(|id| sl.contains(&id));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        sl == pv2.shortlist_ids()
+            && parsed.shortlist_ids() == sl
+            && sl.len() == target_size
+            && sl[0] == 1
+            && sl[1] == 0
+            && core_present
+            && ho_valid == heldout.len()
+            && pre_valid == heldout.len()
+            && ho_cov > pre_cov
+            && (ho_cov as f64) / (ho_valid as f64) >= 0.88,
+        "Wave A7 corpus-frequency PrunedDraftVocab is deterministic, round-trips text exact, includes pinned/control/byte/core tokens, and strictly beats naive prefix coverage on high-ID Zipf corpora",
+        || format!("len={} core={core_present} ho={ho_cov}/{ho_valid} pre={pre_cov}/{pre_valid}", sl.len()),
+    )?;
+    mix((ho_cov as u64) ^ ((sl[target_size - 1] as u64) << 16));
+    checks += 1;
+
+    Ok((checks, trace_hash))
+}

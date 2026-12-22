@@ -37,6 +37,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut first_wave_d9_sched_hash: Option<(u64, u64)> = None;
     let mut first_wave_a3_prefix_hash: Option<(u64, u64)> = None;
     let mut first_wave_a3_compact_hash: Option<(u64, u64)> = None;
+    let mut first_wave_a7_shortlist_hash: Option<(u64, u64)> = None;
+    let mut first_wave_a7_arena_hash: Option<(u64, u64)> = None;
 
     let heavy_len = cfg.heavy_seeds().len();
     let ticks = cfg.ticks;
@@ -124,6 +126,12 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
                 is_heavy,
             )?;
         checks += a3c_checks;
+        let (a7s_checks, a7s_hash) =
+            spec_suffix_dspark::run_dsv41_wave_a7_corpus_shortlist_dst(seed)?;
+        checks += a7s_checks;
+        let (a7a_checks, a7a_hash) =
+            r4_budget_engram::run_dsv41_wave_a7_arena_excl_thermal_cache_prior_dst(seed, ticks)?;
+        checks += a7a_checks;
         Ok((
             seed,
             checks,
@@ -147,6 +155,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
                 d9_hash,
                 a3p_hash,
                 a3c_hash,
+                a7s_hash,
+                a7a_hash,
             ],
         ))
     })?;
@@ -172,6 +182,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             first_wave_d9_sched_hash = Some((seed, hashes[15]));
             first_wave_a3_prefix_hash = Some((seed, hashes[16]));
             first_wave_a3_compact_hash = Some((seed, hashes[17]));
+            first_wave_a7_shortlist_hash = Some((seed, hashes[18]));
+            first_wave_a7_arena_hash = Some((seed, hashes[19]));
         }
         if let Some(r) = cv_rng {
             cv_io_jobs.push((seed, r));
@@ -484,6 +496,34 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             0,
             replay_hash == exp_hash,
             "identical seed produces bit-identical Wave A3 CompactWithZ and ranked shortlist trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_wave_a7_shortlist_hash {
+        let (_, replay_hash) =
+            spec_suffix_dspark::run_dsv41_wave_a7_corpus_shortlist_dst(seed)?;
+        check_invariant(
+            SUITE,
+            "wave_a7_corpus_shortlist_deterministic_replay",
+            seed,
+            0,
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave A7 corpus shortlist trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_wave_a7_arena_hash {
+        let (_, replay_hash) =
+            r4_budget_engram::run_dsv41_wave_a7_arena_excl_thermal_cache_prior_dst(seed, cfg.ticks)?;
+        check_invariant(
+            SUITE,
+            "wave_a7_arena_excl_thermal_cache_prior_deterministic_replay",
+            seed,
+            cfg.ticks,
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave A7 ARENA_EXCL, thermal, and CachePrior trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

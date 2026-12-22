@@ -82,6 +82,7 @@ fn print_help() {
            --tokenizer-dir <DIR>       HuggingFace tokenizer dir/file override (tokenizer.json + tokenizer_config.json)\n\
            --glm53-cpu-fallback        Force CPU fallback runtime for GLM-5.3\n\
            --engram <PATH>             Optional Optane fsdax Engram shard path (Hy4)\n\
+           --dsv41-engram <PATH>       Optional standalone DeepSeek-V4.1 Engram GGUF shard path (or TI_DSV41_ENGRAM_GGUF)\n\
            --model-id <NAME>           Served model id (default: hy4-flash / deepseek-v4.1-flash / qwen3.8-flash-next / qwen4-35b-a3b / glm-5.3 / nemochonk-nano-95b)\n\
            --host <ADDR>               Bind host (default: 127.0.0.1)\n\
            --port <PORT>               Bind port (default: 8080)\n\
@@ -102,7 +103,7 @@ fn print_help() {
            --arena-excl / --no-arena-excl  NemoChonk exclusive VRAM vs Zone-A expert storage\n\
            --cache-prior <auto|off|2/2>  NemoChonk Flash Optane cache-prior routing mode (default: auto)\n\
            --mtp-shortlist <N>         NemoChonk MTP-3 draft-only contiguous prefix shortlist vocab (0=full, or >=64)\n\
-           --layer-major-prefill       Enable NemoChonk layer-major span prefill\n\
+           --layer-major-prefill       Enable NemoChonk / DeepSeek-V4.1 layer-major span prefill\n\
            --miss-coexec               Enable NemoChonk PCIe+CPU MoE miss co-execution for m >= 2 (opt-in)\n\
            --lora <PATH>               Optional live r<=8 GGUF LoRA adapter (NemoChonk / DeepSeek-V4.1)\n\
            --lora-alias <NAME>         Served model alias enabling LoRA (default: <model-id>-uncensored)\n\
@@ -271,6 +272,7 @@ fn run() -> Result<(), (i32, String)> {
     let args: Vec<String> = std::env::args().collect();
     let mut model_target: Option<ModelTarget> = None;
     let mut engram_path: Option<PathBuf> = None;
+    let mut dsv41_engram_path: Option<PathBuf> = None;
     let mut model_id_override: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
@@ -422,6 +424,11 @@ fn run() -> Result<(), (i32, String)> {
             "--engram" => {
                 engram_path = Some(PathBuf::from(
                     req_arg(&args, &mut i, "--engram").map_err(|e| (2, e))?,
+                ));
+            }
+            "--dsv41-engram" => {
+                dsv41_engram_path = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--dsv41-engram").map_err(|e| (2, e))?,
                 ));
             }
             "--model-id" => {
@@ -854,7 +861,7 @@ fn run() -> Result<(), (i32, String)> {
         let corpus_text = std::fs::read_to_string(&corpus_path)
             .map_err(|e| (1, format!("read corpus {}: {e}", corpus_path.display())))?;
         let t0 = Instant::now();
-        let mut rt = Dsv41Runtime::load_with_config(
+        let mut rt = Dsv41Runtime::load_with_config_and_engram(
             &gp,
             Dsv41RuntimeOptions {
                 max_ctx: max_kv_tokens.min(8192),
@@ -865,6 +872,7 @@ fn run() -> Result<(), (i32, String)> {
                 record_profile_path: Some(out_profile.clone()),
                 ..Default::default()
             },
+            dsv41_engram_path.as_deref(),
         )
         .map_err(|e| (1, format!("Dsv41Runtime::load failed: {e}")))?;
         let tok = Hy4Tokenizer::from_gguf(&rt.model)
@@ -1256,7 +1264,7 @@ fn run() -> Result<(), (i32, String)> {
             Ok(())
         }
         ResolvedModelTarget::Dsv41Gguf(gp) => {
-            let mut rt = Dsv41Runtime::load_with_config(
+            let mut rt = Dsv41Runtime::load_with_config_and_engram(
                 &gp,
                 Dsv41RuntimeOptions {
                     max_ctx: max_kv_tokens,
@@ -1269,16 +1277,28 @@ fn run() -> Result<(), (i32, String)> {
                     lora_include_experts,
                     draft_shortlist_path: draft_shortlist_path.clone(),
                 },
+                dsv41_engram_path.as_deref(),
             )
             .map_err(|e| (1, format!("Dsv41Runtime::load failed: {e}")))?;
             rt.use_cuda_graphs = use_cuda_graphs;
+            if layer_major_prefill {
+                rt.runtime_cfg.layer_major_prefill = true;
+            }
             let tok = Hy4Tokenizer::from_gguf(&rt.model)
                 .map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
             let total_vram_bytes = rt.total_vram_bytes();
             let vram_experts_loaded = rt.vcache.resident_experts;
-            let chunk = prefill_chunk
-                .unwrap_or(rt.max_chunk)
-                .clamp(16, rt.max_chunk);
+            let chunk = if rt.runtime_cfg.layer_major_prefill {
+                let span = rt.effective_layer_major_span_tokens().max(rt.max_chunk);
+                match prefill_chunk {
+                    Some(c) if c > rt.max_chunk => c.clamp(16, span),
+                    _ => span,
+                }
+            } else {
+                prefill_chunk
+                    .unwrap_or(rt.max_chunk)
+                    .clamp(16, rt.max_chunk)
+            };
             let model_id = model_id_override.unwrap_or_else(|| "deepseek-v4.1-flash".to_string());
             let lora_cfg = if rt.has_lora() {
                 let alias = lora_alias.unwrap_or_else(|| format!("{model_id}-uncensored"));
@@ -1309,7 +1329,7 @@ fn run() -> Result<(), (i32, String)> {
                 })
                 .unwrap_or_else(|| "off".to_string());
             eprintln!(
-                "[ti-server] loaded GGUF {} | model={} | lora={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded GGUF {} | model={} | lora={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | layer_major={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 lora_label,
@@ -1318,6 +1338,7 @@ fn run() -> Result<(), (i32, String)> {
                 gguf_slots,
                 rt.prefill_pcie_frac,
                 rt.use_cuda_graphs,
+                rt.runtime_cfg.layer_major_prefill,
                 chunk,
                 rt.max_ctx,
                 think_wrap_frac,

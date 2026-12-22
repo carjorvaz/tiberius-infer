@@ -192,8 +192,12 @@ impl GgufValue {
         match *self {
             Self::U64(v) => Some(v),
             Self::U32(v) => Some(v as u64),
+            Self::U16(v) => Some(v as u64),
+            Self::U8(v) => Some(v as u64),
             Self::I64(v) if v >= 0 => Some(v as u64),
             Self::I32(v) if v >= 0 => Some(v as u64),
+            Self::I16(v) if v >= 0 => Some(v as u64),
+            Self::I8(v) if v >= 0 => Some(v as u64),
             _ => None,
         }
     }
@@ -780,6 +784,7 @@ fn parse_shard_header(
     buf: &[u8],
     spath: &Path,
     shard_idx: usize,
+    keep_extra_engram_meta: bool,
     file_len: usize,
 ) -> io::Result<(
     BTreeMap<String, GgufValue>,
@@ -816,7 +821,9 @@ fn parse_shard_header(
     for _ in 0..kv_count_usize {
         let key = cur.str()?;
         let vty = cur.u32()?;
-        let keep_full = shard_idx == 0 || key == "general.alignment";
+        let is_extra_engram_key = keep_extra_engram_meta
+            && (key.starts_with("deepseek41.ple.") || key.starts_with("deepseek41.engram."));
+        let keep_full = shard_idx == 0 || key == "general.alignment" || is_extra_engram_key;
         let val = cur.value(vty, keep_full)?;
         if key == "general.alignment" {
             if let Some(a) = val.as_u64() {
@@ -832,7 +839,7 @@ fn parse_shard_header(
                 alignment = parsed;
             }
         }
-        if shard_idx == 0 {
+        if shard_idx == 0 || is_extra_engram_key {
             local_meta.insert(key, val);
         }
     }
@@ -894,119 +901,181 @@ fn parse_shard_header(
 
 impl GgufModel {
     pub fn open(first_shard_path: &Path) -> io::Result<Self> {
-        Self::open_impl(first_shard_path, DEFAULT_NO_MMAP_LIMIT_BYTES, true)
+        let empty: &[&Path] = &[];
+        Self::open_impl(first_shard_path, empty, DEFAULT_NO_MMAP_LIMIT_BYTES, true)
     }
 
     pub fn open_with_mmap_limit(first_shard_path: &Path, max_mmap_bytes: usize) -> io::Result<Self> {
-        Self::open_impl(first_shard_path, max_mmap_bytes, false)
+        let empty: &[&Path] = &[];
+        Self::open_impl(first_shard_path, empty, max_mmap_bytes, false)
     }
 
-    fn open_impl(
+    pub fn open_with_extra_shards<P: AsRef<Path>>(
+        primary: &Path,
+        extra_shards: &[P],
+    ) -> Result<Self, String> {
+        Self::open_impl(primary, extra_shards, DEFAULT_NO_MMAP_LIMIT_BYTES, true)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn open_with_extra_shards_and_mmap_limit<P: AsRef<Path>>(
+        primary: &Path,
+        extra_shards: &[P],
+        max_mmap_bytes: usize,
+    ) -> Result<Self, String> {
+        Self::open_impl(primary, extra_shards, max_mmap_bytes, false).map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_shard_into(
+        spath: PathBuf,
+        shard_idx: usize,
+        is_extra_shard: bool,
+        max_mmap_bytes: usize,
+        allow_dax_bypass: bool,
+        shards: &mut Vec<GgufShard>,
+        metadata: &mut BTreeMap<String, GgufValue>,
+        tensors: &mut BTreeMap<String, GgufTensorInfo>,
+        tensor_order: &mut Vec<String>,
+    ) -> io::Result<()> {
+        let mut file = File::open(&spath)?;
+        let len_u64 = file.metadata()?.len();
+        let file_len = usize::try_from(len_u64).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "GGUF shard exceeds addressable usize range",
+            )
+        })?;
+        if file_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("{}: empty GGUF file", spath.display()),
+            ));
+        }
+
+        let is_dax = path_is_fsdax(&spath);
+        let should_mmap = file_len <= max_mmap_bytes || (allow_dax_bypass && is_dax);
+        let (backing, parsed) = if should_mmap {
+            let mmap = MmapFile::open(&spath)?;
+            let parsed = parse_shard_header(
+                mmap.as_bytes(),
+                &spath,
+                shard_idx,
+                is_extra_shard,
+                file_len,
+            )?;
+            (ShardBacking::Mmap { mmap, is_dax }, parsed)
+        } else {
+            const MIN_HDR_CAP: usize = 4usize << 20;
+            const MAX_HDR_CAP: usize = 64usize << 20;
+            let mut cap = MIN_HDR_CAP;
+            let mut hdr_buf = Vec::new();
+            let parsed = loop {
+                let read_len = file_len.min(cap);
+                hdr_buf.resize(read_len, 0);
+                file.seek(SeekFrom::Start(0))?;
+                file.read_exact(&mut hdr_buf)?;
+                match parse_shard_header(&hdr_buf, &spath, shard_idx, is_extra_shard, file_len) {
+                    Ok(ok) => break ok,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::UnexpectedEof
+                            && cap < MAX_HDR_CAP
+                            && read_len < file_len =>
+                    {
+                        cap = (cap * 2).min(MAX_HDR_CAP);
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            (ShardBacking::FileOnly { is_dax }, parsed)
+        };
+
+        let (local_meta, alignment, data_start, kv_count, tensor_count, raw_tensors) = parsed;
+        if shard_idx == 0 {
+            metadata.extend(local_meta);
+        } else if is_extra_shard {
+            for (k, v) in local_meta {
+                metadata.entry(k).or_insert(v);
+            }
+        }
+
+        for (name, dims, ggml_type, rel_off, nbytes) in raw_tensors {
+            let file_offset = data_start.checked_add(rel_off).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "tensor file_offset overflow")
+            })?;
+            let end = file_offset.checked_add(nbytes).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "tensor end overflow")
+            })?;
+            if end > file_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "{}: tensor {name} [{file_offset}..{end}] exceeds shard len {file_len}",
+                        spath.display(),
+                    ),
+                ));
+            }
+            let info = GgufTensorInfo {
+                name: name.clone(),
+                dims,
+                ggml_type,
+                shard_idx,
+                file_offset,
+                nbytes,
+            };
+            if tensors.insert(name.clone(), info).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate GGUF tensor {name}"),
+                ));
+            }
+            tensor_order.push(name);
+        }
+
+        shards.push(GgufShard {
+            path: spath,
+            file,
+            file_len,
+            backing,
+            alignment,
+            data_start,
+            kv_count,
+            tensor_count,
+        });
+        Ok(())
+    }
+
+    fn open_impl<P: AsRef<Path>>(
         first_shard_path: &Path,
+        extra_shards: &[P],
         max_mmap_bytes: usize,
         allow_dax_bypass: bool,
     ) -> io::Result<Self> {
         let shard_paths = resolve_split_shards(first_shard_path)?;
-        let mut shards = Vec::with_capacity(shard_paths.len());
+        let total_shards = shard_paths.len().saturating_add(extra_shards.len());
+        if total_shards > MAX_GGUF_SHARDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("total GGUF shard count {total_shards} exceeds max {MAX_GGUF_SHARDS}"),
+            ));
+        }
+        let mut shards = Vec::with_capacity(total_shards);
         let mut metadata = BTreeMap::new();
         let mut tensors = BTreeMap::new();
         let mut tensor_order = Vec::new();
 
         for (shard_idx, spath) in shard_paths.into_iter().enumerate() {
-            let mut file = File::open(&spath)?;
-            let len_u64 = file.metadata()?.len();
-            let file_len = usize::try_from(len_u64).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "GGUF shard exceeds addressable usize range",
-                )
-            })?;
-            if file_len == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("{}: empty GGUF file", spath.display()),
-                ));
-            }
-
-            let is_dax = path_is_fsdax(&spath);
-            let should_mmap = file_len <= max_mmap_bytes || (allow_dax_bypass && is_dax);
-            let (backing, parsed) = if should_mmap {
-                let mmap = MmapFile::open(&spath)?;
-                let parsed = parse_shard_header(mmap.as_bytes(), &spath, shard_idx, file_len)?;
-                (ShardBacking::Mmap { mmap, is_dax }, parsed)
-            } else {
-                const MIN_HDR_CAP: usize = 4usize << 20;
-                const MAX_HDR_CAP: usize = 64usize << 20;
-                let mut cap = MIN_HDR_CAP;
-                let mut hdr_buf = Vec::new();
-                let parsed = loop {
-                    let read_len = file_len.min(cap);
-                    hdr_buf.resize(read_len, 0);
-                    file.seek(SeekFrom::Start(0))?;
-                    file.read_exact(&mut hdr_buf)?;
-                    match parse_shard_header(&hdr_buf, &spath, shard_idx, file_len) {
-                        Ok(ok) => break ok,
-                        Err(e)
-                            if e.kind() == io::ErrorKind::UnexpectedEof
-                                && cap < MAX_HDR_CAP
-                                && read_len < file_len =>
-                        {
-                            cap = (cap * 2).min(MAX_HDR_CAP);
-                        }
-                        Err(e) => return Err(e),
-                    }
-                };
-                (ShardBacking::FileOnly { is_dax }, parsed)
-            };
-
-            let (local_meta, alignment, data_start, kv_count, tensor_count, raw_tensors) = parsed;
-            if shard_idx == 0 {
-                metadata.extend(local_meta);
-            }
-
-            for (name, dims, ggml_type, rel_off, nbytes) in raw_tensors {
-                let file_offset = data_start.checked_add(rel_off).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "tensor file_offset overflow")
-                })?;
-                let end = file_offset.checked_add(nbytes).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "tensor end overflow")
-                })?;
-                if end > file_len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "{}: tensor {name} [{file_offset}..{end}] exceeds shard len {file_len}",
-                            spath.display(),
-                        ),
-                    ));
-                }
-                let info = GgufTensorInfo {
-                    name: name.clone(),
-                    dims,
-                    ggml_type,
-                    shard_idx,
-                    file_offset,
-                    nbytes,
-                };
-                if tensors.insert(name.clone(), info).is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("duplicate GGUF tensor {name}"),
-                    ));
-                }
-                tensor_order.push(name);
-            }
-
-            shards.push(GgufShard {
-                path: spath,
-                file,
-                file_len,
-                backing,
-                alignment,
-                data_start,
-                kv_count,
-                tensor_count,
-            });
+            Self::load_shard_into(
+                spath,
+                shard_idx,
+                false,
+                max_mmap_bytes,
+                allow_dax_bypass,
+                &mut shards,
+                &mut metadata,
+                &mut tensors,
+                &mut tensor_order,
+            )?;
         }
 
         if let Some(sc) = metadata.get("split.count").and_then(|v| v.as_u64()) {
@@ -1027,6 +1096,22 @@ impl GgufModel {
                     ),
                 ));
             }
+        }
+
+        for extra in extra_shards {
+            let spath = extra.as_ref().to_path_buf();
+            let shard_idx = shards.len();
+            Self::load_shard_into(
+                spath,
+                shard_idx,
+                true,
+                max_mmap_bytes,
+                allow_dax_bypass,
+                &mut shards,
+                &mut metadata,
+                &mut tensors,
+                &mut tensor_order,
+            )?;
         }
 
         Ok(Self {

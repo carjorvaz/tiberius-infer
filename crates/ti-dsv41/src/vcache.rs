@@ -299,7 +299,11 @@ pub fn compute_dynamic_floor_slots(
     if !has_pinned || !pin_hot_frac.is_finite() || pin_hot_frac <= 0.0 {
         return configured_floor;
     }
-    let keep_frac = (1.0 - pin_hot_frac.clamp(0.0, 0.90)) * 0.75;
+    let clamped = pin_hot_frac.clamp(0.0, 1.0);
+    if clamped >= 1.0 {
+        return 0;
+    }
+    let keep_frac = (1.0 - clamped) * 0.75;
     let scaled = ((configured_floor as f32) * keep_frac).round() as usize;
     scaled.clamp(4, configured_floor.max(4))
 }
@@ -349,13 +353,23 @@ pub fn compute_pinned_hot_allocation(
     if sum_strides == 0 {
         return empty;
     }
-    let min_dyn_slots_per_layer = 4usize.min(n_expert / 2).max(1);
+    let clamped_frac = pin_hot_frac.clamp(0.0, 1.0);
+    let full_pin = clamped_frac >= 1.0;
+    let min_dyn_slots_per_layer = if full_pin {
+        0
+    } else {
+        4usize.min(n_expert / 2).max(1)
+    };
     let min_dyn_bytes = sum_strides.saturating_mul(min_dyn_slots_per_layer);
-    if target_bytes <= min_dyn_bytes {
+    if !full_pin && target_bytes <= min_dyn_bytes {
         return empty;
     }
     let max_pin_bytes = target_bytes.saturating_sub(min_dyn_bytes);
-    let desired_pin_bytes = ((target_bytes as f64) * (pin_hot_frac.clamp(0.0, 0.90) as f64)) as usize;
+    let desired_pin_bytes = if full_pin {
+        target_bytes
+    } else {
+        ((target_bytes as f64) * (clamped_frac as f64)) as usize
+    };
     let pin_budget = desired_pin_bytes.min(max_pin_bytes);
     if pin_budget == 0 {
         return empty;
@@ -467,6 +481,7 @@ pub struct Dsv41Vcache {
     pub mode: VcacheMode,
     pub enabled: bool,
     pub deterministic: bool,
+    pub max_swaps_per_layer: usize,
     pub pinned_experts: usize,
     pub resident_experts: usize,
     pub total_vram_bytes: usize,
@@ -503,7 +518,7 @@ impl Dsv41Vcache {
         rt_cfg.validate()?;
         let mode = rt_cfg.vcache_mode;
         let min_floor = rt_cfg.vcache_floor;
-        let max_swaps_per_layer = rt_cfg.vcache_max_swaps.clamp(1, 6);
+        let max_swaps_per_layer = rt_cfg.vcache_max_swaps.min(6);
         let admit_min_score = rt_cfg.vcache_admit_min_score;
         let ema_decay_override = rt_cfg.vcache_ema_decay_override;
         let deterministic = rt_cfg.deterministic;
@@ -609,6 +624,7 @@ impl Dsv41Vcache {
                 mode,
                 enabled: false,
                 deterministic,
+                max_swaps_per_layer,
                 pinned_experts: 0,
                 resident_experts: 0,
                 total_vram_bytes: 0,
@@ -788,6 +804,7 @@ impl Dsv41Vcache {
             mode,
             enabled: true,
             deterministic,
+            max_swaps_per_layer,
             pinned_experts,
             resident_experts,
             total_vram_bytes,
@@ -879,6 +896,23 @@ impl Dsv41Vcache {
             return vec![false; self.layer_offsets.len().saturating_mul(self.pinned_n_expert)];
         }
         self.pinned_exp_to_slot.iter().map(|&s| s >= 0).collect()
+    }
+
+    pub fn resident_expert_mask(&self) -> Vec<bool> {
+        let n_layers = self.layer_offsets.len();
+        let n_expert = self.pinned_n_expert;
+        let mut mask = vec![false; n_layers.saturating_mul(n_expert)];
+        if !self.enabled {
+            return mask;
+        }
+        for il in 0..n_layers {
+            for eid in self.first_resident_eids(il, n_expert) {
+                if eid < n_expert {
+                    mask[il * n_expert + eid] = true;
+                }
+            }
+        }
+        mask
     }
 
     pub fn per_layer_resident_counts(&self) -> Vec<usize> {
@@ -1252,6 +1286,7 @@ impl Dsv41Vcache {
         }
         self.poll_completions(moe)?;
 
+        let eff_allow_promote = allow_promote && self.max_swaps_per_layer > 0;
         let free_ring_slots = self
             .vprom_ring
             .iter()
@@ -1275,7 +1310,7 @@ impl Dsv41Vcache {
                     self.policy.record_and_plan_promotions(
                         il,
                         &dyn_stack[..dyn_n],
-                        allow_promote,
+                        eff_allow_promote,
                         free_ring_slots,
                         decay,
                         hysteresis,
@@ -1297,7 +1332,7 @@ impl Dsv41Vcache {
                     self.policy.record_and_plan_promotions(
                         il,
                         &self.dyn_eids_scratch,
-                        allow_promote,
+                        eff_allow_promote,
                         free_ring_slots,
                         decay,
                         hysteresis,
@@ -1310,7 +1345,7 @@ impl Dsv41Vcache {
             self.policy.record_and_plan_promotions(
                 il,
                 eids,
-                allow_promote,
+                eff_allow_promote,
                 free_ring_slots,
                 decay,
                 hysteresis,

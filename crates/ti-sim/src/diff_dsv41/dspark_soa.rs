@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use ti_dsv41::cpu_iq::{matmul_rows_mt, matmul_rows_packed, Dsv41CpuPool};
-use ti_dsv41::dspark::{argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k, dot_q2_k_q8_k_mt, dot_q2_k_q8_k_mt_scalar, estimate_dspark_vram_reserve_mib_with_flags, eval_confidence_head, eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16, matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection, pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into, repack_q8_0_to_soa_into, BlockQ2KR4, Dspark1017Config, Dspark1017Runner, DsparkConfidenceScheduler, DsparkGgufManifest, LiveVerifyCostTracker, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID};
+use ti_dsv41::dspark::{argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k, dot_q2_k_q8_k_mt, dot_q2_k_q8_k_mt_scalar, estimate_dspark_vram_reserve_mib_with_flags, eval_confidence_head, eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16, matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection, pool_mhc_mean, repack_bf16_to_f16_into, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into, repack_q8_0_to_soa_into, BlockQ2KR4, Dspark1017Config, Dspark1017Runner, DsparkConfidenceScheduler, DsparkGgufManifest, LiveVerifyCostTracker, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID};
 use ti_dsv41::quants::{dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K};
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
 use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempFileGuard};
@@ -1510,7 +1510,93 @@ pub(super) fn run_dsv41_w6_pure(
                 || format!("ng={ng} out_g={out_g} grid_x={grid_x} bounds_ok={bounds_ok}"),
             )?;
         }
-        checks += 6;
+
+        fn oracle_decode_bf16_f64(bits: u16) -> f64 {
+            let sign = if (bits & 0x8000) != 0 { -1.0f64 } else { 1.0f64 };
+            let exp = ((bits >> 7) & 0xFF) as i32;
+            let frac = (bits & 0x7F) as u32;
+            if exp == 255 {
+                if frac == 0 {
+                    sign * f64::INFINITY
+                } else {
+                    f64::NAN
+                }
+            } else if exp == 0 {
+                sign * (frac as f64) * 2.0f64.powi(-133)
+            } else {
+                sign * (1.0 + (frac as f64) / 128.0) * 2.0f64.powi(exp - 127)
+            }
+        }
+        fn oracle_decode_f16_f64(bits: u16) -> f64 {
+            let sign = if (bits & 0x8000) != 0 { -1.0f64 } else { 1.0f64 };
+            let exp = ((bits >> 10) & 0x1F) as i32;
+            let frac = (bits & 0x03FF) as u32;
+            if exp == 31 {
+                if frac == 0 {
+                    sign * f64::INFINITY
+                } else {
+                    f64::NAN
+                }
+            } else if exp == 0 {
+                sign * (frac as f64) * 2.0f64.powi(-24)
+            } else {
+                sign * (1.0 + (frac as f64) / 1024.0) * 2.0f64.powi(exp - 15)
+            }
+        }
+        let mut all_bf16 = Vec::with_capacity(65_536 * 2);
+        for bf in 0u32..65_536 {
+            all_bf16.extend_from_slice(&(bf as u16).to_le_bytes());
+        }
+        let mut all_f16 = vec![0xA5u8; 17];
+        repack_bf16_to_f16_into(&all_bf16, &mut all_f16);
+        const F16_MIN_NORMAL: f64 = 1.0 / 16_384.0;
+        const F16_MIN_SUBNORMAL: f64 = 1.0 / 16_777_216.0;
+        let mut bf16_all_ok = all_f16.len() == all_bf16.len();
+        let mut first_bad: Option<(u16, u16)> = None;
+        if bf16_all_ok {
+            for bf in 0u32..65_536 {
+                let bf_u16 = bf as u16;
+                let idx = bf as usize;
+                let got_h = u16::from_le_bytes([all_f16[2 * idx], all_f16[2 * idx + 1]]);
+                let bf_neg = (bf_u16 & 0x8000) != 0;
+                let h_neg = (got_h & 0x8000) != 0;
+                let src = oracle_decode_bf16_f64(bf_u16);
+                let dst = oracle_decode_f16_f64(got_h);
+                let ok = if src.is_nan() {
+                    dst.is_nan() && (got_h & 0x7C00) == 0x7C00 && (got_h & 0x03FF) != 0
+                } else if src.is_infinite() {
+                    h_neg == bf_neg && dst.is_infinite() && dst.is_sign_negative() == bf_neg
+                } else if src.abs() > 65_504.0 {
+                    h_neg == bf_neg
+                        && dst.is_finite()
+                        && dst == if bf_neg { -65_504.0 } else { 65_504.0 }
+                        && (got_h & 0x7FFF) == 0x7BFF
+                } else if src.abs() >= F16_MIN_NORMAL {
+                    h_neg == bf_neg && dst == src
+                } else if src.abs() >= F16_MIN_SUBNORMAL {
+                    let sub_mag = (src.abs() * 16_777_216.0).floor() / 16_777_216.0;
+                    h_neg == bf_neg && dst == if bf_neg { -sub_mag } else { sub_mag }
+                } else {
+                    h_neg == bf_neg && (got_h & 0x7FFF) == 0
+                };
+                if !ok {
+                    bf16_all_ok = false;
+                    first_bad = Some((bf_u16, got_h));
+                    break;
+                }
+            }
+        }
+        repack_bf16_to_f16_into(&[], &mut all_f16);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            6,
+            bf16_all_ok && all_f16.is_empty(),
+            "repack_bf16_to_f16_into matches independent pure-f64 IEEE-754 oracle across all 65536 BF16 bit patterns (normal, subnormal, +-65504 clamp, +-Inf, NaN, +-0) and empty resize",
+            || format!("bf16_all_ok={bf16_all_ok} first_bad={first_bad:?} empty_len={}", all_f16.len()),
+        )?;
+        checks += 7;
     }
 
     {

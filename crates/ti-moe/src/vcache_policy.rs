@@ -343,7 +343,7 @@ impl VcachePolicy {
             n_expert: 0,
             newly_resident: NewlyResidentQueue::default(),
             tick: 0,
-            max_swaps_per_layer: cfg.max_swaps_per_layer.clamp(1, 6),
+            max_swaps_per_layer: cfg.max_swaps_per_layer.min(6),
             admit_min_score: cfg.admit_min_score,
             ema_decay_override: cfg.ema_decay_override,
             mode: cfg.mode,
@@ -523,7 +523,7 @@ impl VcachePolicy {
             n_expert,
             newly_resident: NewlyResidentQueue::default(),
             tick: 0,
-            max_swaps_per_layer: cfg.max_swaps_per_layer.clamp(1, 6),
+            max_swaps_per_layer: cfg.max_swaps_per_layer.min(6),
             admit_min_score: cfg.admit_min_score,
             ema_decay_override: cfg.ema_decay_override,
             mode,
@@ -640,7 +640,7 @@ impl VcachePolicy {
             return Vec::new();
         }
 
-        if !allow_promote || self.deterministic {
+        if !allow_promote || self.deterministic || self.max_swaps_per_layer == 0 {
             let lm = &self.layers[il];
             for &eid in eids {
                 if eid < self.n_expert {

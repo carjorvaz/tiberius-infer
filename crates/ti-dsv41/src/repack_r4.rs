@@ -28,9 +28,9 @@ pub const DEFAULT_R4_MIN_HITS: u32 = 2;
 
 pub const DEFAULT_R4_MAX_REPACK_NT: usize = 8;
 
-pub const DEFAULT_R4_DAX_CAP_MIB: usize = 112_640;
+pub const DEFAULT_R4_DAX_CAP_MIB: usize = 118_784;
 
-pub const DEFAULT_R4_ZONE_A_RESERVE_MIB: usize = 14_336;
+pub const DEFAULT_R4_ZONE_A_RESERVE_MIB: usize = 8_192;
 
 pub const DEFAULT_R4_DSPARK_RESERVE_MIB: usize = 7_168;
 
@@ -46,6 +46,34 @@ pub const fn should_recycle_r4_on_vcache_promote(backing_is_dax: bool) -> bool {
 #[inline]
 pub const fn should_use_inclusive_r4_prewarm(effective_dax: bool) -> bool {
     effective_dax
+}
+
+#[inline]
+pub const fn effective_arena_excl(effective_dax: bool, arena_excl_cfg: bool) -> bool {
+    effective_dax && arena_excl_cfg
+}
+
+#[inline]
+pub const fn should_use_inclusive_r4_prewarm_with_excl(
+    effective_dax: bool,
+    arena_excl_cfg: bool,
+) -> bool {
+    effective_dax && !arena_excl_cfg
+}
+
+pub fn build_r4_prewarm_vram_mask(
+    n_layers: usize,
+    n_expert: usize,
+    inclusive_prewarm: bool,
+    pinned_mask: &[bool],
+    resident_mask: &[bool],
+) -> Vec<bool> {
+    let _ = (inclusive_prewarm, resident_mask);
+    let total = n_layers.saturating_mul(n_expert);
+    let mut out = vec![false; total];
+    let n = total.min(pinned_mask.len());
+    out[..n].copy_from_slice(&pinned_mask[..n]);
+    out
 }
 
 pub const H1_FULL_R4_COVERAGE_PCT: usize = 72;

@@ -9,16 +9,29 @@ use ti_cpu::{
     rows_gemm_dispatch, rows_gemm_dispatch_layout, ActRow, ActSb, BlockQ8_1G64, DynActRow,
     ExpertArenaLayout, PinnedWorkerPool, SkCode, SpinBarrier, WorkerPoolConfig, HY4_D, HY4_NB,
 };
-use ti_dsv41::cpu_iq::repack_r4::AlignedR4Buf;
+use ti_dsv41::config::Dsv41RuntimeConfig;
+use ti_dsv41::cpu_iq::repack_r4::{
+    build_r4_prewarm_vram_mask, effective_arena_excl, should_use_inclusive_r4_prewarm_with_excl,
+    AlignedR4Buf,
+};
 use ti_dsv41::cpu_iq::{
     matmul_r4_m1, matmul_r4_m1_ext, matmul_r4_packed, matmul_r4_packed_ext, matmul_r4_scalar,
     matmul_r4_scalar_ext,
 };
+use ti_dsv41::dspark::{repack_bf16_to_f16_into, PrunedDraftVocab};
+use ti_dsv41::moe::{choose_dax_down_stripe_count, dax_down_stripe_range};
 use ti_dsv41::quants::{
     dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
     dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar,
     quantize_row_q8_k as dsv41_quantize_row_q8_k, BlockQ8K as Dsv41BlockQ8K, QK_K as DSV41_QK_K,
 };
+use ti_dsv41::runtime::{
+    cpu_combine_and_hc_post_inplace, cpu_hc_post_inplace, effective_dsv41_thermal_pace_us,
+    parse_mem_available_mib, plan_gpu_row_slabs, plan_layer_major_prefill_spans,
+    rerank_dsv41_cache_prior_into, split_cpu_moe_waves, DSV41_THERMAL_PACE_ACTIVE_TEMP_C,
+    DSV41_THERMAL_PACE_HARD_TEMP_C, DSV41_THERMAL_PACE_MIN_BW_MB_S,
+};
+use ti_server::http::{is_unrecoverable_step_error, MAX_CONSECUTIVE_STEP_ERRORS};
 use ti_format::gguf::GgmlType;
 use ti_format::lora::{adapter_cache_key, validate_lora_scale, LoraAdapter};
 use ti_kv::{KvDtype, PagedKvPool, RadixPrefixTree, KV_BLOCK_SIZE};
@@ -53,9 +66,15 @@ use ti_moe::dax_throttle::{
     apply_cache_prior_rerank, thermal_pace_delay_us, DaxCachePriorConfig, DaxThermalThrottle,
     DaxThrottleConfig, DaxThrottleMode, DaxThrottleState,
 };
+use ti_moe::thermal::{
+    parse_ndctl_list_dh_json as moe_parse_ndctl_list_dh_json,
+    parse_sysfs_optane_entries as moe_parse_sysfs_optane_entries,
+    parse_thermal_poll_interval_ms_for as moe_parse_thermal_poll_interval_ms_for,
+};
 use ti_moe::vcache_policy::{
     compute_global_slot_allocation_weighted, VcacheMode, VcachePolicy, VcachePolicyConfig,
 };
+use ti_muse::ptx::validate_smem_caps as muse_validate_smem_caps;
 use ti_muse::quants::{
     apply_rope_neox_inplace as muse_apply_rope_neox_inplace,
     apply_rope_norm_inplace as muse_apply_rope_norm_inplace, bf16_to_f32 as muse_bf16_to_f32,
@@ -4451,6 +4470,172 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
         || format!("alloc3={a6_alloc3:?} alloc0={a6_alloc0:?} mtp=({a6_mv},{a6_mz},{a6_mo})"),
     )?;
     fold_digest(&mut digest, ((a6_mv as u64) << 8) | (a6_mz as u64));
+    checks += 1;
+
+    let a7_mask_excl = build_r4_prewarm_vram_mask(
+        2,
+        4,
+        should_use_inclusive_r4_prewarm_with_excl(true, true),
+        &[true, false, false, false, false, false, false, false],
+        &[true, true, false, false, true, false, false, false],
+    );
+    let a7_ns = choose_dax_down_stripe_count(5_120, 10);
+    let a7_r0 = dax_down_stripe_range(5_120, a7_ns, 0);
+    let a7_r3 = dax_down_stripe_range(5_120, a7_ns, 3);
+    let a7_logits: Vec<f32> = (0..16usize).map(|i| -1.5 + (i as f32) * 0.35).collect();
+    let a7_bias: Vec<f32> = (0..16usize).map(|i| 0.05 * ((i as f32) - 7.0)).collect();
+    let a7_bits = [0x0000_0055u32];
+    let mut a7_ids = [0usize; 4];
+    let mut a7_ws = [0.0f32; 4];
+    rerank_dsv41_cache_prior_into(
+        &a7_logits,
+        Some(&a7_bias),
+        &a7_bits,
+        4,
+        2,
+        20_000,
+        2.5,
+        &mut a7_ids,
+        &mut a7_ws,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 91, "a7 rerank stack", e))?;
+    let a7_big_logits: Vec<f32> = (0..520usize).map(|i| ((i % 29) as f32) * 0.1 - 1.2).collect();
+    let a7_big_bits = vec![0x5555_5555u32; 17];
+    let mut a7_big_ids = [0usize; 4];
+    let mut a7_big_ws = [0.0f32; 4];
+    rerank_dsv41_cache_prior_into(
+        &a7_big_logits,
+        None,
+        &a7_big_bits,
+        4,
+        2,
+        20_000,
+        1.0,
+        &mut a7_big_ids,
+        &mut a7_big_ws,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 92, "a7 rerank heap", e))?;
+    let a7_tokens: Vec<String> = (0..8usize).map(|i| format!("w{i}")).collect();
+    let a7_counts = [1u64, 5, 20, 3, 9, 0, 15, 2];
+    let a7_pv = PrunedDraftVocab::build_from_corpus_counts(&a7_tokens, &[], None, &[0], &a7_counts, 5)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 93, "a7 shortlist", e))?;
+    let a7_sl_txt = a7_pv.format_shortlist_text(Some("miri a7"));
+    let a7_sl_rt = PrunedDraftVocab::parse_shortlist_text(&a7_sl_txt, 8)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 94, "a7 shortlist rt", e))?;
+    let a7_cov = a7_pv.coverage_stats(&[-1, 0, 2, 6, 5, 99]);
+    let mut a7_res = [0.1f32; 2 * 4 * 4];
+    let a7_sh = [0.25f32; 2 * 4];
+    let a7_gm = [0.15f32; 2 * 4];
+    let a7_cm = [0.10f32; 2 * 4];
+    let a7_post = [0.5f32; 2 * 4];
+    let a7_comb = [0.25f32; 2 * 16];
+    cpu_hc_post_inplace(&a7_sh, &mut a7_res, &a7_post, &a7_comb, 2, 4, 4, None);
+    cpu_combine_and_hc_post_inplace(
+        &a7_sh,
+        Some(&a7_gm),
+        Some(&a7_cm),
+        &mut a7_res,
+        &a7_post,
+        &a7_comb,
+        2,
+        4,
+        4,
+        None,
+    );
+    let a7_spans = plan_layer_major_prefill_spans(32_000, 4_096, 16_384);
+    let a7_slabs = plan_gpu_row_slabs(&[0, 64, 128], 100);
+    let a7_waves = split_cpu_moe_waves(&[4, 4, 9], 8);
+    let a7_eng_cfg = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_ENGRAM_GGUF").then(|| "/optane-pool/engram-q8.gguf".to_string())
+    });
+    let a7_bf16_cases: [(u16, u16); 16] = [
+        (0x0000, 0x0000),
+        (0x8000, 0x8000),
+        (0x3F80, 0x3C00),
+        (0xBFC0, 0xBE00),
+        (0x3880, 0x0400),
+        (0xB880, 0x8400),
+        (0x3380, 0x0001),
+        (0xB380, 0x8001),
+        (0x337F, 0x0000),
+        (0x477F, 0x7BF8),
+        (0x4780, 0x7BFF),
+        (0xC780, 0xFBFF),
+        (0x7F7F, 0x7BFF),
+        (0xFF7F, 0xFBFF),
+        (0x7F80, 0x7C00),
+        (0xFF80, 0xFC00),
+    ];
+    let mut a7_bf16_raw = Vec::with_capacity(a7_bf16_cases.len() * 2 + 4);
+    for &(bf, _) in &a7_bf16_cases {
+        a7_bf16_raw.extend_from_slice(&bf.to_le_bytes());
+    }
+    a7_bf16_raw.extend_from_slice(&0x7FC0u16.to_le_bytes());
+    a7_bf16_raw.extend_from_slice(&0xFFC0u16.to_le_bytes());
+    let mut a7_f16_out = vec![0xFFu8; 3];
+    repack_bf16_to_f16_into(&a7_bf16_raw, &mut a7_f16_out);
+    let a7_bf16_exact = a7_f16_out.len() == a7_bf16_raw.len()
+        && a7_bf16_cases.iter().enumerate().all(|(i, &(_, exp))| {
+            u16::from_le_bytes([a7_f16_out[2 * i], a7_f16_out[2 * i + 1]]) == exp
+        })
+        && {
+            let n0 = u16::from_le_bytes([a7_f16_out[32], a7_f16_out[33]]);
+            let n1 = u16::from_le_bytes([a7_f16_out[34], a7_f16_out[35]]);
+            (n0 & 0x7C00) == 0x7C00
+                && (n0 & 0x03FF) != 0
+                && (n1 & 0x7C00) == 0x7C00
+                && (n1 & 0x03FF) != 0
+        };
+    repack_bf16_to_f16_into(&[], &mut a7_f16_out);
+    let a7_bf16_ok = a7_bf16_exact && a7_f16_out.is_empty();
+    let a7_ok = effective_arena_excl(true, true)
+        && a7_eng_cfg.as_ref().is_ok_and(|c| {
+            c.engram_gguf.as_deref() == Some(std::path::Path::new("/optane-pool/engram-q8.gguf"))
+        })
+        && Dsv41RuntimeConfig::default().engram_gguf.is_none()
+        && a7_mask_excl == vec![true, false, false, false, false, false, false, false]
+        && DSV41_THERMAL_PACE_ACTIVE_TEMP_C == 73
+        && DSV41_THERMAL_PACE_HARD_TEMP_C == 76
+        && DSV41_THERMAL_PACE_MIN_BW_MB_S == 300
+        && effective_dsv41_thermal_pace_us(DaxThrottleMode::ThermalThrottled, 74, 19, 35_000) == 0
+        && effective_dsv41_thermal_pace_us(DaxThrottleMode::ThermalThrottled, 74, 300, 35_000) == 35_000
+        && effective_dsv41_thermal_pace_us(DaxThrottleMode::ThermalThrottled, 76, 0, 75_000) == 75_000
+        && effective_dsv41_thermal_pace_us(DaxThrottleMode::ThermalHalt, 77, 0, 250_000) == 250_000
+        && MAX_CONSECUTIVE_STEP_ERRORS == 3
+        && is_unrecoverable_step_error("DSpark wo_a unsupported dtype BF16")
+        && !is_unrecoverable_step_error("temporary retryable hiccup")
+        && a7_bf16_ok
+        && a7_ns == 4
+        && a7_r0 == (0, 1_280)
+        && a7_r3 == (3_840, 5_120)
+        && a7_ws.iter().all(|v| v.is_finite() && *v >= 0.0)
+        && a7_big_ws.iter().all(|v| v.is_finite() && *v >= 0.0)
+        && a7_sl_rt.shortlist_ids() == a7_pv.shortlist_ids()
+        && a7_cov == (3, 4)
+        && a7_res.iter().all(|v| v.is_finite())
+        && a7_spans.len() == 2
+        && a7_slabs == vec![(1, 0, 64), (2, 64, 36)]
+        && a7_waves == vec![(0, 2), (2, 3)]
+        && parse_mem_available_mib("MemAvailable: 8192 kB\n") == Some(8)
+        && moe_parse_thermal_poll_interval_ms_for("TI_DSV41_THERMAL_POLL_MS", Some("2000"))
+            == Ok(2_000)
+        && moe_parse_ndctl_list_dh_json(
+            b"[{\"dev\":\"nmem0\",\"health\":{\"health_state\":\"ok\",\"temperature_celsius\":69.0}}]",
+        )
+        .is_some_and(|s| s.max_temp_c == 69 && s.media_all_ok)
+        && moe_parse_sysfs_optane_entries(&[("nmem0", Some("active"), Some("none"), Some("70000"))])
+            .is_some_and(|s| s.max_temp_c == 70 && s.media_all_ok)
+        && muse_validate_smem_caps().is_ok();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        95,
+        a7_ok,
+        "Miri Wave A7 ARENA_EXCL, cold-DAX striping, rerank_dsv41_cache_prior, corpus shortlist, layer-major prefill, hoisted ti_moe::thermal, and ti_muse SMEM table are UB-free",
+        || format!("a7_ok={a7_ok} ids={a7_ids:?} cov={a7_cov:?}"),
+    )?;
+    fold_digest(&mut digest, (a7_ids[0] as u64) ^ (a7_res[0].to_bits() as u64));
     checks += 1;
 
     Ok((checks, digest))

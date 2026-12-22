@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use ti_format::json::parse_json;
 use ti_hy4::gpu_runtime::Hy4PhaseTelemetry;
 use ti_kv::SeqKvState;
 use ti_sched::{MockModelRunner, ModelRunner, Priority, RunnerStepMetrics, SamplingParams, SchedulerConfig};
-use ti_server::http::{bind_and_run_background, bind_and_run_background_with_limit, build_think_guard, handle_http_stream, is_fatal_cuda_error, parse_effort_openai, EngineHandle, ServerConfig, SubmitError, THINK_WRAP_PROMPT_TEXT};
+use ti_server::http::{bind_and_run_background, bind_and_run_background_with_limit, build_think_guard, handle_http_stream, is_fatal_cuda_error, is_unrecoverable_step_error, parse_effort_openai, EngineHandle, ServerConfig, SubmitError, MAX_CONSECUTIVE_STEP_ERRORS, THINK_WRAP_PROMPT_TEXT};
 use ti_server::telemetry::{append_prometheus_roofline, sanitize_ratio, AtomicPhaseTelemetry, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData};
 use ti_server::tokenizer::{build_qwen35_segments, build_qwen4_segments, format_dsv41_prompt, format_hy4_prompt, format_qwen35_prompt, format_qwen4_prompt, meet_held_prefix, parse_json_object_ordered_raw, parse_qwen_completion, parse_qwen_completion_with_tools, pin_billing_stamp, reorder_tool_messages, splice_held_prefix, split_qwen35_regex, ChatDialect, ChatMessage, Hy4Tokenizer, PreTokenizerKind, PromptEncoder, ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolOrderStabilizer, ToolSpec, DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN, DSV41_THINK_CLOSE, DSV41_THINK_OPEN, HY4_EOS_ID, HY4_THINK_CLOSE_ID, HY4_THINK_OPEN_ID, QWEN_ENDOFTEXT, QWEN_ENDOFTEXT_ID, QWEN_IM_END, QWEN_IM_END_ID, QWEN_IM_START, QWEN_IM_START_ID, QWEN_THINK_CLOSE, QWEN_THINK_CLOSE_ID, QWEN_THINK_OPEN, QWEN_THINK_OPEN_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_CLOSE_ID, QWEN_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN_ID, QWEN_TOOL_RESP_CLOSE, QWEN_TOOL_RESP_CLOSE_ID, QWEN_TOOL_RESP_OPEN, QWEN_TOOL_RESP_OPEN_ID, QWEN_VOCAB_SIZE, TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALLS_CLOSE, TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN};
 use crate::harness::{check_invariant, SimFailure, SimRng};
@@ -169,6 +169,90 @@ impl PhaseMetricsSnapshot for GatedMockRunner {
 
     fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {
         self.telemetry
+    }
+}
+
+struct FailingStepRunner {
+    inner: MockModelRunner,
+    script: Arc<Mutex<(usize, String)>>,
+    fail_calls: Arc<AtomicUsize>,
+}
+
+impl ModelRunner for FailingStepRunner {
+    fn on_worker_start(&mut self) -> Result<(), String> {
+        self.inner.on_worker_start()
+    }
+
+    fn kv_window(&self) -> usize {
+        self.inner.kv_window()
+    }
+
+    fn take_step_metrics(&mut self) -> RunnerStepMetrics {
+        self.inner.take_step_metrics()
+    }
+
+    fn flush_profile(&self) {
+        self.inner.flush_profile();
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        self.inner.allocate_seq(prompt_tokens)
+    }
+
+    fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        self.inner.reserve_positions(seq, add_tokens)
+    }
+
+    fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.inner.commit_prefix(seq, full_tokens);
+    }
+
+    fn free_seq(&mut self, seq: SeqKvState) {
+        self.inner.free_seq(seq);
+    }
+
+    fn step_batch(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let err_opt = {
+            let mut g = self.script.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0 > 0 {
+                g.0 -= 1;
+                Some(g.1.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(msg) = err_opt {
+            self.fail_calls.fetch_add(1, Ordering::SeqCst);
+            return Err(msg);
+        }
+        self.inner
+            .step_batch(tokens, positions, tok_histories, seq_states, phys_slots, logit_rows)
+    }
+}
+
+impl PhaseMetricsSnapshot for FailingStepRunner {
+    fn engine_kind(&self) -> EngineKind {
+        EngineKind::Mock
+    }
+
+    fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {
+        PhaseTelemetryData::default()
     }
 }
 
@@ -3572,6 +3656,34 @@ pub(super) fn run_wave14_token_id_tools_respell_reorder_and_http_dst(
     )?;
     checks += 1;
 
+    let unrec_hits = [
+        "DSpark wo_a unsupported dtype BF16",
+        "missing tensor blk.0.attn_q.weight",
+        "invalid gguf magic",
+        "shape mismatch in matmul",
+        "prompt length 600000 exceeds max_context 524288",
+        "cuMemcpyDtoHAsync_v2 failed (CUresult=700): an illegal memory access was encountered",
+    ]
+    .iter()
+    .all(|s| is_unrecoverable_step_error(s));
+    let retryable_ok = [
+        "kv pool temporarily full",
+        "transient device busy",
+        "engine queue saturated",
+    ]
+    .iter()
+    .all(|s| !is_unrecoverable_step_error(s));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        14,
+        MAX_CONSECUTIVE_STEP_ERRORS == 3 && unrec_hits && retryable_ok,
+        "is_unrecoverable_step_error detects DSpark/dtype/schema/fatal-CUDA errors and excludes transient retryable errors",
+        || format!("unrec_hits={unrec_hits} retryable_ok={retryable_ok}"),
+    )?;
+    checks += 1;
+
     if !run_http {
         return Ok(checks);
     }
@@ -3843,6 +3955,151 @@ pub(super) fn run_wave14_token_id_tools_respell_reorder_and_http_dst(
     stop_f.store(true, Ordering::SeqCst);
     let _ = handle_f.join();
     checks += fence_http_res?;
+
+    let err_tok = Hy4Tokenizer::mock_qwen_tokenizer(ChatDialect::Qwen35);
+    let err_reply = vec![QWEN_THINK_CLOSE_ID, b'o' as i32, b'k' as i32];
+    let err_script = Arc::new(Mutex::new((0usize, String::new())));
+    let err_calls = Arc::new(AtomicUsize::new(0));
+    let err_runner = FailingStepRunner {
+        inner: MockModelRunner::new(err_tok.vocab_size(), err_reply, QWEN_IM_END_ID),
+        script: Arc::clone(&err_script),
+        fail_calls: Arc::clone(&err_calls),
+    };
+    let engine_err = EngineHandle::spawn(
+        err_runner,
+        SchedulerConfig::default(),
+        err_tok,
+        ServerConfig {
+            model_id: "dsv41-step-err".to_string(),
+            max_context: 32768,
+            vram_experts_loaded: 0,
+            total_vram_bytes: 0,
+        },
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 27, "spawn step-err engine", e))?;
+    let engine_err_obs = Arc::clone(&engine_err);
+    let stop_e = Arc::new(AtomicBool::new(false));
+    let (addr_e, handle_e) =
+        bind_and_run_background("127.0.0.1:0", engine_err, Arc::clone(&stop_e))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 27, "bind step-err server", e))?;
+    let err_http_res = (|| -> Result<u64, SimFailure> {
+        let arm = |rem: usize, msg: &str| {
+            err_calls.store(0, Ordering::SeqCst);
+            let mut g = err_script.lock().unwrap_or_else(|e| e.into_inner());
+            *g = (rem, msg.to_string());
+        };
+        let dspark_err = "DSpark wo_a unsupported dtype BF16";
+
+        arm(10, dspark_err);
+        let b_oai_ns = r#"{"model":"dsv41-step-err","stream":false,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+        let r_oai_ns = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b_oai_ns}",
+            b_oai_ns.len()
+        );
+        let resp_oai_ns = http_send_raw(addr_e, r_oai_ns.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 28, "oai ns step err", e))?;
+        let c_oai_ns = err_calls.load(Ordering::SeqCst);
+
+        arm(10, dspark_err);
+        let b_oai_sse = r#"{"model":"dsv41-step-err","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+        let r_oai_sse = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b_oai_sse}",
+            b_oai_sse.len()
+        );
+        let resp_oai_sse = http_send_raw(addr_e, r_oai_sse.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 29, "oai sse step err", e))?;
+        let c_oai_sse = err_calls.load(Ordering::SeqCst);
+
+        arm(10, dspark_err);
+        let b_anth_ns = r#"{"model":"dsv41-step-err","stream":false,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+        let r_anth_ns = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b_anth_ns}",
+            b_anth_ns.len()
+        );
+        let resp_anth_ns = http_send_raw(addr_e, r_anth_ns.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "anth ns step err", e))?;
+        let c_anth_ns = err_calls.load(Ordering::SeqCst);
+
+        arm(10, dspark_err);
+        let b_anth_sse = r#"{"model":"dsv41-step-err","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+        let r_anth_sse = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b_anth_sse}",
+            b_anth_sse.len()
+        );
+        let resp_anth_sse = http_send_raw(addr_e, r_anth_sse.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 31, "anth sse step err", e))?;
+        let c_anth_sse = err_calls.load(Ordering::SeqCst);
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            28,
+            resp_oai_ns.starts_with("HTTP/1.1 500 Internal Server Error")
+                && resp_oai_ns.contains(dspark_err)
+                && c_oai_ns == 1
+                && resp_oai_sse.starts_with("HTTP/1.1 200 OK")
+                && resp_oai_sse.contains(dspark_err)
+                && resp_oai_sse.contains("\"type\":\"server_error\"")
+                && resp_oai_sse.contains("data: [DONE]")
+                && !resp_oai_sse.contains("\"finish_reason\":\"stop\"")
+                && c_oai_sse == 1
+                && resp_anth_ns.starts_with("HTTP/1.1 500 Internal Server Error")
+                && resp_anth_ns.contains(dspark_err)
+                && c_anth_ns == 1
+                && resp_anth_sse.starts_with("HTTP/1.1 200 OK")
+                && resp_anth_sse.contains("event: error")
+                && resp_anth_sse.contains(dspark_err)
+                && !resp_anth_sse.contains("event: message_stop")
+                && c_anth_sse == 1,
+            "unrecoverable scheduler step error fails OpenAI/Anthropic non-stream (HTTP 500) and SSE (error frame) on first attempt without infinite retry",
+            || {
+                format!(
+                    "calls=({c_oai_ns},{c_oai_sse},{c_anth_ns},{c_anth_sse}) oai_ns={} anth_ns={}",
+                    resp_oai_ns.lines().next().unwrap_or(""),
+                    resp_anth_ns.lines().next().unwrap_or("")
+                )
+            },
+        )?;
+
+        arm(10, "transient mock step hiccup");
+        let resp_rep = http_send_raw(addr_e, r_oai_ns.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 32, "repeated step err", e))?;
+        let c_rep = err_calls.load(Ordering::SeqCst);
+        let drained_ok = engine_err_obs.wait_queue_depth(0, Duration::from_secs(2));
+        let depth_after = engine_err_obs.actor_queue_depth();
+
+        arm(0, "");
+        let resp_ok = http_send_raw(addr_e, r_oai_ns.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 33, "post-err recovery", e))?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            32,
+            resp_rep.starts_with("HTTP/1.1 500 Internal Server Error")
+                && resp_rep.contains("transient mock step hiccup")
+                && c_rep == MAX_CONSECUTIVE_STEP_ERRORS as usize
+                && drained_ok
+                && depth_after == 0
+                && !engine_err_obs.is_shutting_down()
+                && resp_ok.starts_with("HTTP/1.1 200 OK")
+                && resp_ok.contains("\"content\":\"ok\""),
+            "repeated transient step error aborts after MAX_CONSECUTIVE_STEP_ERRORS with queue_depth=0 and worker survives to serve subsequent healthy requests",
+            || {
+                format!(
+                    "c_rep={c_rep} depth={depth_after} rep={} ok={}",
+                    resp_rep.lines().next().unwrap_or(""),
+                    resp_ok.lines().next().unwrap_or("")
+                )
+            },
+        )?;
+        Ok(2)
+    })();
+    stop_e.store(true, Ordering::SeqCst);
+    let _ = handle_e.join();
+    checks += err_http_res?;
 
     Ok(checks)
 }

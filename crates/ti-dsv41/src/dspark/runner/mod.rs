@@ -102,6 +102,7 @@ struct DsparkKernels {
     grouped_gemv_q8_0_soa_q8_1_mt_2rows: CudaFunction,
     gemv_q8_0_soa_q8_1_m1_sk2: CudaFunction,
     gemv_q8_0_soa_q8_1_m1_2rows: CudaFunction,
+    dequant_bf16_f16: CudaFunction,
     gemv_bf16_f32: CudaFunction,
     gemv_bf16_f32_vec: CudaFunction,
     gemv_bf16_f32_m1_add: CudaFunction,
@@ -155,6 +156,7 @@ impl DsparkKernels {
             grouped_gemv_q8_0_soa_q8_1_mt_2rows: m.function("k_grouped_gemv_q8_0_soa_q8_1_mt_2rows")?,
             gemv_q8_0_soa_q8_1_m1_sk2: m.function("k_gemv_q8_0_soa_q8_1_m1_sk2")?,
             gemv_q8_0_soa_q8_1_m1_2rows: m.function("k_gemv_q8_0_soa_q8_1_m1_2rows")?,
+            dequant_bf16_f16: m.function("k_dequant_bf16_f16")?,
             gemv_bf16_f32: m.function("k_gemv_bf16_f32")?,
             gemv_bf16_f32_vec: m.function("k_gemv_bf16_f32_vec")?,
             gemv_bf16_f32_m1_add: m.function("k_gemv_bf16_f32_m1_add")?,
@@ -306,7 +308,10 @@ impl Drop for Dspark1017Runner {
                 (p.markov_rest_us as f64) / n,
                 self.q2k_r4_cache.is_some(),
                 self.flags.use_q8_0_soa,
-                self.flags.use_woa_f16,
+                self.model
+                    .layers
+                    .first()
+                    .is_some_and(|l| l.wo_a.ty == GgmlType::F16),
                 self.flags.lazy_head_thresh,
                 self.graphs.is_some(),
                 (self.stats.draft_unique_experts as f64) / n,

@@ -6,7 +6,14 @@ mod spec;
 pub mod telemetry;
 
 pub use decode::{
-    allow_decode_mt_pcie_split, choose_prefill_pcie_take, Dsv41CompactRow, Dsv41HeadReadout,
+    allow_decode_mt_pcie_split, choose_prefill_pcie_take, effective_dsv41_thermal_pace_us,
+    rerank_dsv41_cache_prior, rerank_dsv41_cache_prior_into, Dsv41CompactRow, Dsv41HeadReadout,
+    DSV41_THERMAL_PACE_ACTIVE_TEMP_C, DSV41_THERMAL_PACE_HARD_TEMP_C,
+    DSV41_THERMAL_PACE_MIN_BW_MB_S,
+};
+pub use prefill::{
+    cpu_combine_and_hc_post_inplace, cpu_hc_post_inplace, parse_mem_available_mib,
+    plan_gpu_row_slabs, plan_layer_major_prefill_spans, split_cpu_moe_waves, LayerMajorSpan,
 };
 pub use telemetry::{
     Dsv41PhaseTelemetry, RuntimeStats, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS,
@@ -14,6 +21,7 @@ pub use telemetry::{
 };
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::{
@@ -22,7 +30,9 @@ use ti_cuda::{
 };
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::{validate_lora_scale, LoraAdapter};
+use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleState};
 use ti_moe::isa::align256;
+use ti_moe::thermal::OptaneThermalPoller;
 
 use crate::config::{Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::Dsv41CpuPool;
@@ -649,6 +659,7 @@ pub struct Dsv41Runtime {
     pin_moe_descs: CudaPinnedBuffer,
     pin_ids: CudaPinnedBuffer,
     pin_weights: CudaPinnedBuffer,
+    pin_moe_logits: CudaPinnedBuffer,
     pin_cur: CudaPinnedBuffer,
     pin_moe_out: CudaPinnedBuffer,
     pin_logits: CudaPinnedBuffer,
@@ -674,6 +685,15 @@ pub struct Dsv41Runtime {
     host_engram_ids: Vec<u32>,
     decode_scratch: Dsv41DecodeHostScratch,
     pub vcache_soa_repacks: u64,
+
+    host_exp_probs_b: Vec<Vec<f32>>,
+    dax_throttle: DaxThermalThrottle,
+    thermal_poller: Option<OptaneThermalPoller>,
+    last_dax_epoch_at: Instant,
+    last_dax_observed_bytes: u64,
+    last_optane_temp_c: i32,
+    last_dax_state: DaxThrottleState,
+    last_dax_cache_prior_active: bool,
 
     profile_counts: Option<Vec<u64>>,
     record_profile_path: Option<PathBuf>,
@@ -974,6 +994,38 @@ impl Dsv41Runtime {
         } else {
             &mut self.extra_kv[slot - 1]
         }
+    }
+
+    #[inline]
+    pub fn dax_throttle(&self) -> &DaxThermalThrottle {
+        &self.dax_throttle
+    }
+
+    #[inline]
+    pub fn dax_thermal_state(&self) -> DaxThrottleState {
+        self.dax_throttle.state()
+    }
+
+    #[inline]
+    pub fn dax_cache_prior_active(&self) -> bool {
+        self.dax_throttle.cache_prior_decision().cache_prior_active
+    }
+
+    #[inline]
+    pub fn last_optane_temp_c(&self) -> i32 {
+        self.last_optane_temp_c
+    }
+
+    #[inline]
+    pub fn thermal_poller_live(&self) -> bool {
+        self.thermal_poller
+            .as_ref()
+            .is_some_and(|p| p.snapshot().live_sensor)
+    }
+
+    #[inline]
+    pub fn host_exp_probs_b(&self, il: usize) -> Option<&[f32]> {
+        self.host_exp_probs_b.get(il).map(Vec::as_slice)
     }
 }
 

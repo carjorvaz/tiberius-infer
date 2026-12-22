@@ -12,8 +12,8 @@ pub mod tokenizer;
 
 pub use http::{
     CancelOnDrop, ControlCommand, ControlReceiver, ControlSender, DisconnectProbe, EngineHandle,
-    NoopDisconnectProbe, SubmitError, TcpDisconnectProbe, control_channel, MAX_CONTROL_QUEUE,
-    MAX_ENGINE_QUEUE,
+    NoopDisconnectProbe, SubmitError, TcpDisconnectProbe, control_channel,
+    is_unrecoverable_step_error, MAX_CONSECUTIVE_STEP_ERRORS, MAX_CONTROL_QUEUE, MAX_ENGINE_QUEUE,
 };
 pub use telemetry::{
     AtomicPhaseTelemetry, ComponentDetailData, ControlChannelStats, EngineKind,

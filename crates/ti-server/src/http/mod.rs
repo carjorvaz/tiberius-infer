@@ -17,7 +17,8 @@ use crate::tokenizer::Hy4Tokenizer;
 
 pub use actor::{
     CancelOnDrop, ControlCommand, ControlReceiver, ControlSender, EngineHandle, ServerConfig,
-    ServerLoraConfig, SubmitError, control_channel, is_fatal_cuda_error, resolve_lora_request,
+    ServerLoraConfig, SubmitError, MAX_CONSECUTIVE_STEP_ERRORS, control_channel,
+    is_fatal_cuda_error, is_unrecoverable_step_error, resolve_lora_request,
 };
 pub use anthropic::{AnthropicSseEncoder, AnthropicSseStream, write_anthropic_sse_response};
 pub use holdback::ToolTagHoldback;

@@ -74,7 +74,9 @@
               (lib.getOutput "include" c.libcublas)
               (lib.getLib c.libcublas)
             ]
-            ++ lib.optional (c ? cuda_crt) c.cuda_crt;
+            ++ lib.optional (
+              c ? cuda_crt && lib.meta.availableOn pkgs.stdenv.hostPlatform c.cuda_crt
+            ) c.cuda_crt;
             postBuild = "ln -sfn lib $out/lib64";
           };
         in
@@ -329,7 +331,11 @@
                 pkgs.cudaPackages.cuda_sanitizer_api
                 pkgs.cudaPackages.libcublas
               ]
-              ++ lib.optional (pkgs.cudaPackages ? cuda_crt) pkgs.cudaPackages.cuda_crt;
+              ++ lib.optional (
+                system == "x86_64-linux"
+                && pkgs.cudaPackages ? cuda_crt
+                && lib.meta.availableOn pkgs.stdenv.hostPlatform pkgs.cudaPackages.cuda_crt
+              ) pkgs.cudaPackages.cuda_crt;
 
             shellHook = ''
               ${lib.optionalString (system == "x86_64-linux") ''

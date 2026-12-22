@@ -3,15 +3,18 @@
 mod self_test;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ti_dsv41::config::Dsv41RuntimeConfig;
 use ti_dsv41::dspark::{
     dspark_prune_vocab_from_env, CascadeDecision, Dspark1017Runner, DsparkConfidenceScheduler,
-    HybridDraftCascade, TargetEntropyGate,
+    HybridDraftCascade, PrunedDraftVocab, TargetEntropyGate,
 };
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
-use ti_dsv41::runtime::Dsv41Runtime;
+use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel};
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
 
@@ -341,6 +344,28 @@ impl BenchVocab {
     fn encode_text_body(&self, text: &str, out: &mut Vec<i32>) {
         for piece in split_pretokens(text) {
             self.encode_bpe_piece(piece, out);
+        }
+    }
+
+    fn encode_text_body_cached(
+        &self,
+        text: &str,
+        cache: &mut BTreeMap<String, Vec<i32>>,
+        out: &mut Vec<i32>,
+    ) {
+        const MAX_PIECE_CACHE: usize = 65_536;
+        let mut scratch = Vec::new();
+        for piece in split_pretokens(text) {
+            if let Some(cached) = cache.get(piece) {
+                out.extend_from_slice(cached);
+                continue;
+            }
+            scratch.clear();
+            self.encode_bpe_piece(piece, &mut scratch);
+            out.extend_from_slice(&scratch);
+            if cache.len() < MAX_PIECE_CACHE && piece.len() <= 64 {
+                cache.insert(piece.to_string(), scratch.clone());
+            }
         }
     }
 
@@ -1487,16 +1512,279 @@ fn run_spec_dspark_bench(
     Ok(())
 }
 
+const SHORTLIST_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const SHORTLIST_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const SHORTLIST_MAX_WALK_DEPTH: usize = 16;
+
+fn collect_corpus_files_recursive(
+    path: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > SHORTLIST_MAX_WALK_DEPTH {
+        return Ok(());
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("stat corpus path {}: {e}", path.display()))?;
+    if meta.is_file() {
+        if meta.len() > 0 && meta.len() <= SHORTLIST_MAX_FILE_BYTES {
+            out.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        let rd = std::fs::read_dir(path)
+            .map_err(|e| format!("read_dir corpus {}: {e}", path.display()))?;
+        for entry_res in rd {
+            let entry =
+                entry_res.map_err(|e| format!("read_dir entry {}: {e}", path.display()))?;
+            let fname = entry.file_name();
+            let fname_s = fname.to_string_lossy();
+            if fname_s.starts_with('.') || fname_s == "target" || fname_s == "__pycache__" {
+                continue;
+            }
+            entries.push(entry.path());
+        }
+        entries.sort();
+        for child in entries {
+            collect_corpus_files_recursive(&child, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_build_shortlist(
+    gguf_path: &Path,
+    corpus_paths: &[String],
+    target_size: usize,
+    out_path: &Path,
+) -> Result<(), String> {
+    if corpus_paths.is_empty() {
+        return Err("--build-shortlist requires at least one --corpus <path>".to_string());
+    }
+    let model = GgufModel::open(gguf_path)
+        .map_err(|e| format!("open GGUF {}: {e}", gguf_path.display()))?;
+    let vocab = BenchVocab::from_gguf(&model)
+        .ok_or_else(|| format!("missing tokenizer.ggml.tokens in {}", gguf_path.display()))?;
+    let vocab_size = vocab.id_to_tok.len();
+    if vocab_size == 0 {
+        return Err("tokenizer vocab_size is 0".to_string());
+    }
+    if target_size < 64 || target_size > vocab_size {
+        return Err(format!(
+            "--shortlist-size {target_size} out of range 64..={vocab_size}"
+        ));
+    }
+
+    let merges: &[String] = match model.meta("tokenizer.ggml.merges") {
+        Some(GgufValue::Array(GgufArray::String(v))) => v.as_slice(),
+        _ => &[],
+    };
+    let token_types: Option<&[i32]> = match model.meta("tokenizer.ggml.token_type") {
+        Some(GgufValue::Array(GgufArray::I32(v))) if v.len() == vocab_size => Some(v.as_slice()),
+        _ => None,
+    };
+
+    let mut pinned_ids: Vec<u32> = Vec::new();
+    for key in [
+        "tokenizer.ggml.bos_token_id",
+        "tokenizer.ggml.eos_token_id",
+        "tokenizer.ggml.padding_token_id",
+        "tokenizer.ggml.unknown_token_id",
+    ] {
+        if let Some(id) = model.meta(key).and_then(|v| v.as_u64()) {
+            if (id as usize) < vocab_size {
+                pinned_ids.push(id as u32);
+            }
+        }
+    }
+    for special in [
+        Some(vocab.bos_id),
+        vocab.user_id,
+        vocab.asst_id,
+        vocab.think_open_id,
+        vocab.think_close_id,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if special >= 0 && (special as usize) < vocab_size {
+            pinned_ids.push(special as u32);
+        }
+    }
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    for raw_p in corpus_paths {
+        collect_corpus_files_recursive(Path::new(raw_p), 0, &mut files)?;
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        return Err("no readable non-empty files found under --corpus paths".to_string());
+    }
+
+    let mut all_tokens: Vec<i32> = Vec::new();
+    let mut piece_cache: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    let mut used_files = 0usize;
+    for fp in &files {
+        if total_bytes >= SHORTLIST_MAX_TOTAL_BYTES {
+            break;
+        }
+        let Ok(raw) = std::fs::read(fp) else {
+            continue;
+        };
+        if raw.is_empty() || raw.iter().any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        vocab.encode_text_body_cached(text, &mut piece_cache, &mut all_tokens);
+        total_bytes = total_bytes.saturating_add(raw.len() as u64);
+        used_files = used_files.saturating_add(1);
+    }
+
+    all_tokens.retain(|&id| id >= 0 && (id as usize) < vocab_size);
+    if all_tokens.len() < 10 {
+        return Err(format!(
+            "corpus produced only {} tokens (need >= 10 UTF-8 tokens)",
+            all_tokens.len()
+        ));
+    }
+
+    let train_len = (all_tokens.len().saturating_mul(9) / 10).max(1);
+    let train_slice = &all_tokens[..train_len];
+    let heldout_slice = &all_tokens[train_len..];
+
+    let mut counts = vec![0u64; vocab_size];
+    for &id in train_slice {
+        counts[id as usize] = counts[id as usize].saturating_add(1);
+    }
+
+    let pruned = PrunedDraftVocab::build_from_corpus_counts(
+        &vocab.id_to_tok,
+        merges,
+        token_types,
+        &pinned_ids,
+        &counts,
+        target_size,
+    )?;
+
+    let (train_hits, train_total) = pruned.coverage_stats(train_slice);
+    let (heldout_hits, heldout_total) = pruned.coverage_stats(heldout_slice);
+    let train_cov_pct = 100.0 * (train_hits as f64) / (train_total.max(1) as f64);
+    let heldout_cov_pct = 100.0 * (heldout_hits as f64) / (heldout_total.max(1) as f64);
+
+    let header = format!(
+        "dsv41_shortlist vocab={} size={} files={} train_tokens={} heldout_tokens={} train_cov_pct={:.3} heldout_cov_pct={:.3}",
+        vocab_size,
+        pruned.pruned_len(),
+        used_files,
+        train_total,
+        heldout_total,
+        train_cov_pct,
+        heldout_cov_pct
+    );
+    let body = pruned.format_shortlist_text(Some(&header));
+    let verified = PrunedDraftVocab::parse_shortlist_text(&body, vocab_size)?;
+    if verified.shortlist_ids() != pruned.shortlist_ids() {
+        return Err("shortlist round-trip verification mismatch".to_string());
+    }
+
+    let mut f = File::create(out_path)
+        .map_err(|e| format!("create shortlist file {}: {e}", out_path.display()))?;
+    f.write_all(body.as_bytes())
+        .map_err(|e| format!("write shortlist file {}: {e}", out_path.display()))?;
+
+    println!(
+        "DSV41_SHORTLIST_OK size={} vocab={} files={} train_tokens={} heldout_tokens={} train_cov_pct={:.3} heldout_cov_pct={:.3} out={}",
+        pruned.pruned_len(),
+        vocab_size,
+        used_files,
+        train_total,
+        heldout_total,
+        train_cov_pct,
+        heldout_cov_pct,
+        out_path.display()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mut model_path: Option<PathBuf> = None;
+    let mut dsv41_engram_path: Option<PathBuf> = None;
     let mut coh_mode_cli: Option<CohStreamMode> = None;
     let mut kernel_self_test = false;
+    let mut build_shortlist = false;
+    let mut shortlist_corpus: Vec<String> = Vec::new();
+    let mut shortlist_size: usize = 32_768;
+    let mut shortlist_out: Option<PathBuf> = None;
     let mut ai = 1usize;
     while ai < args.len() {
         let a = &args[ai];
         if a == "--kernel-self-test" {
             kernel_self_test = true;
+            ai += 1;
+        } else if a == "--build-shortlist" {
+            build_shortlist = true;
+            ai += 1;
+        } else if a == "--gguf" {
+            let val = args
+                .get(ai + 1)
+                .ok_or("missing path after --gguf")?;
+            model_path = Some(PathBuf::from(val));
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--gguf=") {
+            model_path = Some(PathBuf::from(val));
+            ai += 1;
+        } else if a == "--dsv41-engram" {
+            let val = args
+                .get(ai + 1)
+                .ok_or("missing path after --dsv41-engram")?;
+            dsv41_engram_path = Some(PathBuf::from(val));
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--dsv41-engram=") {
+            dsv41_engram_path = Some(PathBuf::from(val));
+            ai += 1;
+        } else if a == "--corpus" {
+            let mut j = ai + 1;
+            let mut added = 0usize;
+            while j < args.len() && !args[j].starts_with('-') {
+                shortlist_corpus.push(args[j].clone());
+                added += 1;
+                j += 1;
+            }
+            if added == 0 {
+                return Err("missing path(s) after --corpus".into());
+            }
+            ai = j;
+        } else if a == "--shortlist-size" || a == "--size" {
+            let val = args
+                .get(ai + 1)
+                .ok_or("missing integer after --shortlist-size")?;
+            shortlist_size = val
+                .parse::<usize>()
+                .map_err(|e| format!("invalid --shortlist-size {val:?}: {e}"))?;
+            ai += 2;
+        } else if let Some(val) = a
+            .strip_prefix("--shortlist-size=")
+            .or_else(|| a.strip_prefix("--size="))
+        {
+            shortlist_size = val
+                .parse::<usize>()
+                .map_err(|e| format!("invalid --shortlist-size {val:?}: {e}"))?;
+            ai += 1;
+        } else if a == "--out" {
+            let val = args
+                .get(ai + 1)
+                .ok_or("missing path after --out")?;
+            shortlist_out = Some(PathBuf::from(val));
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--out=") {
+            shortlist_out = Some(PathBuf::from(val));
             ai += 1;
         } else if a == "--coh-mode" {
             let val = args
@@ -1515,6 +1803,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             return Err(format!("unexpected positional argument {a:?}").into());
         }
+    }
+    if build_shortlist {
+        let gguf = model_path
+            .as_ref()
+            .ok_or("--build-shortlist requires --gguf <path>")?;
+        let out = shortlist_out
+            .as_ref()
+            .ok_or("--build-shortlist requires --out <path>")?;
+        run_build_shortlist(gguf, &shortlist_corpus, shortlist_size, out)
+            .map_err(|e| format!("--build-shortlist failed: {e}"))?;
+        return Ok(());
     }
     if kernel_self_test {
         self_test::run_standalone_kernel_self_tests()
@@ -1542,7 +1841,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|s| s.parse::<usize>().ok());
     let t0 = Instant::now();
-    let mut rt = Dsv41Runtime::load_with_options(&model_path, max_ctx, vcache_mib)?;
+    let mut rt = if let Some(ep) = dsv41_engram_path.as_deref() {
+        let rt_cfg = Dsv41RuntimeConfig::from_env()?;
+        Dsv41Runtime::load_with_config_and_engram(
+            &model_path,
+            Dsv41RuntimeOptions {
+                max_ctx,
+                max_slots: 1,
+                vram_cache_mib: vcache_mib,
+                prefill_pcie_frac: None,
+                expert_profile_path: rt_cfg.expert_profile_path,
+                record_profile_path: rt_cfg.record_profile_path,
+                ..Default::default()
+            },
+            Some(ep),
+        )?
+    } else {
+        Dsv41Runtime::load_with_options(&model_path, max_ctx, vcache_mib)?
+    };
     rt.profile_phases = true;
     let load_s = t0.elapsed().as_secs_f64();
     let (v_free, v_tot) = rt.ctx.mem_info()?;

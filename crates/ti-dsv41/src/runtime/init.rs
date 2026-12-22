@@ -5,13 +5,16 @@ use std::time::{Duration, Instant};
 use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, CudaModule, CudaStream};
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::LoraAdapter;
+use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleConfig, DaxThrottleState};
+use ti_moe::thermal::OptaneThermalPoller;
 
 use crate::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
-    compute_r4_budget_plan, effective_pre_dspark_zone_a_avail_mib,
+    build_r4_prewarm_vram_mask, compute_r4_budget_plan, effective_pre_dspark_zone_a_avail_mib,
     estimate_dspark_r4_reserve_mib_from_file_bytes, is_h1_full_r4_coverage, linux_zone_a_mem_bytes,
-    r4_matrix_bytes, should_recycle_r4_on_vcache_promote, should_use_inclusive_r4_prewarm,
-    R4BudgetInput, R4IdlePauseGuard, DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_MAX_MIB,
+    r4_matrix_bytes, should_recycle_r4_on_vcache_promote,
+    should_use_inclusive_r4_prewarm_with_excl, R4BudgetInput, R4IdlePauseGuard,
+    DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_MAX_MIB,
 };
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::engram::engram_row_bytes;
@@ -23,6 +26,7 @@ use crate::ptx::{
     Dsv41CompactLogitsScratchLayout, Dsv41CompactLogitsWire, Dsv41CompactShortlistPtx,
     Dsv41LoraPtx,
 };
+use crate::quants::{dequantize_row_bf16, dequantize_row_f16};
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
 };
@@ -30,11 +34,70 @@ use crate::vcache::{madvise_dontneed, Dsv41Vcache, VcacheR4DmaHooks, VramExpertL
 
 use super::telemetry::{Dsv41PhaseTelemetry, GpuBreakdown, RuntimeStats};
 use super::{
-    align256, pin_mut_slice, upload_lora_pairs_into_layers, DevWeight, Dsv41DecodeHostScratch,
-    Dsv41DetGuard, Dsv41Runtime, Dsv41RuntimeOptions, Kernels, MoeGroupDesc, TrunkLayer,
-    ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES, GPU_MOE_MAX_M,
-    IDX_SUBCHUNK, MAX_GROUPED_MOE_DESCS, MAX_GROUPED_MOE_SLOTS,
+    align256, effective_dsv41_thermal_pace_us, pin_mut_slice, upload_lora_pairs_into_layers,
+    DevWeight, Dsv41DecodeHostScratch, Dsv41DetGuard, Dsv41Runtime, Dsv41RuntimeOptions, Kernels,
+    MoeGroupDesc, TrunkLayer, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, DEFAULT_MAX_CHUNK,
+    FP16_STAGE_BYTES, GPU_MOE_MAX_M, IDX_SUBCHUNK, MAX_GROUPED_MOE_DESCS, MAX_GROUPED_MOE_SLOTS,
 };
+
+fn decode_host_f32_tensor(
+    model: &GgufModel,
+    name: &str,
+    expected_len: usize,
+) -> Result<Vec<f32>, String> {
+    let info = model
+        .tensor_info(name)
+        .ok_or_else(|| format!("missing tensor {name}"))?;
+    let raw = model
+        .tensor_bytes(name)
+        .ok_or_else(|| format!("missing bytes for {name}"))?;
+    let mut out = vec![0.0f32; expected_len];
+    match info.ggml_type {
+        GgmlType::F32 => {
+            let need = expected_len
+                .checked_mul(4)
+                .ok_or_else(|| format!("{name} byte length overflow"))?;
+            if raw.len() != need {
+                return Err(format!(
+                    "{name} F32 byte len {} != expected {need}",
+                    raw.len()
+                ));
+            }
+            for (i, dst) in out.iter_mut().enumerate() {
+                let b = i * 4;
+                *dst = f32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]]);
+            }
+        }
+        GgmlType::F16 => {
+            let need = expected_len
+                .checked_mul(2)
+                .ok_or_else(|| format!("{name} byte length overflow"))?;
+            if raw.len() != need {
+                return Err(format!(
+                    "{name} F16 byte len {} != expected {need}",
+                    raw.len()
+                ));
+            }
+            dequantize_row_f16(raw, &mut out);
+        }
+        GgmlType::BF16 => {
+            let need = expected_len
+                .checked_mul(2)
+                .ok_or_else(|| format!("{name} byte length overflow"))?;
+            if raw.len() != need {
+                return Err(format!(
+                    "{name} BF16 byte len {} != expected {need}",
+                    raw.len()
+                ));
+            }
+            dequantize_row_bf16(raw, &mut out);
+        }
+        other => {
+            return Err(format!("unsupported dtype {other:?} for host tensor {name}"));
+        }
+    }
+    Ok(out)
+}
 
 fn repack_q8_0_to_soa_into(raw: &[u8], out: &mut Vec<u8>) {
     debug_assert_eq!(raw.len() % 34, 0);
@@ -336,10 +399,22 @@ impl Dsv41Runtime {
         model_path: &Path,
         opts: Dsv41RuntimeOptions,
     ) -> Result<Self, String> {
+        Self::load_with_config_and_engram(model_path, opts, None)
+    }
+
+    pub fn load_with_config_and_engram(
+        model_path: &Path,
+        opts: Dsv41RuntimeOptions,
+        engram_gguf_override: Option<&Path>,
+    ) -> Result<Self, String> {
         let mut rt_cfg = Dsv41RuntimeConfig::from_env()?;
         if opts.draft_shortlist_path.is_some() {
             rt_cfg.dspark_shortlist_path = opts.draft_shortlist_path.clone();
         }
+        let engram_gguf_path = engram_gguf_override
+            .map(Path::to_path_buf)
+            .or_else(|| rt_cfg.engram_gguf.clone());
+        rt_cfg.engram_gguf = engram_gguf_path.clone();
         let max_ctx = opts.max_ctx;
         if max_ctx == 0 || max_ctx > 1_048_576 {
             return Err(format!("invalid max_ctx {max_ctx} (expected 1..=1048576)"));
@@ -374,8 +449,19 @@ impl Dsv41Runtime {
         let (ptx_res, init_res) = std::thread::scope(|s| {
             let ptx_handle = s.spawn(load_or_compile_dsv41_ptx);
             let main_res = (|| -> Result<_, String> {
-                let model = GgufModel::open(model_path)
-                    .map_err(|e| format!("failed opening GGUF {}: {e}", model_path.display()))?;
+                let model = if let Some(ep) = engram_gguf_path.as_deref() {
+                    GgufModel::open_with_extra_shards(model_path, &[ep]).map_err(|e| {
+                        format!(
+                            "failed opening GGUF {} with engram shard {}: {e}",
+                            model_path.display(),
+                            ep.display()
+                        )
+                    })?
+                } else {
+                    GgufModel::open(model_path).map_err(|e| {
+                        format!("failed opening GGUF {}: {e}", model_path.display())
+                    })?
+                };
                 let cfg = Dsv41Config::from_gguf(&model)
                     .map_err(|e| format!("failed parsing dsv41 config: {e}"))?;
 
@@ -651,6 +737,14 @@ impl Dsv41Runtime {
         let engram_ty = model
             .tensor_info("per_layer_token_embd.weight")
             .map(|info| info.ggml_type);
+        if let Some(ep) = engram_gguf_path.as_deref() {
+            if engram_ty.is_none() {
+                return Err(format!(
+                    "engram shard {} does not provide per_layer_token_embd.weight",
+                    ep.display()
+                ));
+            }
+        }
         if let Some(ety) = engram_ty {
             if cfg.ple_head_dim > 0 {
                 engram_row_bytes(ety, cfg.ple_head_dim)
@@ -659,6 +753,7 @@ impl Dsv41Runtime {
         }
 
         let mut layers = Vec::with_capacity(cfg.block_count);
+        let mut host_exp_probs_b = Vec::with_capacity(cfg.block_count);
         for il in 0..cfg.block_count {
             let is_kv_src = cfg.kv_src[il] == il as i32;
             let is_idx_src = cfg.topk_src[il] == il as i32;
@@ -682,7 +777,9 @@ impl Dsv41Runtime {
             let hc_ffn_scale = upload_with_groups(&format!("blk.{il}.hc_ffn_scale.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
             let ffn_norm = upload_with_groups(&format!("blk.{il}.ffn_norm.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
             let ffn_gate_inp = upload_with_groups(&format!("blk.{il}.ffn_gate_inp.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let exp_probs_b = upload_with_groups(&format!("blk.{il}.exp_probs_b.bias"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let bias_name = format!("blk.{il}.exp_probs_b.bias");
+            let exp_probs_b = upload_with_groups(&bias_name, 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            host_exp_probs_b.push(decode_host_f32_tensor(&model, &bias_name, cfg.n_expert)?);
             let ffn_gate_shexp = upload_with_groups(&format!("blk.{il}.ffn_gate_shexp.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
             let ffn_up_shexp = upload_with_groups(&format!("blk.{il}.ffn_up_shexp.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
             let ffn_down_shexp = upload_with_groups(&format!("blk.{il}.ffn_down_shexp.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
@@ -907,6 +1004,7 @@ impl Dsv41Runtime {
         let pin_moe_descs = ctx.alloc_pinned_bytes(MAX_GROUPED_MOE_DESCS * core::mem::size_of::<MoeGroupDesc>())?;
         let pin_ids = ctx.alloc_pinned_bytes(max_chunk * cfg.n_expert_used * 4)?;
         let pin_weights = ctx.alloc_pinned_bytes(max_chunk * cfg.n_expert_used * 4)?;
+        let pin_moe_logits = ctx.alloc_pinned_bytes(8 * cfg.n_expert * 4)?;
         let pin_cur = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_moe_out = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_logits = ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * vocab_size * 4)?;
@@ -986,31 +1084,14 @@ impl Dsv41Runtime {
                 t_soa.elapsed().as_secs_f64() * 1000.0
             );
         }
-        let per_layer_vram = if vcache.enabled {
-            vcache.per_layer_resident_counts()
-        } else {
-            Vec::new()
-        };
         let per_layer_pinned = if vcache.enabled {
             vcache.per_layer_pinned_counts()
         } else {
             Vec::new()
         };
         let non_pinned_r4_bytes = moe.non_vram_r4_footprint_bytes(&per_layer_pinned);
-        let non_vram_r4_bytes = moe.non_vram_r4_footprint_bytes(&per_layer_vram);
-        let eff_dax_preview = match rt_cfg.backing_storage {
-            BackingStoragePolicy::Auto => detected_dax,
-            BackingStoragePolicy::Dax => true,
-            BackingStoragePolicy::PageCache => false,
-        };
-        let inclusive_r4 = should_use_inclusive_r4_prewarm(eff_dax_preview);
-        let target_model_r4_bytes = if inclusive_r4 {
-            non_pinned_r4_bytes
-        } else {
-            non_vram_r4_bytes
-        };
-        let model_non_vram_r4_mib = if target_model_r4_bytes > 0 {
-            Some((target_model_r4_bytes.saturating_add(1024 * 1024 - 1)) / (1024 * 1024))
+        let model_non_vram_r4_mib = if non_pinned_r4_bytes > 0 {
+            Some((non_pinned_r4_bytes.saturating_add(1024 * 1024 - 1)) / (1024 * 1024))
         } else {
             None
         };
@@ -1101,7 +1182,9 @@ impl Dsv41Runtime {
         moe.set_r4_cold_tail_policy(r4_plan.cold_window_epochs, r4_plan.cold_step_cap);
         let tier0_pmem0_layers = moe.tier0_pmem0_layer_count();
         let has_tier0_pmem0 = tier0_pmem0_layers > 0;
-        let inclusive_prewarm = should_use_inclusive_r4_prewarm(r4_plan.effective_dax);
+        let inclusive_prewarm =
+            should_use_inclusive_r4_prewarm_with_excl(r4_plan.effective_dax, rt_cfg.arena_excl);
+        let arena_excl_eff = rt_cfg.effective_arena_excl(r4_plan.effective_dax);
         let h1_near_full_fit = is_h1_full_r4_coverage(
             r4_plan.effective_dax,
             r4_plan.budget_mib,
@@ -1113,18 +1196,19 @@ impl Dsv41Runtime {
             && (initial_profile.is_some() || has_tier0_pmem0 || h1_near_full_fit)
         {
             let t_pw = Instant::now();
-            let mut vram_mask = if vcache.enabled && inclusive_prewarm {
-                vcache.pinned_expert_mask()
+            let vram_mask = if vcache.enabled {
+                let pinned_mask = vcache.pinned_expert_mask();
+                let resident_mask = vcache.resident_expert_mask();
+                build_r4_prewarm_vram_mask(
+                    cfg.block_count,
+                    cfg.n_expert,
+                    inclusive_prewarm,
+                    &pinned_mask,
+                    &resident_mask,
+                )
             } else {
                 vec![false; cfg.block_count * cfg.n_expert]
             };
-            if vcache.enabled && !inclusive_prewarm {
-                for il in 0..cfg.block_count {
-                    for eid in vcache.first_resident_eids(il, cfg.n_expert) {
-                        vram_mask[il * cfg.n_expert + eid] = true;
-                    }
-                }
-            }
             let sync_bytes = rt_cfg.r4_prewarm_mib.saturating_mul(1024 * 1024);
             let effective_prewarm_ms = if !rt_cfg.r4_prewarm_ms_explicit
                 && r4_plan.effective_dax
@@ -1153,7 +1237,7 @@ impl Dsv41Runtime {
             );
             if sync_n > 0 || bg_n > 0 {
                 eprintln!(
-                    "[ti-dsv41] prewarmed {} hot CPU R4 experts ({:.1} MiB alloc / {:.1} MiB committed across {} Zone-A THP slabs) in {:.1} ms; queued {} for idle bg prewarm (cap {} MiB, tier0_pmem0_layers={}, full_fit={}, inclusive={})",
+                    "[ti-dsv41] prewarmed {} hot CPU R4 experts ({:.1} MiB alloc / {:.1} MiB committed across {} Zone-A THP slabs) in {:.1} ms; queued {} for idle bg prewarm (cap {} MiB, tier0_pmem0_layers={}, full_fit={}, inclusive={}, arena_excl={})",
                     sync_n,
                     (moe.r4_arena_bytes() as f64) / (1024.0 * 1024.0),
                     (moe.r4_committed_bytes() as f64) / (1024.0 * 1024.0),
@@ -1164,9 +1248,65 @@ impl Dsv41Runtime {
                     tier0_pmem0_layers,
                     h1_near_full_fit as u8,
                     inclusive_prewarm as u8,
+                    arena_excl_eff as u8,
                 );
             }
         }
+        let mut dax_throttle_cfg = DaxThrottleConfig::default();
+        let max_read_mb_s = (rt_cfg.optane_max_gb_s * 1000.0).round();
+        if max_read_mb_s.is_finite() && max_read_mb_s >= 1.0 {
+            dax_throttle_cfg.max_read_mb_per_s = (max_read_mb_s as u32).max(1);
+        }
+        let cache_prior_cfg = rt_cfg.effective_cache_prior_config();
+        let mut dax_throttle =
+            DaxThermalThrottle::new_with_cache_prior(dax_throttle_cfg, cache_prior_cfg)?;
+        let thermal_poller =
+            if r4_plan.effective_dax && rt_cfg.thermal_pacing && !rt_cfg.deterministic {
+                let poller = OptaneThermalPoller::spawn(rt_cfg.thermal_poll_ms)?;
+                let snap = poller.snapshot();
+                eprintln!(
+                    "[ti-dsv41] optane_thermal_poller: live={} dimms={} max_temp={}C media_all_ok={} poll_ms={} cache_prior={}",
+                    snap.live_sensor,
+                    snap.dimm_count,
+                    snap.max_temp_c,
+                    snap.media_all_ok,
+                    poller.poll_interval_ms(),
+                    rt_cfg.cache_prior.as_str(),
+                );
+                Some(poller)
+            } else {
+                None
+            };
+        let mut last_optane_temp_c = 0i32;
+        if let Some(ref poller) = thermal_poller {
+            let snap = poller.snapshot();
+            if snap.live_sensor {
+                last_optane_temp_c = snap.max_temp_c;
+                let epoch_ms = dax_throttle.config().epoch_ms.max(1);
+                let dec = dax_throttle.observe_epoch(0, epoch_ms, snap.max_temp_c, snap.media_all_ok);
+                let eff_pace_us = effective_dsv41_thermal_pace_us(
+                    dec.mode,
+                    snap.max_temp_c,
+                    dec.window_read_mb_per_s,
+                    dec.pace_delay_us,
+                );
+                let st = dax_throttle.state();
+                let cp = dax_throttle.cache_prior_decision().cache_prior_active;
+                if st != DaxThrottleState::Nominal || cp {
+                    eprintln!(
+                        "[ti-dsv41] dax_thermal: Nominal -> {:?} (optane={}C, media_ok={}, cache_prior={}, bw={}MB/s, pace_us={})",
+                        st,
+                        snap.max_temp_c,
+                        snap.media_all_ok,
+                        cp,
+                        dec.window_read_mb_per_s,
+                        eff_pace_us,
+                    );
+                }
+            }
+        }
+        let last_dax_state = dax_throttle.state();
+        let last_dax_cache_prior_active = dax_throttle.cache_prior_decision().cache_prior_active;
         if rt_cfg.vcache_r4_dma && rt_cfg.vcache_r4_pin_mib > 0 && opt_gpu_soa && vcache.enabled {
             let n_slabs = vcache.try_register_r4_slabs_capped(
                 &ctx,
@@ -1430,6 +1570,7 @@ impl Dsv41Runtime {
             pin_moe_descs,
             pin_ids,
             pin_weights,
+            pin_moe_logits,
             pin_cur,
             pin_moe_out,
             pin_logits,
@@ -1453,6 +1594,14 @@ impl Dsv41Runtime {
             host_engram_ids: vec![0; ATTN_SUBCHUNK * ple_n_heads],
             decode_scratch: Dsv41DecodeHostScratch::new(max_chunk, cfg.block_count),
             vcache_soa_repacks,
+            host_exp_probs_b,
+            dax_throttle,
+            thermal_poller,
+            last_dax_epoch_at: Instant::now(),
+            last_dax_observed_bytes: 0,
+            last_optane_temp_c,
+            last_dax_state,
+            last_dax_cache_prior_active,
             profile_counts,
             record_profile_path,
             vocab_size,

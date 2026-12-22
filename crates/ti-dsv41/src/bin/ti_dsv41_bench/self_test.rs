@@ -2,6 +2,7 @@ use std::ffi::c_void;
 
 use ti_cuda::{CudaContext, CudaModule, CudaStream};
 use ti_dsv41::cpu_iq::repack_r4::{r4_n_groups, repack_q3_k_r4_range, BlockQ3KR4};
+use ti_dsv41::dspark::PrunedDraftVocab;
 use ti_dsv41::forward_cpu::Dsv41CpuLoraPair;
 use ti_dsv41::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
 use ti_dsv41::ptx::{
@@ -19,7 +20,9 @@ use ti_dsv41::quants::{
     BLOCK_Q3_K_BYTES, QK_K,
 };
 use ti_dsv41::runtime::{
-    div_ceil, DevWeight, Dsv41Runtime, Kernels, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
+    cpu_combine_and_hc_post_inplace, cpu_hc_post_inplace, div_ceil, parse_mem_available_mib,
+    plan_gpu_row_slabs, plan_layer_major_prefill_spans, split_cpu_moe_waves, DevWeight,
+    Dsv41Runtime, Kernels, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
 };
 use ti_format::gguf::GgmlType;
 use ti_moe::isa::align256;
@@ -46,6 +49,7 @@ pub(super) fn run_standalone_kernel_self_tests() -> Result<(), String> {
     verify_wave_d3_kernels_on(&ctx, &stream, &kernels)?;
     verify_lora_r8_kernels_on(&ctx, &stream, &kernels, &module)?;
     verify_compact_shortlist_kernels_on(&ctx, &stream, &kernels, &module)?;
+    verify_layer_major_prefill_and_shortlist_on(&ctx, &stream, &kernels)?;
     stream.synchronize()?;
     println!("[ti-dsv41-bench] standalone --kernel-self-test PASS");
     Ok(())
@@ -4992,6 +4996,279 @@ fn verify_compact_shortlist_kernels_on(
 
     eprintln!(
         "[compact-shortlist] argmax_prob + logits_topk64_z + lm_head_shortlist_{{f32,f16,bf16,q8_0,q8_0_soa,q5_k,q6_k}} PASS"
+    );
+    Ok(())
+}
+
+fn verify_layer_major_prefill_and_shortlist_on(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    kernels: &Kernels,
+) -> Result<(), String> {
+    let spans = plan_layer_major_prefill_spans(32_000, 4_096, 16_384);
+    assert_eq!(spans.len(), 2);
+    assert_eq!((spans[0].offset, spans[0].len, spans[0].n_chunks), (0, 16_384, 4));
+    assert_eq!((spans[1].offset, spans[1].len, spans[1].n_chunks), (16_384, 15_616, 4));
+    assert_eq!(parse_mem_available_mib("MemTotal: 160000000 kB\nMemAvailable: 12288000 kB\n"), Some(12_000));
+    let waves = split_cpu_moe_waves(&[5_000, 6_000, 7_000, 4_000, 10_000], 12_000);
+    assert_eq!(waves, vec![(0, 2), (2, 4), (4, 5)]);
+
+    let mut rng: u64 = 0xD541_A770_414A_91C3;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut next_f32 = || -> f32 {
+        let u = (next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
+        (u - 0.5) * 4.0
+    };
+
+    let nt = 48usize;
+    let hc = 4usize;
+    let d = 256usize;
+    let shexp: Vec<f32> = (0..nt * d).map(|_| next_f32()).collect();
+    let gpu_moe: Vec<f32> = (0..nt * d).map(|_| next_f32()).collect();
+    let cpu_moe: Vec<f32> = (0..nt * d).map(|_| next_f32()).collect();
+    let res_init: Vec<f32> = (0..nt * hc * d).map(|_| next_f32()).collect();
+    let post: Vec<f32> = (0..nt * hc).map(|_| next_f32() * 0.5).collect();
+    let comb: Vec<f32> = (0..nt * hc * hc).map(|_| next_f32() * 0.25).collect();
+
+    let mut cpu_hc_res = res_init.clone();
+    cpu_hc_post_inplace(&shexp, &mut cpu_hc_res, &post, &comb, nt, hc, d, None);
+
+    let d_cur = ctx.alloc_bytes(shexp.len() * 4)?;
+    let d_res = ctx.alloc_bytes(res_init.len() * 4)?;
+    let d_post = ctx.alloc_bytes(post.len() * 4)?;
+    let d_comb = ctx.alloc_bytes(comb.len() * 4)?;
+    d_cur.upload_async(&shexp, stream)?;
+    d_res.upload_async(&res_init, stream)?;
+    d_post.upload_async(&post, stream)?;
+    d_comb.upload_async(&comb, stream)?;
+    {
+        let mut cur_p = d_cur.as_device_ptr();
+        let mut res_p = d_res.as_device_ptr();
+        let mut post_p = d_post.as_device_ptr();
+        let mut comb_p = d_comb.as_device_ptr();
+        let mut nt_i = nt as i32;
+        let mut d_i = d as i32;
+        // SAFETY: device pointers and shapes match k_hc_post_inplace ABI.
+        unsafe {
+            kernels.hc_post_inplace.launch(
+                (div_ceil(nt * (d / 4), 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut cur_p as *mut _ as *mut c_void,
+                    &mut res_p as *mut _ as *mut c_void,
+                    &mut post_p as *mut _ as *mut c_void,
+                    &mut comb_p as *mut _ as *mut c_void,
+                    &mut nt_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+    }
+    let mut gpu_hc_res = vec![0.0f32; res_init.len()];
+    d_res.download_at_async(0, &mut gpu_hc_res, stream)?;
+    stream.synchronize()?;
+    let rel_hc = RuntimeSelfTest::rel_diff(&gpu_hc_res, &cpu_hc_res);
+    assert!(
+        rel_hc < 1e-5,
+        "cpu_hc_post_inplace vs GPU k_hc_post_inplace rel_l2={rel_hc} >= 1e-5"
+    );
+
+    let mut cpu_comb_res = res_init.clone();
+    cpu_combine_and_hc_post_inplace(
+        &shexp,
+        Some(&gpu_moe),
+        Some(&cpu_moe),
+        &mut cpu_comb_res,
+        &post,
+        &comb,
+        nt,
+        hc,
+        d,
+        None,
+    );
+    let combined_ref: Vec<f32> = (0..nt * d)
+        .map(|i| (shexp[i] + gpu_moe[i]) + cpu_moe[i])
+        .collect();
+    d_cur.upload_async(&combined_ref, stream)?;
+    d_res.upload_async(&res_init, stream)?;
+    {
+        let mut cur_p = d_cur.as_device_ptr();
+        let mut res_p = d_res.as_device_ptr();
+        let mut post_p = d_post.as_device_ptr();
+        let mut comb_p = d_comb.as_device_ptr();
+        let mut nt_i = nt as i32;
+        let mut d_i = d as i32;
+        // SAFETY: device pointers and shapes match k_hc_post_inplace ABI.
+        unsafe {
+            kernels.hc_post_inplace.launch(
+                (div_ceil(nt * (d / 4), 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut cur_p as *mut _ as *mut c_void,
+                    &mut res_p as *mut _ as *mut c_void,
+                    &mut post_p as *mut _ as *mut c_void,
+                    &mut comb_p as *mut _ as *mut c_void,
+                    &mut nt_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+    }
+    d_res.download_at_async(0, &mut gpu_hc_res, stream)?;
+    stream.synchronize()?;
+    let rel_comb = RuntimeSelfTest::rel_diff(&gpu_hc_res, &cpu_comb_res);
+    assert!(
+        rel_comb < 1e-5,
+        "cpu_combine_and_hc_post_inplace vs GPU rel_l2={rel_comb} >= 1e-5"
+    );
+
+    let span_rows = 96usize;
+    let slab_plan = plan_gpu_row_slabs(&[32, 40, 24], span_rows);
+    assert_eq!(slab_plan, vec![(0, 0, 32), (1, 32, 40), (2, 72, 24)]);
+    let src_rows: Vec<f32> = (0..span_rows * d).map(|_| next_f32()).collect();
+    let d_src = ctx.alloc_bytes(src_rows.len() * 4)?;
+    d_src.upload_async(&src_rows, stream)?;
+    let d_slabs = [
+        ctx.alloc_bytes(32 * d * 4)?,
+        ctx.alloc_bytes(40 * d * 4)?,
+        ctx.alloc_bytes(24 * d * 4)?,
+    ];
+    for b in &d_slabs {
+        // SAFETY: b covers b.bytes() mapped device bytes on stream.
+        unsafe {
+            stream.memset_d8_raw_async(b.as_device_ptr(), 0, b.bytes())?;
+        }
+    }
+    let pairs: [(usize, f32); 9] = [
+        (0, 0.5),
+        (17, 0.25),
+        (31, 0.75),
+        (32, 1.0),
+        (55, 0.4),
+        (71, 0.6),
+        (72, 0.8),
+        (80, 0.3),
+        (95, 0.9),
+    ];
+    let g_idxs: Vec<i32> = pairs.iter().map(|&(t, _)| t as i32).collect();
+    let l_idxs: Vec<i32> = pairs
+        .iter()
+        .map(|&(t, _)| {
+            if t < 32 {
+                t as i32
+            } else if t < 72 {
+                (t - 32) as i32
+            } else {
+                (t - 72) as i32
+            }
+        })
+        .collect();
+    let wts: Vec<f32> = pairs.iter().map(|&(_, w)| w).collect();
+    let d_gidxs = ctx.alloc_bytes(g_idxs.len() * 4)?;
+    let d_lidxs = ctx.alloc_bytes(l_idxs.len() * 4)?;
+    let d_wts = ctx.alloc_bytes(wts.len() * 4)?;
+    let d_gathered = ctx.alloc_bytes(pairs.len() * d * 4)?;
+    d_gidxs.upload_async(&g_idxs, stream)?;
+    d_lidxs.upload_async(&l_idxs, stream)?;
+    d_wts.upload_async(&wts, stream)?;
+    {
+        let mut s_p = d_src.as_device_ptr();
+        let mut dst_p = d_gathered.as_device_ptr();
+        let mut rp = d_gidxs.as_device_ptr();
+        let mut m_i = pairs.len() as i32;
+        let mut d_i = d as i32;
+        // SAFETY: d_src, d_gathered, and d_gidxs match k_gather_rows_f32 ABI.
+        unsafe {
+            kernels.gather_rows_f32.launch(
+                (div_ceil(pairs.len() * (d / 4), 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut s_p as *mut _ as *mut c_void,
+                    &mut dst_p as *mut _ as *mut c_void,
+                    &mut rp as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+    }
+    let runs: [(usize, usize, usize); 3] = [(0, 0, 3), (1, 3, 3), (2, 6, 3)];
+    for &(si, r0, run_m) in &runs {
+        let mut dst_p = d_slabs[si].as_device_ptr();
+        let mut src_p = d_gathered.as_device_ptr() + (r0 * d * 4) as u64;
+        let mut tp = d_lidxs.as_device_ptr() + (r0 * 4) as u64;
+        let mut wp = d_wts.as_device_ptr() + (r0 * 4) as u64;
+        let mut m_i = run_m as i32;
+        let mut d_i = d as i32;
+        // SAFETY: d_slabs[si], d_gathered slice, and local indices match k_weighted_add_rows ABI.
+        unsafe {
+            kernels.weighted_add_rows.launch(
+                (div_ceil(run_m * (d / 4), 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut dst_p as *mut _ as *mut c_void,
+                    &mut src_p as *mut _ as *mut c_void,
+                    &mut tp as *mut _ as *mut c_void,
+                    &mut wp as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+    }
+    let mut slab_got = vec![0.0f32; span_rows * d];
+    d_slabs[0].download_at_async(0, &mut slab_got[0..32 * d], stream)?;
+    d_slabs[1].download_at_async(0, &mut slab_got[32 * d..72 * d], stream)?;
+    d_slabs[2].download_at_async(0, &mut slab_got[72 * d..96 * d], stream)?;
+    stream.synchronize()?;
+    let mut slab_ref = vec![0.0f32; span_rows * d];
+    for &(t, w) in &pairs {
+        for j in 0..d {
+            slab_ref[t * d + j] += w * src_rows[t * d + j];
+        }
+    }
+    let rel_slab = RuntimeSelfTest::rel_diff(&slab_ref, &slab_got);
+    assert!(
+        rel_slab < 1e-6,
+        "layer-major multi-slab gather+weighted_add rel_l2={rel_slab} >= 1e-6"
+    );
+
+    let vocab_tokens: Vec<String> = (0..128usize).map(|i| format!("tok_{i}")).collect();
+    let mut counts = vec![0u64; 128];
+    counts[99] = 5_000;
+    counts[42] = 3_000;
+    counts[17] = 1_500;
+    let pv = PrunedDraftVocab::build_from_corpus_counts(
+        &vocab_tokens,
+        &[],
+        None,
+        &[0, 1, 2],
+        &counts,
+        16,
+    )?;
+    let txt = pv.format_shortlist_text(Some("self-test"));
+    let rt_pv = PrunedDraftVocab::parse_shortlist_text(&txt, 128)?;
+    assert_eq!(rt_pv.shortlist_ids(), pv.shortlist_ids());
+    assert!(rt_pv.shortlist_ids().contains(&0));
+    assert!(rt_pv.shortlist_ids().contains(&99));
+    assert!(rt_pv.shortlist_ids().contains(&42));
+    assert!(rt_pv.shortlist_ids().contains(&17));
+
+    eprintln!(
+        "[layer-major+shortlist] hc_post(rel={rel_hc:.2e}) + combine_hc(rel={rel_comb:.2e}) + multi-slab scatter(rel={rel_slab:.2e}) + corpus shortlist round-trip PASS"
     );
     Ok(())
 }

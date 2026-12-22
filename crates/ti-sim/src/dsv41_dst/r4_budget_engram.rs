@@ -4,18 +4,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use ti_dsv41::config::{
-    BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig, DEFAULT_PMEM0_WEIGHT,
-    DSV41_VRAM_HARD_CAP_MAX_MIB, DSV41_VRAM_HARD_CAP_MIN_MIB, HARD_OPTANE_MAX_GB_S,
+    BackingStoragePolicy, Dsv41CachePriorMode, Dsv41Config, Dsv41RuntimeConfig,
+    DEFAULT_PMEM0_WEIGHT, DSV41_VRAM_HARD_CAP_MAX_MIB, DSV41_VRAM_HARD_CAP_MIN_MIB,
+    HARD_OPTANE_MAX_GB_S,
 };
 use ti_dsv41::cpu_iq::repack_r4::{
-    choose_thp_slab_cap, compute_post_dspark_r4_budget_plan,
-    compute_post_dspark_r4_budget_plan_for_backing, compute_r4_budget_plan,
+    build_r4_prewarm_vram_mask, choose_thp_slab_cap, compute_post_dspark_r4_budget_plan,
+    compute_post_dspark_r4_budget_plan_for_backing, compute_r4_budget_plan, effective_arena_excl,
     effective_pre_dspark_zone_a_avail_mib, estimate_dspark_r4_reserve_mib_from_file_bytes,
     has_idle_repack_work, is_h1_full_r4_coverage, parse_node0_meminfo_bytes,
     parse_proc_meminfo_avail_bytes, run_one_idle_repack_chunk,
-    should_recycle_r4_on_vcache_promote, should_use_inclusive_r4_prewarm, OptaneDaxPacer,
-    R4BudgetInput, R4ExpertCache, R4IdlePauseGuard, RawLayerDesc, RawLayerSlices,
-    DEFAULT_DAX_R4_COLD_STEP_CAP, DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB,
+    should_recycle_r4_on_vcache_promote, should_use_inclusive_r4_prewarm,
+    should_use_inclusive_r4_prewarm_with_excl, OptaneDaxPacer, R4BudgetInput, R4ExpertCache,
+    R4IdlePauseGuard, RawLayerDesc, RawLayerSlices, DEFAULT_DAX_R4_COLD_STEP_CAP,
+    DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB,
     DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB, DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB,
     DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_EVICT_COOLDOWN_EPOCHS,
     DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB, DEFAULT_R4_ZONE_A_RESERVE_MIB,
@@ -27,15 +29,23 @@ use ti_dsv41::dspark::{
 };
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::moe::{
-    choose_stage1_schedule, expert_quant_support, rank_r4_prewarm_candidates,
-    rank_r4_prewarm_candidates_ext, CpuMoeExperts, OwnedCpuMoe, Stage1Schedule,
+    choose_dax_down_stripe_count, choose_stage1_schedule, dax_down_stripe_range,
+    expert_quant_support, rank_r4_prewarm_candidates, rank_r4_prewarm_candidates_ext,
+    CpuMoeExperts, OwnedCpuMoe, Stage1Schedule, MAX_DAX_DOWN_STRIPES,
 };
 use ti_server::dsv41_runner::{
     apply_h1_full_r4_entropy_gate, h1_full_r4_low_roi_cooldown_cap, h1_full_r4_verify_cost_model,
 };
 use ti_dsv41::profile::{load_expert_profile, rank_layer_experts, save_expert_profile};
 use ti_dsv41::ptx::audit_ptx_sm75;
-use ti_dsv41::runtime::{allow_decode_mt_pcie_split, choose_prefill_pcie_take};
+use ti_dsv41::runtime::{
+    allow_decode_mt_pcie_split, choose_prefill_pcie_take, effective_dsv41_thermal_pace_us,
+    rerank_dsv41_cache_prior, rerank_dsv41_cache_prior_into, DSV41_THERMAL_PACE_ACTIVE_TEMP_C,
+    DSV41_THERMAL_PACE_HARD_TEMP_C, DSV41_THERMAL_PACE_MIN_BW_MB_S,
+};
+use ti_moe::dax_throttle::{
+    DaxThermalThrottle, DaxThrottleConfig, DaxThrottleMode, DaxThrottleState,
+};
 use ti_dsv41::vcache::{
     build_unpinned_profile, compute_dynamic_floor_slots, compute_global_slot_allocation,
     compute_pinned_hot_allocation, effective_hysteresis, plan_prefill_hot_promotions,
@@ -2992,7 +3002,7 @@ pub(super) fn run_dsv41_optane_dax_r4_tiering_dst(
         R4BudgetInput {
             detected_dax: true,
             dspark_active: false,
-            zone_a_avail_mib: Some(10_000),
+            zone_a_avail_mib: Some(DEFAULT_R4_ZONE_A_RESERVE_MIB.saturating_sub(1_000)),
             model_non_vram_r4_mib: Some(116_580),
         },
     );
@@ -3017,7 +3027,10 @@ pub(super) fn run_dsv41_optane_dax_r4_tiering_dst(
             && !pc_hyb.effective_dax
             && pc_hyb.budget_mib == DSPARK_HYBRID_TARGET_R4_MAX_MIB
             && dax_off.effective_dax
-            && dax_off.budget_mib == 124_928 - DEFAULT_R4_ZONE_A_RESERVE_MIB
+            && dax_off.budget_mib
+                == (124_928 - DEFAULT_R4_ZONE_A_RESERVE_MIB)
+                    .min(DEFAULT_R4_DAX_CAP_MIB)
+                    .min(116_580)
             && dax_off.cold_window_epochs == DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS
             && dax_off.cold_step_cap == DEFAULT_DAX_R4_COLD_STEP_CAP
             && dax_hyb.effective_dax
@@ -4425,8 +4438,13 @@ pub(super) fn run_dsv41_wave_d7_hybrid_pinned_vcache_and_h1_unlock_dst(
         "TI_DSV41_VCACHE_PIN_HOT_FRAC" => Some("-0.05".to_string()),
         _ => None,
     });
+    let cfg_full = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_VCACHE_PIN_HOT_FRAC" => Some("1.0".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "parse pin_hot_frac 1.0", e))?;
     let cfg_hi = Dsv41RuntimeConfig::parse_from(|k| match k {
-        "TI_DSV41_VCACHE_PIN_HOT_FRAC" => Some("0.95".to_string()),
+        "TI_DSV41_VCACHE_PIN_HOT_FRAC" => Some("1.05".to_string()),
         _ => None,
     });
     let cfg_nan = Dsv41RuntimeConfig::parse_from(|k| match k {
@@ -4440,11 +4458,12 @@ pub(super) fn run_dsv41_wave_d7_hybrid_pinned_vcache_and_h1_unlock_dst(
         1,
         def_cfg.vcache_pin_hot_frac == 0.0
             && (cfg_ok.vcache_pin_hot_frac - 0.65).abs() < 1e-6
+            && (cfg_full.vcache_pin_hot_frac - 1.0).abs() < 1e-6
             && cfg_neg.is_err()
             && cfg_hi.is_err()
             && cfg_nan.is_err(),
-        "TI_DSV41_VCACHE_PIN_HOT_FRAC defaults to 0.0, accepts 0.0..=0.90, and rejects out-of-range/NaN",
-        || format!("def={} ok={}", def_cfg.vcache_pin_hot_frac, cfg_ok.vcache_pin_hot_frac),
+        "TI_DSV41_VCACHE_PIN_HOT_FRAC defaults to 0.0, accepts 0.0..=1.0, and rejects out-of-range/NaN",
+        || format!("def={} ok={} full={}", def_cfg.vcache_pin_hot_frac, cfg_ok.vcache_pin_hot_frac, cfg_full.vcache_pin_hot_frac),
     )?;
     checks += 1;
     mix(cfg_ok.vcache_pin_hot_frac.to_bits() as u64);
@@ -5184,4 +5203,605 @@ pub(super) fn run_dsv41_wave_d9_hot_tier_nolut_and_schedule_parity_with_pool(
     checks += 1;
 
     Ok(checks)
+}
+
+fn oracle_rerank_dsv41_cache_prior_f64(
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    resident_bits: &[u32],
+    top_k: usize,
+    protected_k: usize,
+    bonus_bps: u16,
+    w_scale: f32,
+) -> (Vec<usize>, Vec<f64>, f64) {
+    let n = logits.len();
+    let mut probs = Vec::with_capacity(n);
+    let mut base_sel = Vec::with_capacity(n);
+    for e in 0..n {
+        let lv = logits[e] as f64;
+        let sp = if lv > 20.0 { lv } else { lv.exp().ln_1p() };
+        let pr = sp.sqrt();
+        let b = bias.map_or(0.0f64, |bs| bs[e] as f64);
+        probs.push(pr);
+        base_sel.push(pr + b);
+    }
+    let mut chosen = vec![false; n];
+    let mut ids = Vec::with_capacity(top_k);
+    let mut min_margin = f64::INFINITY;
+    let eff_prot = protected_k.min(top_k);
+    let mult = (bonus_bps as f64) / 10_000.0;
+    let apply_bonus = bonus_bps > 10_000;
+    for slot in 0..top_k {
+        let mut best_id = 0usize;
+        let mut best_s = f64::NEG_INFINITY;
+        let mut second_s = f64::NEG_INFINITY;
+        let mut first_set = false;
+        for e in 0..n {
+            if chosen[e] {
+                continue;
+            }
+            let s = if slot >= eff_prot && apply_bonus {
+                let word = resident_bits.get(e >> 5).copied().unwrap_or(0);
+                let is_res = (word & (1u32 << (e & 31))) != 0;
+                if is_res {
+                    let b = bias.map_or(0.0f64, |bs| bs[e] as f64);
+                    mult * probs[e] + b
+                } else {
+                    base_sel[e]
+                }
+            } else {
+                base_sel[e]
+            };
+            if !first_set || s > best_s {
+                if first_set {
+                    second_s = best_s;
+                }
+                best_s = s;
+                best_id = e;
+                first_set = true;
+            } else if s > second_s {
+                second_s = s;
+            }
+        }
+        if second_s.is_finite() {
+            min_margin = min_margin.min((best_s - second_s).abs());
+        }
+        chosen[best_id] = true;
+        ids.push(best_id);
+    }
+    let sum_pr: f64 = ids.iter().map(|&eid| probs[eid]).sum();
+    let denom = sum_pr + 1e-20;
+    let weights: Vec<f64> = ids
+        .iter()
+        .map(|&eid| (probs[eid] / denom) * (w_scale as f64))
+        .collect();
+    (ids, weights, min_margin)
+}
+
+pub(super) fn run_dsv41_wave_a7_arena_excl_thermal_cache_prior_dst(
+    seed: u64,
+    ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_a7_arena_excl_thermal_cache_prior";
+    let mut rng = SimRng::new(seed ^ 0xA707_5234_4350);
+    let mut checks = 0u64;
+    let mut trace_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        trace_hash ^= v;
+        trace_hash = trace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        DEFAULT_R4_ZONE_A_RESERVE_MIB == 8_192
+            && DEFAULT_R4_DAX_CAP_MIB == 118_784
+            && effective_arena_excl(true, true)
+            && !effective_arena_excl(true, false)
+            && !effective_arena_excl(false, true)
+            && !effective_arena_excl(false, false)
+            && !should_use_inclusive_r4_prewarm_with_excl(true, true)
+            && should_use_inclusive_r4_prewarm_with_excl(true, false)
+            && !should_use_inclusive_r4_prewarm_with_excl(false, true)
+            && !should_use_inclusive_r4_prewarm_with_excl(false, false)
+            && !should_recycle_r4_on_vcache_promote(true)
+            && should_recycle_r4_on_vcache_promote(false),
+        "Wave A7 ARENA_EXCL constants, inclusive/exclusive prewarm switch, and DAX no-recycle invariant match contract",
+        || format!("res={DEFAULT_R4_ZONE_A_RESERVE_MIB} cap={DEFAULT_R4_DAX_CAP_MIB}"),
+    )?;
+    checks += 1;
+
+    let n_layers = 6usize;
+    let n_expert = 32usize;
+    let strides = [8_600_000usize; 6];
+    let target_bytes = 36usize * 8_600_000;
+    let mut prof = vec![0u64; n_layers * n_expert];
+    for il in 0..n_layers {
+        let shift = rng.range_usize(0, n_expert);
+        for r in 0..n_expert {
+            let eid = (r + shift) % n_expert;
+            prof[il * n_expert + eid] = 10_000 / ((r as u64) + 1);
+        }
+    }
+
+    let pin100 = compute_pinned_hot_allocation(
+        &strides,
+        n_expert,
+        target_bytes,
+        1.0,
+        Some(&prof),
+        VcacheMode::Global,
+    );
+    let dyn_floor_100 = compute_dynamic_floor_slots(28, 1.0, pin100.total_experts > 0);
+    let mut pinned_mask = vec![false; n_layers * n_expert];
+    for il in 0..n_layers {
+        for &eid in &pin100.per_layer_eids[il] {
+            pinned_mask[il * n_expert + eid] = true;
+        }
+    }
+    let mut pcfg_zero = VcachePolicyConfig::default();
+    pcfg_zero.max_swaps_per_layer = 0;
+    pcfg_zero.min_floor_slots = 2;
+    let mut pol_zero = VcachePolicy::new(
+        &strides,
+        n_expert,
+        target_bytes,
+        Some(&prof),
+        pcfg_zero,
+    );
+    let mut resident_mask = vec![false; n_layers * n_expert];
+    let mut res_count = 0usize;
+    for il in 0..n_layers {
+        for eid in 0..n_expert {
+            if pol_zero.lookup_slot(il, eid).is_some() {
+                resident_mask[il * n_expert + eid] = true;
+                res_count += 1;
+            }
+        }
+    }
+    let mut zero_swaps_emitted = 0usize;
+    for t in 0..ticks.min(16) {
+        let il = (t as usize) % n_layers;
+        let eids = [
+            rng.range_usize(0, n_expert),
+            rng.range_usize(0, n_expert),
+            rng.range_usize(0, n_expert),
+            rng.range_usize(0, n_expert),
+        ];
+        let cmds = pol_zero.record_and_plan_promotions(il, &eids, true, 4, 0.9, 1.05);
+        zero_swaps_emitted += cmds.len();
+    }
+    let supports = vec![true; n_layers];
+    let pmem0 = vec![false; n_layers];
+    let excl_mask = build_r4_prewarm_vram_mask(
+        n_layers,
+        n_expert,
+        should_use_inclusive_r4_prewarm_with_excl(true, true),
+        &pinned_mask,
+        &resident_mask,
+    );
+    let incl_mask = build_r4_prewarm_vram_mask(
+        n_layers,
+        n_expert,
+        should_use_inclusive_r4_prewarm_with_excl(true, false),
+        &vec![false; n_layers * n_expert],
+        &resident_mask,
+    );
+    let ranked_excl = rank_r4_prewarm_candidates_ext(
+        n_layers,
+        n_expert,
+        &supports,
+        &pmem0,
+        &strides,
+        Some(&prof),
+        &excl_mask,
+        DEFAULT_PMEM0_WEIGHT as f64,
+        true,
+    );
+    let ranked_incl = rank_r4_prewarm_candidates_ext(
+        n_layers,
+        n_expert,
+        &supports,
+        &pmem0,
+        &strides,
+        Some(&prof),
+        &incl_mask,
+        DEFAULT_PMEM0_WEIGHT as f64,
+        true,
+    );
+    let excl_disjoint = ranked_excl
+        .iter()
+        .all(|&(il, eid)| !resident_mask[il * n_expert + eid]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        pin100.total_bytes <= target_bytes
+            && pin100.total_experts == 36
+            && dyn_floor_100 == 0
+            && zero_swaps_emitted == 0
+            && pol_zero.verify_invariants().is_ok()
+            && excl_mask == resident_mask
+            && incl_mask.iter().all(|&b| !b)
+            && excl_disjoint
+            && ranked_excl.len() + res_count == n_layers * n_expert
+            && ranked_incl.len() == n_layers * n_expert,
+        "ARENA_EXCL=1 skips all resident VRAM experts in Zone-A R4 prewarm with 0 overlap, pin_hot_frac=1.0 pins full VRAM, and max_swaps=0 emits 0 swaps",
+        || {
+            format!(
+                "pin100={} res={res_count} excl_len={} incl_len={} disjoint={excl_disjoint} swaps={zero_swaps_emitted}",
+                pin100.total_experts,
+                ranked_excl.len(),
+                ranked_incl.len()
+            )
+        },
+    )?;
+    mix((ranked_excl.len() as u64) ^ ((res_count as u64) << 16));
+    checks += 1;
+
+    let pin75 = compute_pinned_hot_allocation(
+        &strides,
+        n_expert,
+        target_bytes,
+        0.75,
+        Some(&prof),
+        VcacheMode::Global,
+    );
+    let mut pinned75_mask = vec![false; n_layers * n_expert];
+    for il in 0..n_layers {
+        for &eid in &pin75.per_layer_eids[il] {
+            pinned75_mask[il * n_expert + eid] = true;
+        }
+    }
+    let mask75_excl = build_r4_prewarm_vram_mask(
+        n_layers,
+        n_expert,
+        should_use_inclusive_r4_prewarm_with_excl(true, true),
+        &pinned75_mask,
+        &resident_mask,
+    );
+    let mask75_incl = build_r4_prewarm_vram_mask(
+        n_layers,
+        n_expert,
+        should_use_inclusive_r4_prewarm_with_excl(true, false),
+        &pinned75_mask,
+        &resident_mask,
+    );
+    let ranked75 = rank_r4_prewarm_candidates_ext(
+        n_layers,
+        n_expert,
+        &supports,
+        &pmem0,
+        &strides,
+        Some(&prof),
+        &mask75_excl,
+        DEFAULT_PMEM0_WEIGHT as f64,
+        true,
+    );
+    let ranked75_set: BTreeSet<(usize, usize)> = ranked75.iter().copied().collect();
+    let mut unpinned_res_cnt = 0usize;
+    let mut unpinned_res_all_r4 = true;
+    let mut pinned_all_excluded = true;
+    for il in 0..n_layers {
+        for eid in 0..n_expert {
+            let idx = il * n_expert + eid;
+            if pinned75_mask[idx] {
+                if ranked75_set.contains(&(il, eid)) {
+                    pinned_all_excluded = false;
+                }
+            } else if resident_mask[idx] {
+                unpinned_res_cnt += 1;
+                if !ranked75_set.contains(&(il, eid)) {
+                    unpinned_res_all_r4 = false;
+                }
+            }
+        }
+    }
+    let mask0_excl = build_r4_prewarm_vram_mask(
+        n_layers,
+        n_expert,
+        false,
+        &vec![false; n_layers * n_expert],
+        &resident_mask,
+    );
+    let ranked0 = rank_r4_prewarm_candidates_ext(
+        n_layers,
+        n_expert,
+        &supports,
+        &pmem0,
+        &strides,
+        Some(&prof),
+        &mask0_excl,
+        DEFAULT_PMEM0_WEIGHT as f64,
+        true,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        101,
+        pin75.total_experts > 0
+            && pin75.total_experts < res_count
+            && unpinned_res_cnt > 0
+            && mask75_excl == pinned75_mask
+            && mask75_incl == pinned75_mask
+            && pinned_all_excluded
+            && unpinned_res_all_r4
+            && ranked75.len() + pin75.total_experts == n_layers * n_expert
+            && mask0_excl.iter().all(|&b| !b)
+            && ranked0.len() == n_layers * n_expert,
+        "build_r4_prewarm_vram_mask excludes ONLY pinned VRAM experts while keeping unpinned swappable resident VRAM experts R4-backed",
+        || {
+            format!(
+                "pin75={} res={res_count} unpinned_res={unpinned_res_cnt} all_r4={unpinned_res_all_r4} pinned_excl={pinned_all_excluded} ranked75={} ranked0={}",
+                pin75.total_experts,
+                ranked75.len(),
+                ranked0.len()
+            )
+        },
+    )?;
+    mix((ranked75.len() as u64) ^ ((unpinned_res_cnt as u64) << 12));
+    checks += 1;
+
+    for &d in &[0usize, 64, 128, 256, 512, 5_120, 7_168] {
+        for &nw in &[1usize, 2, 4, 8, 10, 12] {
+            let ns = choose_dax_down_stripe_count(d, nw);
+            let mut prev_end = 0usize;
+            let mut aligned_ok = true;
+            for s in 0..ns {
+                let (r0, r1) = dax_down_stripe_range(d, ns, s);
+                if r0 != prev_end || r1 < r0 || r1 > d {
+                    aligned_ok = false;
+                }
+                if r0 % 4 != 0 || (s + 1 < ns && r1 % 4 != 0) {
+                    aligned_ok = false;
+                }
+                prev_end = r1;
+            }
+            let dsv_exact = d != 5_120 || nw < 4 || (ns == 4 && dax_down_stripe_range(d, ns, 0) == (0, 1_280));
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                2,
+                (1..=MAX_DAX_DOWN_STRIPES).contains(&ns)
+                    && prev_end == d
+                    && aligned_ok
+                    && dsv_exact,
+                "cold-DAX W_down stripe partition covers 0..d contiguously in <=4 4-row-aligned stripes (4x1280 for d=5120)",
+                || format!("d={d} nw={nw} ns={ns} prev_end={prev_end} aligned={aligned_ok}"),
+            )?;
+            checks += 1;
+        }
+    }
+
+    let mut th_auto = DaxThermalThrottle::new_with_cache_prior(
+        DaxThrottleConfig::default(),
+        Dsv41CachePriorMode::Auto.to_dax_cache_prior_config(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "th_auto", e))?;
+    let mut th_off = DaxThermalThrottle::new_with_cache_prior(
+        DaxThrottleConfig::default(),
+        Dsv41CachePriorMode::Off.to_dax_cache_prior_config(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "th_off", e))?;
+    let ramp: [(i32, bool, DaxThrottleState, DaxThrottleMode, bool); 9] = [
+        (65, true, DaxThrottleState::Nominal, DaxThrottleMode::Nominal, false),
+        (69, true, DaxThrottleState::Nominal, DaxThrottleMode::Nominal, false),
+        (70, true, DaxThrottleState::CachePrior, DaxThrottleMode::Nominal, true),
+        (72, true, DaxThrottleState::ThermalThrottled, DaxThrottleMode::ThermalThrottled, true),
+        (76, true, DaxThrottleState::ThermalThrottled, DaxThrottleMode::ThermalThrottled, true),
+        (77, true, DaxThrottleState::ThermalHalt, DaxThrottleMode::ThermalHalt, false),
+        (70, true, DaxThrottleState::ThermalThrottled, DaxThrottleMode::ThermalThrottled, true),
+        (68, true, DaxThrottleState::CachePrior, DaxThrottleMode::Nominal, true),
+        (67, true, DaxThrottleState::Nominal, DaxThrottleMode::Nominal, false),
+    ];
+    for (ri, &(tc, ok, exp_st, exp_mode, exp_cp)) in ramp.iter().enumerate() {
+        let dec = th_auto.observe_epoch(50_000_000, 25, tc, ok);
+        let _ = th_off.observe_epoch(50_000_000, 25, tc, ok);
+        let cp_auto_l2 = th_auto
+            .cache_prior_decision_for_step(false, true, false, 2)
+            .cache_prior_active;
+        let cp_auto_l0 = th_auto
+            .cache_prior_decision_for_step(false, true, false, 0)
+            .cache_prior_active;
+        let cp_auto_pf = th_auto
+            .cache_prior_decision_for_step(false, true, true, 2)
+            .cache_prior_active;
+        let cp_auto_det = th_auto
+            .cache_prior_decision_for_step(true, true, false, 2)
+            .cache_prior_active;
+        let cp_auto_nodax = th_auto
+            .cache_prior_decision_for_step(false, false, false, 2)
+            .cache_prior_active;
+        let cp_off_l2 = th_off
+            .cache_prior_decision_for_step(false, true, false, 2)
+            .cache_prior_active;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + ri as u64,
+            dec.mode == exp_mode
+                && th_auto.state() == exp_st
+                && cp_auto_l2 == exp_cp
+                && !cp_auto_l0
+                && !cp_auto_pf
+                && !cp_auto_det
+                && !cp_auto_nodax
+                && !cp_off_l2
+                && th_auto.verify_invariants().is_ok(),
+            "ti-dsv41 DaxThermalThrottle + CachePrior activates only >=70C on non-det DAX decode il>=2 and stays OFF <70C/det/non-DAX/Off",
+            || format!("ri={ri} tc={tc} st={:?}/{exp_st:?} cp={cp_auto_l2}/{exp_cp}", th_auto.state()),
+        )?;
+        mix((th_auto.state() as u64) ^ ((cp_auto_l2 as u64) << 4));
+        checks += 1;
+    }
+
+    let mut pace_ok = DSV41_THERMAL_PACE_ACTIVE_TEMP_C == 73
+        && DSV41_THERMAL_PACE_HARD_TEMP_C == 76
+        && DSV41_THERMAL_PACE_MIN_BW_MB_S == 300;
+    for &mode in &[
+        DaxThrottleMode::Nominal,
+        DaxThrottleMode::BandwidthPaced,
+        DaxThrottleMode::ThermalThrottled,
+        DaxThrottleMode::ThermalHalt,
+    ] {
+        for &temp_c in &[65i32, 72, 73, 74, 75, 76, 77, 80] {
+            for &bw_mb_s in &[0u32, 19, 299, 300, 301, 1_500] {
+                for &raw_us in &[0u32, 35_000, 75_000, 250_000, 500_000] {
+                    let got = effective_dsv41_thermal_pace_us(mode, temp_c, bw_mb_s, raw_us);
+                    let cap = raw_us.min(250_000);
+                    let exp = match mode {
+                        DaxThrottleMode::Nominal => 0,
+                        DaxThrottleMode::ThermalHalt => cap,
+                        DaxThrottleMode::BandwidthPaced => {
+                            if bw_mb_s >= 300 { cap } else { 0 }
+                        }
+                        DaxThrottleMode::ThermalThrottled => {
+                            if temp_c >= 76 || (temp_c >= 73 && bw_mb_s >= 300) {
+                                cap
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    if got != exp {
+                        pace_ok = false;
+                    }
+                    mix((got as u64) ^ ((temp_c as u64) << 20));
+                }
+            }
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        29,
+        pace_ok
+            && effective_dsv41_thermal_pace_us(DaxThrottleMode::ThermalThrottled, 74, 19, 35_000)
+                == 0
+            && effective_dsv41_thermal_pace_us(DaxThrottleMode::ThermalThrottled, 75, 299, 75_000)
+                == 0
+            && effective_dsv41_thermal_pace_us(DaxThrottleMode::ThermalThrottled, 73, 300, 35_000)
+                == 35_000
+            && effective_dsv41_thermal_pace_us(DaxThrottleMode::ThermalThrottled, 76, 0, 75_000)
+                == 75_000
+            && effective_dsv41_thermal_pace_us(DaxThrottleMode::ThermalHalt, 77, 0, 250_000)
+                == 250_000,
+        "effective_dsv41_thermal_pace_us never sleeps when Optane is idle (<300 MB/s at <76C) and enforces hard pacing at >=76C or active >=73C&&>=300MB/s",
+        || format!("pace_ok={pace_ok}"),
+    )?;
+    checks += 1;
+
+    for (ci, &n_exp) in [32usize, 384, 600].iter().enumerate() {
+        let top_k = 8usize;
+        let logits: Vec<f32> = (0..n_exp)
+            .map(|e| rng.signed_f32(3.5) + if e == 0 { 22.0 } else { 0.0 })
+            .collect();
+        let bias: Vec<f32> = (0..n_exp).map(|_| rng.signed_f32(0.4)).collect();
+        let mut res_bits = vec![0u32; (n_exp + 31) / 32];
+        for e in 0..n_exp {
+            if rng.next_u32() % 3 == 0 {
+                res_bits[e >> 5] |= 1u32 << (e & 31);
+            }
+        }
+        let w_scale = 2.5f32;
+        let (base_ids, base_w) = rerank_dsv41_cache_prior(
+            &logits,
+            Some(&bias),
+            &res_bits,
+            top_k,
+            2,
+            10_000,
+            w_scale,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30 + ci as u64, "base rerank", e))?;
+        for &prot_k in &[0usize, 2, top_k] {
+            for &bonus_bps in &[10_000u16, 15_000, 20_000] {
+                for &use_bias in &[false, true] {
+                    let b_opt = if use_bias { Some(bias.as_slice()) } else { None };
+                    let mut got_ids = vec![0usize; top_k];
+                    let mut got_w = vec![0.0f32; top_k];
+                    rerank_dsv41_cache_prior_into(
+                        &logits,
+                        b_opt,
+                        &res_bits,
+                        top_k,
+                        prot_k,
+                        bonus_bps,
+                        w_scale,
+                        &mut got_ids,
+                        &mut got_w,
+                    )
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 40 + ci as u64, "rerank_into", e))?;
+                    let (ref_ids, ref_w, margin) = oracle_rerank_dsv41_cache_prior_f64(
+                        &logits, b_opt, &res_bits, top_k, prot_k, bonus_bps, w_scale,
+                    );
+                    let ids_ok = margin < 1e-4 || got_ids == ref_ids;
+                    let w_sum: f64 = got_w.iter().map(|&w| w as f64).sum();
+                    let w_err = if got_ids == ref_ids {
+                        got_w
+                            .iter()
+                            .zip(ref_w.iter())
+                            .map(|(&g, &e)| ((g as f64) - e).abs())
+                            .fold(0.0f64, f64::max)
+                    } else {
+                        0.0
+                    };
+                    let prot_ok = !use_bias
+                        || got_ids[..prot_k.min(top_k)] == base_ids[..prot_k.min(top_k)];
+                    let noop_ok = !(use_bias && bonus_bps == 10_000)
+                        || (got_ids == base_ids
+                            && got_w
+                                .iter()
+                                .zip(base_w.iter())
+                                .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        50 + ci as u64,
+                        ids_ok
+                            && w_err <= 1e-5
+                            && (w_sum - (w_scale as f64)).abs() <= 1e-4
+                            && prot_ok
+                            && noop_ok,
+                        "rerank_dsv41_cache_prior_into matches pure-f64 sqrt(softplus) oracle, preserves protected_k, keeps weights unperturbed, and is bit-exact no-op at bonus=10000",
+                        || {
+                            format!(
+                                "n={n_exp} prot={prot_k} bonus={bonus_bps} bias={use_bias} margin={margin:.3e} w_err={w_err:.3e} w_sum={w_sum:.6}"
+                            )
+                        },
+                    )?;
+                    mix((got_ids[0] as u64) ^ (got_w[0].to_bits() as u64));
+                    checks += 1;
+                }
+            }
+        }
+    }
+
+    let err_ok = rerank_dsv41_cache_prior(&[], None, &[], 1, 0, 10_000, 1.0).is_err()
+        && rerank_dsv41_cache_prior(&[1.0, 2.0], None, &[], 0, 0, 10_000, 1.0).is_err()
+        && rerank_dsv41_cache_prior(&[1.0, 2.0], None, &[], 3, 0, 10_000, 1.0).is_err()
+        && rerank_dsv41_cache_prior(&[1.0, 2.0], Some(&[0.0]), &[], 1, 0, 10_000, 1.0).is_err()
+        && rerank_dsv41_cache_prior(&[1.0, 2.0], None, &[], 1, 0, 9_999, 1.0).is_err()
+        && rerank_dsv41_cache_prior(&[f32::NAN, 1.0], None, &[], 1, 0, 10_000, 1.0).is_err()
+        && rerank_dsv41_cache_prior(&[1.0, 2.0], None, &[], 1, 0, 10_000, f32::INFINITY).is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        90,
+        err_ok,
+        "rerank_dsv41_cache_prior rejects invalid dims, bias len, bonus<10000, and non-finite inputs",
+        || format!("err_ok={err_ok}"),
+    )?;
+    checks += 1;
+
+    Ok((checks, trace_hash))
 }

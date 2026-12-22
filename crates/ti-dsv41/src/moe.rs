@@ -318,6 +318,60 @@ fn run_stage1_sub_m1<const CHUNK_GU: usize>(
 }
 
 const MAX_TAPER_CHUNKS: usize = 128;
+pub const MAX_DAX_DOWN_STRIPES: usize = 4;
+
+#[inline]
+pub const fn choose_dax_down_stripe_count(d: usize, n_workers: usize) -> usize {
+    if d == 0 || n_workers <= 1 {
+        return 1;
+    }
+    let max_by_dim = d / 128;
+    if max_by_dim == 0 {
+        return 1;
+    }
+    let want = if n_workers < MAX_DAX_DOWN_STRIPES {
+        n_workers
+    } else {
+        MAX_DAX_DOWN_STRIPES
+    };
+    if want > max_by_dim {
+        max_by_dim
+    } else {
+        want
+    }
+}
+
+#[inline]
+pub const fn dax_down_stripe_range(
+    d: usize,
+    n_stripes: usize,
+    stripe_idx: usize,
+) -> (usize, usize) {
+    if d == 0 || n_stripes <= 1 {
+        return (0, d);
+    }
+    let s = if stripe_idx >= n_stripes {
+        n_stripes - 1
+    } else {
+        stripe_idx
+    };
+    let n_groups = d / 4;
+    let q = n_groups / n_stripes;
+    let rem = n_groups % n_stripes;
+    let g0 = if s < rem {
+        s * (q + 1)
+    } else {
+        rem * (q + 1) + (s - rem) * q
+    };
+    let g1 = if s + 1 <= rem {
+        (s + 1) * (q + 1)
+    } else {
+        rem * (q + 1) + (s + 1 - rem) * q
+    };
+    let r0 = g0 * 4;
+    let r1 = if s + 1 == n_stripes { d } else { g1 * 4 };
+    (r0, r1)
+}
 
 #[derive(Clone, Copy)]
 struct DownRowPlan {
@@ -2354,6 +2408,294 @@ impl CpuMoeExperts {
 
         if use_fused_down_mt {
             const DN_CHUNK: usize = 128;
+            let n_sb = self.sub_batches.len();
+            let mut cold_sbs_stack = [0usize; 64];
+            let mut r4_sbs_stack = [0usize; 64];
+            let mut cold_sbs_heap = if self.backing_is_dax && n_sb > 64 {
+                Vec::with_capacity(n_sb)
+            } else {
+                Vec::new()
+            };
+            let mut r4_sbs_heap = if self.backing_is_dax && n_sb > 64 {
+                Vec::with_capacity(n_sb)
+            } else {
+                Vec::new()
+            };
+            let mut n_cold = 0usize;
+            let mut n_r4 = 0usize;
+            if self.backing_is_dax {
+                for sb_idx in 0..n_sb {
+                    let is_r4 = use_r4_layer && self.r4_ptrs[sb_idx].is_valid();
+                    if is_r4 {
+                        if n_sb <= 64 {
+                            r4_sbs_stack[n_r4] = sb_idx;
+                        } else {
+                            r4_sbs_heap.push(sb_idx);
+                        }
+                        n_r4 += 1;
+                    } else {
+                        if n_sb <= 64 {
+                            cold_sbs_stack[n_cold] = sb_idx;
+                        } else {
+                            cold_sbs_heap.push(sb_idx);
+                        }
+                        n_cold += 1;
+                    }
+                }
+            }
+
+            if self.backing_is_dax && n_cold > 0 {
+                let cold_list: &[usize] = if n_sb <= 64 {
+                    &cold_sbs_stack[..n_cold]
+                } else {
+                    &cold_sbs_heap[..n_cold]
+                };
+                let n_stripes = choose_dax_down_stripe_count(d, n_workers);
+                struct ColdDaxDownMtCtx<'a> {
+                    lr: &'a LayerMoERef,
+                    use_vpgather: bool,
+                    rb_down: usize,
+                    nt: usize,
+                    d: usize,
+                    nb_ff: usize,
+                    n_stripes: usize,
+                    cold_list: &'a [usize],
+                    sub_batches: &'a [SubBatch],
+                    flat_pairs: &'a [(usize, f32)],
+                    q8_mid_ptr: usize,
+                    out_ptr: usize,
+                }
+                let cold_ctx = ColdDaxDownMtCtx {
+                    lr,
+                    use_vpgather,
+                    rb_down,
+                    nt,
+                    d,
+                    nb_ff,
+                    n_stripes,
+                    cold_list,
+                    sub_batches: &self.sub_batches,
+                    flat_pairs: &self.flat_pairs,
+                    q8_mid_ptr: self.q8_mid.as_ptr() as usize,
+                    out_ptr: out_f32.as_mut_ptr() as usize,
+                };
+                exec_pool.parallel_for(n_stripes, &cold_ctx, |c, si| {
+                    let (s0, s1) = dax_down_stripe_range(c.d, c.n_stripes, si);
+                    if s0 >= s1 {
+                        return;
+                    }
+                    let mut tmp_uninit = core::mem::MaybeUninit::<[f32; 8 * DN_CHUNK]>::uninit();
+                    let tmp_ptr = tmp_uninit.as_mut_ptr() as *mut f32;
+                    let out_p = c.out_ptr as *mut f32;
+                    // SAFETY: each stripe si owns disjoint [s0..s1) columns across all nt rows of out_f32 and reads valid q8_mid and raw W_down slabs.
+                    unsafe {
+                        for t in 0..c.nt {
+                            core::ptr::write_bytes(out_p.add(t * c.d + s0), 0, s1 - s0);
+                        }
+                        for &sb_idx in c.cold_list {
+                            let sb = &c.sub_batches[sb_idx];
+                            let m = sb.m;
+                            let packed =
+                                (c.q8_mid_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_ff);
+                            let mat = core::slice::from_raw_parts(
+                                c.lr.down_ptr.add(sb.eid * c.lr.down_mat_bytes),
+                                c.lr.down_mat_bytes,
+                            );
+                            let mut r0 = s0;
+                            while r0 < s1 {
+                                let r1 = (r0 + DN_CHUNK).min(s1);
+                                let len = r1 - r0;
+                                if m == 1 {
+                                    let y_mid = core::slice::from_raw_parts(packed, c.nb_ff);
+                                    let tmp_sl = core::slice::from_raw_parts_mut(tmp_ptr, len);
+                                    matmul_rows_m1_slice_cfg(
+                                        c.lr.down_ty,
+                                        mat,
+                                        c.rb_down,
+                                        r0,
+                                        r1,
+                                        y_mid,
+                                        tmp_sl,
+                                        c.use_vpgather,
+                                    );
+                                } else {
+                                    matmul_rows_packed_tile_ptr_cfg(
+                                        c.lr.down_ty,
+                                        mat,
+                                        c.rb_down,
+                                        r0,
+                                        r1,
+                                        packed,
+                                        c.nb_ff,
+                                        m,
+                                        tmp_ptr,
+                                        DN_CHUNK,
+                                        c.use_vpgather,
+                                    );
+                                }
+                                for local_t in 0..m {
+                                    let (tok, w) = c.flat_pairs[sb.toks_off + local_t];
+                                    fmadd_scaled_f32(
+                                        out_p.add(tok * c.d + r0),
+                                        tmp_ptr.add(local_t * DN_CHUNK),
+                                        w,
+                                        len,
+                                    );
+                                }
+                                r0 = r1;
+                            }
+                        }
+                    }
+                });
+
+                if n_r4 > 0 {
+                    let r4_list: &[usize] = if n_sb <= 64 {
+                        &r4_sbs_stack[..n_r4]
+                    } else {
+                        &r4_sbs_heap[..n_r4]
+                    };
+                    let down_plan = DownRowPlan::new(d, n_workers, DN_CHUNK);
+                    let r4_down_blk_cmp = r4_block_bytes_ext(lr.down_ty, false).unwrap_or(0);
+                    let r4_down_blk_nl = r4_block_bytes_ext(lr.down_ty, true).unwrap_or(0);
+                    struct R4AccumDownMtCtx<'a> {
+                        lr: &'a LayerMoERef,
+                        use_vpgather: bool,
+                        r4_ptrs: &'a [R4ExpertPtrs],
+                        r4_list: &'a [usize],
+                        r4_down_blk_cmp: usize,
+                        r4_down_blk_nl: usize,
+                        nt: usize,
+                        d: usize,
+                        nb_ff: usize,
+                        down_plan: DownRowPlan,
+                        sub_batches: &'a [SubBatch],
+                        flat_pairs: &'a [(usize, f32)],
+                        q8_mid_ptr: usize,
+                        out_ptr: usize,
+                    }
+                    let rctx = R4AccumDownMtCtx {
+                        lr,
+                        use_vpgather,
+                        r4_ptrs: &self.r4_ptrs,
+                        r4_list,
+                        r4_down_blk_cmp,
+                        r4_down_blk_nl,
+                        nt,
+                        d,
+                        nb_ff,
+                        down_plan,
+                        sub_batches: &self.sub_batches,
+                        flat_pairs: &self.flat_pairs,
+                        q8_mid_ptr: self.q8_mid.as_ptr() as usize,
+                        out_ptr: out_f32.as_mut_ptr() as usize,
+                    };
+                    exec_pool.parallel_for(down_plan.n_chunks, &rctx, |c, ci| {
+                        let (r0, r1) = c.down_plan.range(ci);
+                        let len = r1 - r0;
+                        let mut acc_uninit = core::mem::MaybeUninit::<[[f32; DN_CHUNK]; 8]>::uninit();
+                        let mut tmp_uninit = core::mem::MaybeUninit::<[f32; 8 * DN_CHUNK]>::uninit();
+                        let acc_base = acc_uninit.as_mut_ptr() as *mut f32;
+                        let tmp_ptr = tmp_uninit.as_mut_ptr() as *mut f32;
+                        let out_p = c.out_ptr as *mut f32;
+                        // SAFETY: each ci owns disjoint [r0..r1) columns across all nt rows initialized from Phase 2a out_f32.
+                        unsafe {
+                            for t in 0..c.nt {
+                                core::ptr::copy_nonoverlapping(
+                                    out_p.add(t * c.d + r0),
+                                    acc_base.add(t * DN_CHUNK),
+                                    len,
+                                );
+                            }
+                            for (pos, &sb_idx) in c.r4_list.iter().enumerate() {
+                                #[cfg(not(target_arch = "x86_64"))]
+                                let _ = pos;
+                                #[cfg(target_arch = "x86_64")]
+                                if pos + 1 < c.r4_list.len() {
+                                    let next_rp = c.r4_ptrs[c.r4_list[pos + 1]];
+                                    let next_blk = if next_rp.iq1m_nolut {
+                                        c.r4_down_blk_nl
+                                    } else {
+                                        c.r4_down_blk_cmp
+                                    };
+                                    let rg0 = r0 / 4;
+                                    let p =
+                                        next_rp.down_ptr.add(rg0 * c.nb_ff * next_blk) as *const i8;
+                                    let n_pf = (c.nb_ff * next_blk).min(256);
+                                    let mut off = 0usize;
+                                    while off < n_pf {
+                                        core::arch::x86_64::_mm_prefetch(
+                                            p.add(off),
+                                            core::arch::x86_64::_MM_HINT_T1,
+                                        );
+                                        off += 64;
+                                    }
+                                }
+                                let sb = &c.sub_batches[sb_idx];
+                                let m = sb.m;
+                                let packed =
+                                    (c.q8_mid_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_ff);
+                                let rp = c.r4_ptrs[sb_idx];
+                                let rp_nl = rp.iq1m_nolut;
+                                if m == 1 {
+                                    let y_mid = core::slice::from_raw_parts(packed, c.nb_ff);
+                                    let tmp_sl = core::slice::from_raw_parts_mut(tmp_ptr, len);
+                                    matmul_r4_m1_slice_ext_cfg(
+                                        c.lr.down_ty,
+                                        rp.down_ptr,
+                                        c.nb_ff,
+                                        r0,
+                                        r1,
+                                        y_mid,
+                                        tmp_sl,
+                                        rp_nl,
+                                        c.use_vpgather,
+                                    );
+                                } else {
+                                    let r4_down_blk = if rp_nl {
+                                        c.r4_down_blk_nl
+                                    } else {
+                                        c.r4_down_blk_cmp
+                                    };
+                                    let rg0 = r0 / 4;
+                                    matmul_r4_packed_ptr_ext_cfg(
+                                        c.lr.down_ty,
+                                        rp.down_ptr.add(rg0 * c.nb_ff * r4_down_blk),
+                                        c.nb_ff,
+                                        0,
+                                        len,
+                                        packed,
+                                        m,
+                                        tmp_ptr,
+                                        DN_CHUNK,
+                                        rp_nl,
+                                        c.use_vpgather,
+                                    );
+                                }
+                                for local_t in 0..m {
+                                    let (tok, w) = c.flat_pairs[sb.toks_off + local_t];
+                                    fmadd_scaled_f32(
+                                        acc_base.add(tok * DN_CHUNK),
+                                        tmp_ptr.add(local_t * DN_CHUNK),
+                                        w,
+                                        len,
+                                    );
+                                }
+                            }
+                            for t in 0..c.nt {
+                                core::ptr::copy_nonoverlapping(
+                                    acc_base.add(t * DN_CHUNK),
+                                    out_p.add(t * c.d + r0),
+                                    len,
+                                );
+                            }
+                        }
+                    });
+                }
+
+                self.stage_async_r4_candidates(il, exec_pool);
+                return;
+            }
+
             let down_plan = DownRowPlan::new(d, n_workers, DN_CHUNK);
             let r4_down_blk_cmp = r4_block_bytes_ext(lr.down_ty, false).unwrap_or(0);
             let r4_down_blk_nl = r4_block_bytes_ext(lr.down_ty, true).unwrap_or(0);
@@ -2942,6 +3284,188 @@ impl CpuMoeExperts {
         }
 
         const DN_CHUNK_M1: usize = 128;
+        let mut cold_m1 = [0usize; 16];
+        let mut r4_m1 = [0usize; 16];
+        let mut n_cold_m1 = 0usize;
+        let mut n_r4_m1 = 0usize;
+        if self.backing_is_dax {
+            for j in 0..n_cpu {
+                if use_r4_layer && self.r4_ptrs[j].is_valid() {
+                    r4_m1[n_r4_m1] = j;
+                    n_r4_m1 += 1;
+                } else {
+                    cold_m1[n_cold_m1] = j;
+                    n_cold_m1 += 1;
+                }
+            }
+        }
+        if self.backing_is_dax && n_cold_m1 > 0 {
+            let n_stripes = choose_dax_down_stripe_count(d, n_workers);
+            struct ColdDaxDownM1Ctx<'a> {
+                lr: &'a LayerMoERef,
+                use_vpgather: bool,
+                rb_down: usize,
+                d: usize,
+                nb_ff: usize,
+                n_stripes: usize,
+                cold_m1: [usize; 16],
+                n_cold_m1: usize,
+                exp_list: [(usize, f32); 16],
+                q8_mid_ptr: usize,
+                out_ptr: usize,
+            }
+            let cctx = ColdDaxDownM1Ctx {
+                lr,
+                use_vpgather,
+                rb_down,
+                d,
+                nb_ff,
+                n_stripes,
+                cold_m1,
+                n_cold_m1,
+                exp_list,
+                q8_mid_ptr: self.q8_mid.as_ptr() as usize,
+                out_ptr: out_f32.as_mut_ptr() as usize,
+            };
+            // SAFETY: each stripe owns a disjoint [s0..s1) slice of out_f32 and reads valid q8_mid and raw W_down slabs.
+            exec_pool.parallel_for(n_stripes, &cctx, |c, si| unsafe {
+                let (s0, s1) = dax_down_stripe_range(c.d, c.n_stripes, si);
+                if s0 >= s1 {
+                    return;
+                }
+                let mut tmp_uninit = core::mem::MaybeUninit::<[f32; DN_CHUNK_M1]>::uninit();
+                let tmp_ptr = tmp_uninit.as_mut_ptr() as *mut f32;
+                let out_p = c.out_ptr as *mut f32;
+                for ord in 0..c.n_cold_m1 {
+                    let j = c.cold_m1[ord];
+                    let (eid, w) = c.exp_list[j];
+                    let y_mid = core::slice::from_raw_parts(
+                        (c.q8_mid_ptr as *const BlockQ8K).add(j * c.nb_ff),
+                        c.nb_ff,
+                    );
+                    let d_mat = core::slice::from_raw_parts(
+                        c.lr.down_ptr.add(eid * c.lr.down_mat_bytes),
+                        c.lr.down_mat_bytes,
+                    );
+                    let mut r0 = s0;
+                    while r0 < s1 {
+                        let r1 = (r0 + DN_CHUNK_M1).min(s1);
+                        let len = r1 - r0;
+                        let tmp_sl = core::slice::from_raw_parts_mut(tmp_ptr, len);
+                        matmul_rows_m1_slice_cfg(
+                            c.lr.down_ty,
+                            d_mat,
+                            c.rb_down,
+                            r0,
+                            r1,
+                            y_mid,
+                            tmp_sl,
+                            c.use_vpgather,
+                        );
+                        if ord == 0 {
+                            scale_copy_f32(out_p.add(r0), tmp_sl.as_ptr(), w, len);
+                        } else {
+                            fmadd_scaled_f32(out_p.add(r0), tmp_sl.as_ptr(), w, len);
+                        }
+                        r0 = r1;
+                    }
+                }
+            });
+
+            if n_r4_m1 > 0 {
+                let down_plan = DownRowPlan::new(d, n_workers, DN_CHUNK_M1);
+                #[cfg(target_arch = "x86_64")]
+                let r4_down_blk_cmp = r4_block_bytes_ext(lr.down_ty, false).unwrap_or(0);
+                #[cfg(target_arch = "x86_64")]
+                let r4_down_blk_nl = r4_block_bytes_ext(lr.down_ty, true).unwrap_or(0);
+                struct R4AccumDownM1Ctx<'a> {
+                    lr: &'a LayerMoERef,
+                    use_vpgather: bool,
+                    r4_ptrs: &'a [R4ExpertPtrs],
+                    #[cfg(target_arch = "x86_64")]
+                    r4_down_blk_cmp: usize,
+                    #[cfg(target_arch = "x86_64")]
+                    r4_down_blk_nl: usize,
+                    nb_ff: usize,
+                    down_plan: DownRowPlan,
+                    r4_m1: [usize; 16],
+                    n_r4_m1: usize,
+                    exp_list: [(usize, f32); 16],
+                    q8_mid_ptr: usize,
+                    out_ptr: usize,
+                }
+                let rctx = R4AccumDownM1Ctx {
+                    lr,
+                    use_vpgather,
+                    r4_ptrs: &self.r4_ptrs,
+                    #[cfg(target_arch = "x86_64")]
+                    r4_down_blk_cmp,
+                    #[cfg(target_arch = "x86_64")]
+                    r4_down_blk_nl,
+                    nb_ff,
+                    down_plan,
+                    r4_m1,
+                    n_r4_m1,
+                    exp_list,
+                    q8_mid_ptr: self.q8_mid.as_ptr() as usize,
+                    out_ptr: out_f32.as_mut_ptr() as usize,
+                };
+                // SAFETY: each chunk owns a disjoint [r0..r1) slice of out_f32 initialized by Phase 2a.
+                exec_pool.parallel_for(down_plan.n_chunks, &rctx, |c, ci| unsafe {
+                    let (r0, r1) = c.down_plan.range(ci);
+                    let len = r1 - r0;
+                    let mut tmp_uninit = core::mem::MaybeUninit::<[f32; DN_CHUNK_M1]>::uninit();
+                    let tmp_ptr = tmp_uninit.as_mut_ptr() as *mut f32;
+                    let dst = (c.out_ptr as *mut f32).add(r0);
+                    for ord in 0..c.n_r4_m1 {
+                        #[cfg(target_arch = "x86_64")]
+                        if ord + 1 < c.n_r4_m1 {
+                            let next_rp = c.r4_ptrs[c.r4_m1[ord + 1]];
+                            let next_blk = if next_rp.iq1m_nolut {
+                                c.r4_down_blk_nl
+                            } else {
+                                c.r4_down_blk_cmp
+                            };
+                            let rg0 = r0 / 4;
+                            let p = next_rp.down_ptr.add(rg0 * c.nb_ff * next_blk) as *const i8;
+                            let n_pf = (c.nb_ff * next_blk).min(256);
+                            let mut off = 0usize;
+                            while off < n_pf {
+                                core::arch::x86_64::_mm_prefetch(
+                                    p.add(off),
+                                    core::arch::x86_64::_MM_HINT_T1,
+                                );
+                                off += 64;
+                            }
+                        }
+                        let j = c.r4_m1[ord];
+                        let (_, w) = c.exp_list[j];
+                        let y_mid = core::slice::from_raw_parts(
+                            (c.q8_mid_ptr as *const BlockQ8K).add(j * c.nb_ff),
+                            c.nb_ff,
+                        );
+                        let tmp_sl = core::slice::from_raw_parts_mut(tmp_ptr, len);
+                        let rp = c.r4_ptrs[j];
+                        matmul_r4_m1_slice_ext_cfg(
+                            c.lr.down_ty,
+                            rp.down_ptr,
+                            c.nb_ff,
+                            r0,
+                            r1,
+                            y_mid,
+                            tmp_sl,
+                            rp.iq1m_nolut,
+                            c.use_vpgather,
+                        );
+                        fmadd_scaled_f32(dst, tmp_sl.as_ptr(), w, len);
+                    }
+                });
+            }
+
+            self.stage_async_r4_candidates(il, exec_pool);
+            return;
+        }
+
         let down_plan = DownRowPlan::new(d, n_workers, DN_CHUNK_M1);
         #[cfg(target_arch = "x86_64")]
         let r4_down_blk_cmp = r4_block_bytes_ext(lr.down_ty, false).unwrap_or(0);

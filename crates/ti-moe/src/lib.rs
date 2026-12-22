@@ -8,4 +8,5 @@ pub mod profile;
 pub mod roofline;
 pub mod suffix;
 pub mod tables;
+pub mod thermal;
 pub mod vcache_policy;

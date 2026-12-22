@@ -34,7 +34,7 @@ pub use scheduler::{
 };
 pub use weights::{
     build_dspark_block_inputs, decode_markov_row_f32, eval_confidence_head, f16_to_f32, f32_to_f16,
-    plan_dspark_kv_injection, pool_mhc_mean, repack_q8_0_grouped_to_soa_into,
-    repack_q8_0_to_f16_into, repack_q8_0_to_soa_into, Dspark1017Model, DsparkDevTensor,
-    DsparkDeviceLayer,
+    plan_dspark_kv_injection, pool_mhc_mean, repack_bf16_to_f16_into,
+    repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into, repack_q8_0_to_soa_into,
+    Dspark1017Model, DsparkDevTensor, DsparkDeviceLayer,
 };

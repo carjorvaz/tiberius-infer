@@ -2,6 +2,12 @@ use std::io;
 use std::path::PathBuf;
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
 
+use ti_moe::dax_throttle::DaxCachePriorConfig;
+use ti_moe::thermal::{
+    parse_thermal_poll_interval_ms_for, DEFAULT_THERMAL_POLL_INTERVAL_MS,
+    MAX_THERMAL_POLL_INTERVAL_MS, MIN_THERMAL_POLL_INTERVAL_MS,
+};
+
 use crate::cpu_iq::repack_r4::{
     DEFAULT_R4_DAX_CAP_MIB, DEFAULT_R4_MAX_MIB, DEFAULT_R4_MAX_REPACK_NT, DEFAULT_R4_MIN_HITS,
     DEFAULT_R4_ZONE_A_RESERVE_MIB,
@@ -13,6 +19,9 @@ pub const DSV41_VRAM_HARD_CAP_MAX_MIB: usize = 21_350;
 pub const DEFAULT_OPTANE_MAX_GB_S: f32 = 10.5;
 pub const HARD_OPTANE_MAX_GB_S: f32 = 11.0;
 pub const DEFAULT_PMEM0_WEIGHT: f32 = 3.5;
+pub const DEFAULT_PREFILL_SPAN_TOKENS: usize = 16_384;
+pub const MIN_PREFILL_SPAN_TOKENS: usize = 4_096;
+pub const MAX_PREFILL_SPAN_TOKENS: usize = 32_768;
 
 #[derive(Clone, Debug)]
 pub struct Dsv41Config {
@@ -385,6 +394,52 @@ impl BackingStoragePolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dsv41CachePriorMode {
+    Auto,
+    Off,
+    Force2Of2,
+}
+
+impl Dsv41CachePriorMode {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Force2Of2 => "2/2",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "off" | "0" | "false" | "none" => Ok(Self::Off),
+            "2/2" | "2" | "on" | "force" | "1" | "true" => Ok(Self::Force2Of2),
+            other => Err(format!(
+                "invalid TI_DSV41_CACHE_PRIOR value {other:?} (expected auto|off|2/2)"
+            )),
+        }
+    }
+
+    #[inline]
+    pub const fn to_dax_cache_prior_config(self) -> DaxCachePriorConfig {
+        match self {
+            Self::Auto => DaxCachePriorConfig {
+                enabled: true,
+                trigger_temp_c: ti_moe::dax_throttle::DEFAULT_CACHE_PRIOR_TEMP_C,
+                resume_temp_c: ti_moe::dax_throttle::DEFAULT_CACHE_PRIOR_RESUME_TEMP_C,
+                protected_top_k: ti_moe::dax_throttle::DEFAULT_CACHE_PRIOR_PROTECTED_K,
+                bonus_bps: ti_moe::dax_throttle::DEFAULT_CACHE_PRIOR_BONUS_BPS,
+                skip_layers: ti_moe::dax_throttle::DEFAULT_CACHE_PRIOR_SKIP_LAYERS,
+                force_active: false,
+            },
+            Self::Off => DaxCachePriorConfig::disabled(),
+            Self::Force2Of2 => DaxCachePriorConfig::forced_2x(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dsv41RuntimeConfig {
     pub deterministic: bool,
@@ -466,6 +521,13 @@ pub struct Dsv41RuntimeConfig {
     pub dspark_woa_f16: bool,
     pub dspark_lazy_head_thresh: f32,
     pub spec_mode_wants_dspark: bool,
+    pub arena_excl: bool,
+    pub layer_major_prefill: bool,
+    pub prefill_span_tokens: Option<usize>,
+    pub thermal_pacing: bool,
+    pub thermal_poll_ms: u64,
+    pub cache_prior: Dsv41CachePriorMode,
+    pub engram_gguf: Option<PathBuf>,
 }
 
 impl Default for Dsv41RuntimeConfig {
@@ -550,6 +612,13 @@ impl Default for Dsv41RuntimeConfig {
             dspark_woa_f16: false,
             dspark_lazy_head_thresh: 0.42,
             spec_mode_wants_dspark: true,
+            arena_excl: true,
+            layer_major_prefill: false,
+            prefill_span_tokens: None,
+            thermal_pacing: true,
+            thermal_poll_ms: DEFAULT_THERMAL_POLL_INTERVAL_MS,
+            cache_prior: Dsv41CachePriorMode::Auto,
+            engram_gguf: None,
         }
     }
 }
@@ -903,6 +972,33 @@ impl Dsv41RuntimeConfig {
             cfg.spec_mode_wants_dspark =
                 matches!(v.to_ascii_lowercase().as_str(), "dspark" | "hybrid");
         }
+        if let Some(v) = get_ne("TI_DSV41_ARENA_EXCL") {
+            cfg.arena_excl = parse_env_bool("TI_DSV41_ARENA_EXCL", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_LAYER_MAJOR_PREFILL") {
+            cfg.layer_major_prefill = parse_env_bool("TI_DSV41_LAYER_MAJOR_PREFILL", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_PREFILL_SPAN_TOKENS") {
+            if v.eq_ignore_ascii_case("auto") {
+                cfg.prefill_span_tokens = None;
+            } else {
+                cfg.prefill_span_tokens =
+                    Some(parse_env_usize("TI_DSV41_PREFILL_SPAN_TOKENS", &v)?);
+            }
+        }
+        if let Some(v) = get_ne("TI_DSV41_THERMAL_PACING") {
+            cfg.thermal_pacing = parse_env_bool("TI_DSV41_THERMAL_PACING", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_THERMAL_POLL_MS") {
+            cfg.thermal_poll_ms =
+                parse_thermal_poll_interval_ms_for("TI_DSV41_THERMAL_POLL_MS", Some(&v))?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_CACHE_PRIOR") {
+            cfg.cache_prior = Dsv41CachePriorMode::parse(&v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_ENGRAM_GGUF") {
+            cfg.engram_gguf = Some(PathBuf::from(v));
+        }
 
         cfg.validate()?;
         Ok(cfg)
@@ -972,9 +1068,9 @@ impl Dsv41RuntimeConfig {
                 self.vcache_r4_pin_mib
             ));
         }
-        if !self.vcache_pin_hot_frac.is_finite() || !(0.0..=0.90).contains(&self.vcache_pin_hot_frac) {
+        if !self.vcache_pin_hot_frac.is_finite() || !(0.0..=1.0).contains(&self.vcache_pin_hot_frac) {
             return Err(format!(
-                "TI_DSV41_VCACHE_PIN_HOT_FRAC ({}) must be in 0.0..=0.90",
+                "TI_DSV41_VCACHE_PIN_HOT_FRAC ({}) must be in 0.0..=1.0",
                 self.vcache_pin_hot_frac
             ));
         }
@@ -1004,9 +1100,9 @@ impl Dsv41RuntimeConfig {
                 ));
             }
         }
-        if self.vcache_max_swaps == 0 || self.vcache_max_swaps > 6 {
+        if self.vcache_max_swaps > 6 {
             return Err(format!(
-                "TI_DSV41_VCACHE_MAX_SWAPS ({}) must be in 1..=6",
+                "TI_DSV41_VCACHE_MAX_SWAPS ({}) must be in 0..=6",
                 self.vcache_max_swaps
             ));
         }
@@ -1031,7 +1127,52 @@ impl Dsv41RuntimeConfig {
                 self.dspark_lazy_head_thresh
             ));
         }
+        if let Some(span) = self.prefill_span_tokens {
+            if !(MIN_PREFILL_SPAN_TOKENS..=MAX_PREFILL_SPAN_TOKENS).contains(&span) {
+                return Err(format!(
+                    "TI_DSV41_PREFILL_SPAN_TOKENS ({span}) must be in {MIN_PREFILL_SPAN_TOKENS}..={MAX_PREFILL_SPAN_TOKENS}"
+                ));
+            }
+        }
+        if !(MIN_THERMAL_POLL_INTERVAL_MS..=MAX_THERMAL_POLL_INTERVAL_MS)
+            .contains(&self.thermal_poll_ms)
+        {
+            return Err(format!(
+                "TI_DSV41_THERMAL_POLL_MS ({}) must be in {MIN_THERMAL_POLL_INTERVAL_MS}..={MAX_THERMAL_POLL_INTERVAL_MS}",
+                self.thermal_poll_ms
+            ));
+        }
         Ok(())
+    }
+
+    #[inline]
+    pub const fn effective_arena_excl(&self, effective_dax: bool) -> bool {
+        self.arena_excl && effective_dax
+    }
+
+    #[inline]
+    pub const fn effective_prefill_span_tokens(&self, avail_ram_mib: usize) -> usize {
+        match self.prefill_span_tokens {
+            Some(span) => span,
+            None => {
+                if avail_ram_mib >= 6_144 {
+                    DEFAULT_PREFILL_SPAN_TOKENS
+                } else if avail_ram_mib >= 3_072 {
+                    8_192
+                } else {
+                    MIN_PREFILL_SPAN_TOKENS
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn effective_cache_prior_config(&self) -> DaxCachePriorConfig {
+        if self.deterministic {
+            DaxCachePriorConfig::disabled()
+        } else {
+            self.cache_prior.to_dax_cache_prior_config()
+        }
     }
 
     pub fn effective_vcache_pin_mib(&self) -> Option<usize> {

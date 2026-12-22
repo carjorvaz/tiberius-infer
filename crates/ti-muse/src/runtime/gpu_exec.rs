@@ -1205,7 +1205,7 @@ fn run_target_layers_on_stream(
 
         let need_f32_down =
             layer.ffn_down.ty == GgmlType::F32 || layer.ffn_down.can_use_f16_tc(gemm, m);
-        let can_fused_swiglu_mt = (1..=16).contains(&m)
+        let can_fused_swiglu_m1 = m == 1
             && layer.ffn_gate.ty == GgmlType::Q4_K
             && layer.ffn_up.ty == GgmlType::Q4_K
             && d % 256 == 0
@@ -1217,8 +1217,8 @@ fn run_target_layers_on_stream(
             && layer.ffn_up.ty == GgmlType::Q4_K
             && d % 256 == 0
             && ff % 32 == 0;
-        if can_fused_swiglu_mt {
-            ptx.gemv_q4_k_swiglu_q8_1_mt(
+        if can_fused_swiglu_m1 {
+            ptx.gemv_q4_k_swiglu_q8_1_m1(
                 layer.ffn_gate.as_device_ptr(),
                 layer.ffn_up.as_device_ptr(),
                 scratch.d_x_q8.as_device_ptr(),
@@ -1228,7 +1228,6 @@ fn run_target_layers_on_stream(
                     0
                 },
                 scratch.d_ffn_mid_q8.as_device_ptr(),
-                m,
                 ff,
                 d,
                 stream,
@@ -2559,7 +2558,7 @@ pub fn dflash2_draft_gpu(
                 gs,
                 s,
             )?;
-            let can_df_fused_swiglu = (1..=16).contains(&block_size)
+            let can_df_fused_swiglu = block_size == 1
                 && layer.ffn_gate.ty == GgmlType::Q4_K
                 && layer.ffn_up.ty == GgmlType::Q4_K
                 && d % 256 == 0
@@ -2567,13 +2566,12 @@ pub fn dflash2_draft_gpu(
             if can_df_fused_swiglu {
                 let need_df_f32 = layer.ffn_down.ty == GgmlType::F32
                     || layer.ffn_down.can_use_f16_tc(&gemm, block_size);
-                ptx.gemv_q4_k_swiglu_q8_1_mt(
+                ptx.gemv_q4_k_swiglu_q8_1_m1(
                     layer.ffn_gate.as_device_ptr(),
                     layer.ffn_up.as_device_ptr(),
                     d_df_conv_q8,
                     if need_df_f32 { d_df_ffn_mid_f32 } else { 0 },
                     d_df_ffn_mid_q8,
-                    block_size,
                     ff,
                     d,
                     s,
