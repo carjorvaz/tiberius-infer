@@ -7,10 +7,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 use ti_dsv41::runtime::Dsv41PhaseTelemetry;
 use ti_format::json::parse_json;
+use ti_format::ortho_proj::{composite_adapter_cache_key, OrthoProjMode};
 use ti_hy4::gpu_runtime::Hy4PhaseTelemetry;
 use ti_kv::SeqKvState;
 use ti_sched::{MockModelRunner, ModelRunner, Priority, RunnerStepMetrics, SamplingParams, SchedulerConfig};
-use ti_server::http::{bind_and_run_background, bind_and_run_background_with_limit, build_think_guard, handle_http_stream, is_fatal_cuda_error, is_unrecoverable_step_error, parse_effort_openai, EngineHandle, ServerConfig, SubmitError, MAX_CONSECUTIVE_STEP_ERRORS, THINK_WRAP_PROMPT_TEXT};
+use ti_server::http::{bind_and_run_background, bind_and_run_background_with_limit, build_think_guard, handle_http_stream, is_fatal_cuda_error, is_unrecoverable_step_error, parse_decensor_strength, parse_effort_openai, resolve_adapter_request, EngineHandle, ServerConfig, ServerLoraConfig, ServerOrthoProjConfig, SubmitError, DECENSOR_STRENGTH_MAX, DECENSOR_STRENGTH_MIN, MAX_CONSECUTIVE_STEP_ERRORS, THINK_WRAP_PROMPT_TEXT};
 use ti_server::telemetry::{append_prometheus_roofline, sanitize_ratio, AtomicPhaseTelemetry, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData};
 use ti_server::tokenizer::{build_qwen35_segments, build_qwen4_segments, format_dsv41_prompt, format_hy4_prompt, format_qwen35_prompt, format_qwen4_prompt, meet_held_prefix, parse_json_object_ordered_raw, parse_qwen_completion, parse_qwen_completion_with_tools, pin_billing_stamp, reorder_tool_messages, splice_held_prefix, split_qwen35_regex, ChatDialect, ChatMessage, Hy4Tokenizer, PreTokenizerKind, PromptEncoder, ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolOrderStabilizer, ToolSpec, DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN, DSV41_THINK_CLOSE, DSV41_THINK_OPEN, HY4_EOS_ID, HY4_THINK_CLOSE_ID, HY4_THINK_OPEN_ID, QWEN_ENDOFTEXT, QWEN_ENDOFTEXT_ID, QWEN_IM_END, QWEN_IM_END_ID, QWEN_IM_START, QWEN_IM_START_ID, QWEN_THINK_CLOSE, QWEN_THINK_CLOSE_ID, QWEN_THINK_OPEN, QWEN_THINK_OPEN_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_CLOSE_ID, QWEN_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN_ID, QWEN_TOOL_RESP_CLOSE, QWEN_TOOL_RESP_CLOSE_ID, QWEN_TOOL_RESP_OPEN, QWEN_TOOL_RESP_OPEN_ID, QWEN_VOCAB_SIZE, TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALLS_CLOSE, TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN};
 use crate::harness::{check_invariant, SimFailure, SimRng};
@@ -256,6 +257,104 @@ impl PhaseMetricsSnapshot for FailingStepRunner {
     }
 }
 
+struct RecordingAdapterRunner {
+    inner: MockModelRunner,
+    alloc_keys: Arc<Mutex<Vec<u64>>>,
+    batch_scales: Arc<Mutex<Vec<(f32, f32)>>>,
+}
+
+impl ModelRunner for RecordingAdapterRunner {
+    fn on_worker_start(&mut self) -> Result<(), String> {
+        self.inner.on_worker_start()
+    }
+
+    fn kv_window(&self) -> usize {
+        self.inner.kv_window()
+    }
+
+    fn take_step_metrics(&mut self) -> RunnerStepMetrics {
+        self.inner.take_step_metrics()
+    }
+
+    fn flush_profile(&self) {
+        self.inner.flush_profile();
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        self.alloc_keys.lock().unwrap_or_else(|e| e.into_inner()).push(0);
+        self.inner.allocate_seq(prompt_tokens)
+    }
+
+    fn allocate_seq_with_adapter(
+        &mut self,
+        prompt_tokens: &[i32],
+        adapter_key: u64,
+    ) -> Result<SeqKvState, String> {
+        self.alloc_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(adapter_key);
+        self.inner.allocate_seq_with_adapter(prompt_tokens, adapter_key)
+    }
+
+    fn set_batch_lora_scales(&mut self, row_lora_scales: &[f32]) {
+        self.inner.set_batch_lora_scales(row_lora_scales);
+    }
+
+    fn set_batch_proj_scales(&mut self, row_proj_scales: &[f32]) {
+        self.inner.set_batch_proj_scales(row_proj_scales);
+    }
+
+    fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        self.inner.reserve_positions(seq, add_tokens)
+    }
+
+    fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.inner.commit_prefix(seq, full_tokens);
+    }
+
+    fn free_seq(&mut self, seq: SeqKvState) {
+        self.inner.free_seq(seq);
+    }
+
+    fn step_batch(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let ls = self.inner.last_batch_lora_scales.first().copied().unwrap_or(0.0);
+        let ps = self.inner.last_batch_proj_scales.first().copied().unwrap_or(0.0);
+        self.batch_scales
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((ls, ps));
+        self.inner
+            .step_batch(tokens, positions, tok_histories, seq_states, phys_slots, logit_rows)
+    }
+}
+
+impl PhaseMetricsSnapshot for RecordingAdapterRunner {
+    fn engine_kind(&self) -> EngineKind {
+        EngineKind::Mock
+    }
+
+    fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {
+        PhaseTelemetryData::default()
+    }
+}
+
 pub(super) fn run_atomic_phase_telemetry_and_prometheus_dst(
     seed: u64,
     run_const: bool,
@@ -324,6 +423,8 @@ pub(super) fn run_atomic_phase_telemetry_and_prometheus_dst(
         decode_tokens: rng.range_usize(1, 512) as u64,
         steps: rng.range_usize(1, 256) as u64,
         gpu_trunk_us: rng.range_usize(10, 500_000) as u64,
+        prefill_gpu_trunk_us: rng.range_usize(5, 300_000) as u64,
+        decode_gpu_trunk_us: rng.range_usize(5, 200_000) as u64,
         cpu_moe_us: rng.range_usize(10, 500_000) as u64,
         pcie_dma_us: rng.range_usize(10, 200_000) as u64,
         kv_attn_us: rng.range_usize(10, 400_000) as u64,
@@ -563,6 +664,8 @@ pub(super) fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, 
             decode_tokens: 4,
             steps: 2,
             gpu_trunk_us: 1200,
+            prefill_gpu_trunk_us: 800,
+            decode_gpu_trunk_us: 400,
             cpu_moe_us: 800,
             pcie_dma_us: 300,
             kv_attn_us: 400,
@@ -961,6 +1064,8 @@ pub(super) fn run_server_saturation_and_roofline_metrics_dst(seed: u64) -> Resul
         decode_tokens: 96,
         steps: 24,
         gpu_trunk_us: 22_000 + rng.range_usize(1, 5000) as u64,
+        prefill_gpu_trunk_us: 14_000,
+        decode_gpu_trunk_us: 8_000,
         cpu_moe_us: 18_000 + rng.range_usize(1, 5000) as u64,
         pcie_dma_us: 4_000 + rng.range_usize(1, 1000) as u64,
         kv_attn_us: 9_000 + rng.range_usize(1, 2000) as u64,
@@ -4100,6 +4205,193 @@ pub(super) fn run_wave14_token_id_tools_respell_reorder_and_http_dst(
     stop_e.store(true, Ordering::SeqCst);
     let _ = handle_e.join();
     checks += err_http_res?;
+
+    let lora_h = 0xAA11_2233_4455_6677u64;
+    let proj_h = 0xBB88_99AA_BBCC_DDEEu64;
+    let lora_cfg = ServerLoraConfig {
+        alias: "dsv41-w8-uncensored".to_string(),
+        adapter_hash: lora_h,
+        default_scale: 1.0,
+    };
+    let proj_cfg = ServerOrthoProjConfig {
+        alias: "dsv41-w8-decensored".to_string(),
+        combo_alias: None,
+        proj_hash: proj_h,
+        default_strength: 1.0,
+        mode: OrthoProjMode::HalfSpace,
+    };
+    let k_lora = composite_adapter_cache_key(lora_h, 1.0, 0, 0.0, OrthoProjMode::HalfSpace);
+    let k_proj = composite_adapter_cache_key(0, 0.0, proj_h, 1.0, OrthoProjMode::HalfSpace);
+    let k_combo = composite_adapter_cache_key(lora_h, 1.0, proj_h, 1.0, OrthoProjMode::HalfSpace);
+    let k_anth = composite_adapter_cache_key(lora_h, 0.5, proj_h, 1.25, OrthoProjMode::HalfSpace);
+
+    let ds_json_ok = DECENSOR_STRENGTH_MIN == 0.0
+        && DECENSOR_STRENGTH_MAX == 2.0
+        && parse_json(br#"{"model":"x"}"#, false).ok().and_then(|v| parse_decensor_strength(&v).ok()) == Some(None)
+        && parse_json(br#"{"decensor_strength":null}"#, false).ok().and_then(|v| parse_decensor_strength(&v).ok()) == Some(None)
+        && parse_json(br#"{"decensor_strength":1.25}"#, false).ok().and_then(|v| parse_decensor_strength(&v).ok()) == Some(Some(1.25))
+        && parse_json(br#"{"decensor_strength":-0.1}"#, false).ok().is_some_and(|v| parse_decensor_strength(&v).is_err())
+        && parse_json(br#"{"decensor_strength":2.1}"#, false).ok().is_some_and(|v| parse_decensor_strength(&v).is_err())
+        && parse_json(br#"{"decensor_strength":"1.0"}"#, false).ok().is_some_and(|v| parse_decensor_strength(&v).is_err());
+    let res_base = resolve_adapter_request("dsv41-w8", Some(&lora_cfg), Some(&proj_cfg), Some("dsv41-w8"), None, None);
+    let res_lora = resolve_adapter_request("dsv41-w8", Some(&lora_cfg), Some(&proj_cfg), Some("dsv41-w8-uncensored"), None, None);
+    let res_proj = resolve_adapter_request("dsv41-w8", Some(&lora_cfg), Some(&proj_cfg), Some("dsv41-w8-decensored"), None, None);
+    let res_combo = resolve_adapter_request("dsv41-w8", Some(&lora_cfg), Some(&proj_cfg), Some("dsv41-w8-uncensored-decensored"), None, None);
+    let res_combo_override = resolve_adapter_request("dsv41-w8", Some(&lora_cfg), Some(&proj_cfg), Some("dsv41-w8-uncensored-decensored"), None, Some(0.0));
+    let res_unloaded_proj = resolve_adapter_request("dsv41-w8", Some(&lora_cfg), None, Some("dsv41-w8"), None, Some(1.0));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        34,
+        ds_json_ok
+            && res_base.as_ref().is_ok_and(|(_, a)| a.adapter_key == 0 && a.lora_scale == 0.0 && a.proj_scale == 0.0)
+            && res_lora.as_ref().is_ok_and(|(_, a)| a.adapter_key == k_lora && a.lora_scale == 1.0 && a.proj_scale == 0.0)
+            && res_proj.as_ref().is_ok_and(|(_, a)| a.adapter_key == k_proj && a.lora_scale == 0.0 && a.proj_scale == 1.0)
+            && res_combo.as_ref().is_ok_and(|(_, a)| a.adapter_key == k_combo && a.lora_scale == 1.0 && a.proj_scale == 1.0)
+            && res_combo_override.as_ref().is_ok_and(|(_, a)| a.adapter_key == k_lora && a.lora_scale == 1.0 && a.proj_scale == 0.0)
+            && res_unloaded_proj.is_err(),
+        "parse_decensor_strength and resolve_adapter_request resolve all 4 modes, explicit overrides, and unloaded-basis errors",
+        || format!("ds_json_ok={ds_json_ok} combo={res_combo:?} ov={res_combo_override:?}"),
+    )?;
+    checks += 1;
+
+    let a4_tok = Hy4Tokenizer::mock_qwen_tokenizer(ChatDialect::Qwen35);
+    let a4_reply = vec![QWEN_THINK_CLOSE_ID, b'o' as i32, b'k' as i32];
+    let a4_keys = Arc::new(Mutex::new(Vec::new()));
+    let a4_scales = Arc::new(Mutex::new(Vec::new()));
+    let a4_runner = RecordingAdapterRunner {
+        inner: MockModelRunner::new(a4_tok.vocab_size(), a4_reply, QWEN_IM_END_ID),
+        alloc_keys: Arc::clone(&a4_keys),
+        batch_scales: Arc::clone(&a4_scales),
+    };
+    let engine_a4 = EngineHandle::try_spawn_with_adapters(
+        a4_runner,
+        SchedulerConfig::default(),
+        a4_tok,
+        ServerConfig {
+            model_id: "dsv41-w8".to_string(),
+            max_context: 32768,
+            vram_experts_loaded: 0,
+            total_vram_bytes: 0,
+        },
+        0.0,
+        Some(lora_cfg),
+        Some(proj_cfg),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 35, "spawn 4-mode adapter engine", e))?;
+    let stop_a4 = Arc::new(AtomicBool::new(false));
+    let (addr_a4, handle_a4) =
+        bind_and_run_background("127.0.0.1:0", engine_a4, Arc::clone(&stop_a4))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 35, "bind 4-mode server", e))?;
+    let a4_http_res = (|| -> Result<u64, SimFailure> {
+        let req_models = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let resp_models = http_send_raw(addr_a4, req_models.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 36, "GET /v1/models", e))?;
+        let models_ok = resp_models.starts_with("HTTP/1.1 200 OK")
+            && resp_models.contains("\"dsv41-w8\"")
+            && resp_models.contains("\"dsv41-w8-uncensored\"")
+            && resp_models.contains("\"dsv41-w8-decensored\"")
+            && resp_models.contains("\"dsv41-w8-uncensored-decensored\"");
+
+        let cases: [(&str, &str, u64, f32, f32, bool); 5] = [
+            (
+                "/v1/chat/completions",
+                r#"{"model":"dsv41-w8","stream":false,"max_tokens":4,"messages":[{"role":"user","content":"a"}]}"#,
+                0,
+                0.0,
+                0.0,
+                false,
+            ),
+            (
+                "/v1/chat/completions",
+                r#"{"model":"dsv41-w8-uncensored","stream":false,"max_tokens":4,"messages":[{"role":"user","content":"b"}]}"#,
+                k_lora,
+                1.0,
+                0.0,
+                false,
+            ),
+            (
+                "/v1/chat/completions",
+                r#"{"model":"dsv41-w8-decensored","stream":true,"max_tokens":4,"messages":[{"role":"user","content":"c"}]}"#,
+                k_proj,
+                0.0,
+                1.0,
+                true,
+            ),
+            (
+                "/v1/chat/completions",
+                r#"{"model":"dsv41-w8-uncensored-decensored","stream":false,"max_tokens":4,"messages":[{"role":"user","content":"d"}]}"#,
+                k_combo,
+                1.0,
+                1.0,
+                false,
+            ),
+            (
+                "/v1/messages",
+                r#"{"model":"dsv41-w8","stream":false,"max_tokens":4,"lora_scale":0.5,"decensor_strength":1.25,"messages":[{"role":"user","content":"e"}]}"#,
+                k_anth,
+                0.5,
+                1.25,
+                false,
+            ),
+        ];
+        for (ci, &(path, body, exp_key, exp_ls, exp_ps, is_sse)) in cases.iter().enumerate() {
+            a4_keys.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            a4_scales.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let resp = http_send_raw(addr_a4, req.as_bytes(), false)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 37 + ci as u64, "4-mode http", e))?;
+            let got_key = a4_keys.lock().unwrap_or_else(|e| e.into_inner()).first().copied();
+            let got_sc = a4_scales.lock().unwrap_or_else(|e| e.into_inner()).first().copied();
+            let sse_ok = !is_sse || resp.contains("data: [DONE]");
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                37 + ci as u64,
+                resp.starts_with("HTTP/1.1 200 OK")
+                    && sse_ok
+                    && got_key == Some(exp_key)
+                    && got_sc == Some((exp_ls, exp_ps)),
+                "4-mode HTTP/SSE request routes exact composite adapter_key, lora_scale, and proj_scale to ModelRunner",
+                || format!("ci={ci} key={got_key:?}/{exp_key:#x} sc={got_sc:?}/({exp_ls},{exp_ps}) status={}", resp.lines().next().unwrap_or("")),
+            )?;
+        }
+
+        let bad_oai = r#"{"model":"dsv41-w8","decensor_strength":3.5,"messages":[{"role":"user","content":"x"}]}"#;
+        let bad_oai_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_oai}",
+            bad_oai.len()
+        );
+        let bad_oai_resp = http_send_raw(addr_a4, bad_oai_req.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 43, "bad oai decensor_strength", e))?;
+        let bad_anth = r#"{"model":"dsv41-w8","max_tokens":4,"decensor_strength":-0.5,"messages":[{"role":"user","content":"x"}]}"#;
+        let bad_anth_req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_anth}",
+            bad_anth.len()
+        );
+        let bad_anth_resp = http_send_raw(addr_a4, bad_anth_req.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 44, "bad anth decensor_strength", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            45,
+            models_ok
+                && bad_oai_resp.starts_with("HTTP/1.1 400 Bad Request")
+                && bad_anth_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "/v1/models lists all 4 adapter aliases and OpenAI/Anthropic reject out-of-range decensor_strength with HTTP 400",
+            || format!("models_ok={models_ok} oai={} anth={}", bad_oai_resp.lines().next().unwrap_or(""), bad_anth_resp.lines().next().unwrap_or("")),
+        )?;
+        Ok(6)
+    })();
+    stop_a4.store(true, Ordering::SeqCst);
+    let _ = handle_a4.join();
+    checks += a4_http_res?;
 
     Ok(checks)
 }

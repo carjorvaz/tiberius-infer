@@ -39,6 +39,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut first_wave_a3_compact_hash: Option<(u64, u64)> = None;
     let mut first_wave_a7_shortlist_hash: Option<(u64, u64)> = None;
     let mut first_wave_a7_arena_hash: Option<(u64, u64)> = None;
+    let mut first_wave_a8_squeeze_hash: Option<(u64, u64)> = None;
 
     let heavy_len = cfg.heavy_seeds().len();
     let ticks = cfg.ticks;
@@ -132,6 +133,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (a7a_checks, a7a_hash) =
             r4_budget_engram::run_dsv41_wave_a7_arena_excl_thermal_cache_prior_dst(seed, ticks)?;
         checks += a7a_checks;
+        let (a8_checks, a8_hash) = r4_budget_engram::run_dsv41_wave_a8_speed_squeeze_dst(seed)?;
+        checks += a8_checks;
         Ok((
             seed,
             checks,
@@ -157,6 +160,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
                 a3c_hash,
                 a7s_hash,
                 a7a_hash,
+                a8_hash,
             ],
         ))
     })?;
@@ -184,6 +188,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             first_wave_a3_compact_hash = Some((seed, hashes[17]));
             first_wave_a7_shortlist_hash = Some((seed, hashes[18]));
             first_wave_a7_arena_hash = Some((seed, hashes[19]));
+            first_wave_a8_squeeze_hash = Some((seed, hashes[20]));
         }
         if let Some(r) = cv_rng {
             cv_io_jobs.push((seed, r));
@@ -524,6 +529,19 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             cfg.ticks,
             replay_hash == exp_hash,
             "identical seed produces bit-identical Wave A7 ARENA_EXCL, thermal, and CachePrior trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_wave_a8_squeeze_hash {
+        let (_, replay_hash) = r4_budget_engram::run_dsv41_wave_a8_speed_squeeze_dst(seed)?;
+        check_invariant(
+            SUITE,
+            "wave_a8_speed_squeeze_deterministic_replay",
+            seed,
+            0,
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave A8 speed squeeze trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

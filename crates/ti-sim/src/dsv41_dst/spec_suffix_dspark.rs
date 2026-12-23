@@ -774,6 +774,8 @@ pub(super) fn run_dsv41_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure
             decode_tokens: p(),
             steps: p(),
             gpu_trunk_us: p(),
+            prefill_gpu_trunk_us: p(),
+            decode_gpu_trunk_us: p(),
             cpu_moe_us: p(),
             pcie_dma_us: p(),
             kv_attn_us: p(),
@@ -819,6 +821,10 @@ pub(super) fn run_dsv41_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure
             a.total_us() == exp_tot_a
                 && ab == ba
                 && ab.gpu_trunk_us == a.gpu_trunk_us.saturating_add(b.gpu_trunk_us)
+                && ab.prefill_gpu_trunk_us
+                    == a.prefill_gpu_trunk_us.saturating_add(b.prefill_gpu_trunk_us)
+                && ab.decode_gpu_trunk_us
+                    == a.decode_gpu_trunk_us.saturating_add(b.decode_gpu_trunk_us)
                 && ab.cpu_moe_us == a.cpu_moe_us.saturating_add(b.cpu_moe_us)
                 && ab.pcie_dma_us == a.pcie_dma_us.saturating_add(b.pcie_dma_us)
                 && ab.kv_attn_us == a.kv_attn_us.saturating_add(b.kv_attn_us)
@@ -879,6 +885,8 @@ pub(super) fn run_dsv41_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure
             decode_tokens: rng.next_u64() & mask,
             steps: rng.next_u64() & mask,
             gpu_trunk_us: rng.next_u64() & mask,
+            prefill_gpu_trunk_us: rng.next_u64() & mask,
+            decode_gpu_trunk_us: rng.next_u64() & mask,
             cpu_moe_us: rng.next_u64() & mask,
             pcie_dma_us: rng.next_u64() & mask,
             kv_attn_us: rng.next_u64() & mask,
@@ -902,6 +910,8 @@ pub(super) fn run_dsv41_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure
             decode_tokens: rng.next_u64() & mask,
             steps: rng.next_u64() & mask,
             gpu_trunk_us: rng.next_u64() & mask,
+            prefill_gpu_trunk_us: rng.next_u64() & mask,
+            decode_gpu_trunk_us: rng.next_u64() & mask,
             cpu_moe_us: rng.next_u64() & mask,
             pcie_dma_us: rng.next_u64() & mask,
             kv_attn_us: rng.next_u64() & mask,

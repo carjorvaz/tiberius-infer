@@ -11,7 +11,8 @@ use ti_cpu::{
 };
 use ti_dsv41::config::Dsv41RuntimeConfig;
 use ti_dsv41::cpu_iq::repack_r4::{
-    build_r4_prewarm_vram_mask, effective_arena_excl, should_use_inclusive_r4_prewarm_with_excl,
+    build_r4_prewarm_vram_mask, dspark_r4_block_bytes, effective_arena_excl,
+    estimate_dspark_r4_reserve_mib_from_shapes, should_use_inclusive_r4_prewarm_with_excl,
     AlignedR4Buf,
 };
 use ti_dsv41::cpu_iq::{
@@ -19,7 +20,10 @@ use ti_dsv41::cpu_iq::{
     matmul_r4_scalar_ext,
 };
 use ti_dsv41::dspark::{repack_bf16_to_f16_into, PrunedDraftVocab};
-use ti_dsv41::moe::{choose_dax_down_stripe_count, dax_down_stripe_range};
+use ti_dsv41::moe::{
+    choose_dax_down_stripe_count, choose_stage1_schedule, dax_down_stripe_range, Stage1Schedule,
+};
+use ti_dsv41::vcache::effective_r4_pin_cap_bytes;
 use ti_dsv41::quants::{
     dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
     dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar,
@@ -31,9 +35,18 @@ use ti_dsv41::runtime::{
     rerank_dsv41_cache_prior_into, split_cpu_moe_waves, DSV41_THERMAL_PACE_ACTIVE_TEMP_C,
     DSV41_THERMAL_PACE_HARD_TEMP_C, DSV41_THERMAL_PACE_MIN_BW_MB_S,
 };
-use ti_server::http::{is_unrecoverable_step_error, MAX_CONSECUTIVE_STEP_ERRORS};
+use ti_server::http::{
+    is_unrecoverable_step_error, parse_decensor_strength, resolve_adapter_request,
+    ServerLoraConfig, ServerOrthoProjConfig, MAX_CONSECUTIVE_STEP_ERRORS,
+};
 use ti_format::gguf::GgmlType;
+use ti_format::json::parse_json;
 use ti_format::lora::{adapter_cache_key, validate_lora_scale, LoraAdapter};
+use ti_format::ortho_proj::{
+    apply_ortho_proj_layer_f32, apply_ortho_proj_layer_f64, build_ortho_proj_basis_f64,
+    composite_adapter_cache_key, serialize_ortho_proj_gguf, validate_proj_strength, OrthoProjBasis,
+    OrthoProjBuildConfig, OrthoProjMode,
+};
 use ti_kv::{KvDtype, PagedKvPool, RadixPrefixTree, KV_BLOCK_SIZE};
 use ti_format::safetensors::{
     classify_shard_dax_paths, parse_safetensors_header_bytes, parse_safetensors_index_json,
@@ -3492,6 +3505,86 @@ pub fn run_miri_lora_and_radix(seed: u64) -> Result<(u64, u64), SimFailure> {
     fold_digest(&mut digest, hit_toks as u64);
     checks += 1;
 
+    let d_op = 8usize;
+    let h_op = vec![
+        vec![2.0f32, 0.2, 1.5, 0.0, 0.1, -0.1, 0.0, 0.2],
+        vec![2.2f32, -0.1, 1.8, 0.1, -0.2, 0.0, 0.1, -0.1],
+        vec![1.9f32, 0.3, 1.4, -0.1, 0.2, 0.1, -0.1, 0.0],
+    ];
+    let b_op = vec![
+        vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![-1.0f32, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![0.5f32, -0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    ];
+    let mut hm_op = BTreeMap::new();
+    let mut bm_op = BTreeMap::new();
+    hm_op.insert(4usize, h_op);
+    bm_op.insert(4usize, b_op);
+    let op_cfg = OrthoProjBuildConfig {
+        max_rank: 2,
+        strip_harmless_pcs: 1,
+        mode: OrthoProjMode::HalfSpace,
+        default_strength: 1.0,
+        threshold_quantile: Some(0.95),
+    };
+    let op_basis = build_ortho_proj_basis_f64("deepseek41", d_op, &hm_op, &bm_op, None, &op_cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 96, "miri build_ortho_proj", e))?;
+    let op_bytes = serialize_ortho_proj_gguf(&op_basis)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 97, "miri serialize_ortho_proj", e))?;
+    let op_rt = OrthoProjBasis::from_bytes(&op_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 98, "miri ortho_proj from_bytes", e))?;
+    let op_lb = op_rt.layer(4).ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 99, "miri ortho_proj layer 4", "missing".to_string())
+    })?;
+    let mut op_x32 = vec![0.5f32; d_op * 2];
+    let mut op_x64 = vec![0.5f64; d_op * 2];
+    apply_ortho_proj_layer_f32(&mut op_x32, d_op, op_lb, 1.0, OrthoProjMode::HalfSpace)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 100, "miri apply_f32", e))?;
+    apply_ortho_proj_layer_f64(&mut op_x64, d_op, op_lb, 1.0, OrthoProjMode::HalfSpace)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 101, "miri apply_f64", e))?;
+    let lh = ds_adapter.adapter_hash_u64();
+    let ph = op_rt.proj_hash_u64();
+    let ck_proj = composite_adapter_cache_key(0, 0.0, ph, 1.0, OrthoProjMode::HalfSpace);
+    let ck_combo = composite_adapter_cache_key(lh, 1.0, ph, 1.0, OrthoProjMode::HalfSpace);
+    let lc = ServerLoraConfig {
+        alias: "m-uncensored".to_string(),
+        adapter_hash: lh,
+        default_scale: 1.0,
+    };
+    let pc = ServerOrthoProjConfig {
+        alias: "m-decensored".to_string(),
+        combo_alias: None,
+        proj_hash: ph,
+        default_strength: 1.0,
+        mode: OrthoProjMode::HalfSpace,
+    };
+    let ra_combo = resolve_adapter_request("m", Some(&lc), Some(&pc), Some("m-uncensored-decensored"), None, None);
+    let ds_parsed = parse_json(br#"{"decensor_strength":1.5}"#, false)
+        .ok()
+        .and_then(|v| parse_decensor_strength(&v).ok());
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        102,
+        op_rt == op_basis
+            && ph != 0
+            && ck_proj != 0
+            && ck_combo != 0
+            && ck_proj != ck_combo
+            && ck_proj != k1
+            && validate_proj_strength(1.5) == Ok(1.5)
+            && validate_proj_strength(2.5).is_err()
+            && ra_combo.as_ref().is_ok_and(|(_, a)| a.adapter_key == ck_combo && a.lora_scale == 1.0 && a.proj_scale == 1.0)
+            && ds_parsed == Some(Some(1.5))
+            && op_x32.iter().all(|v| v.is_finite())
+            && op_x64.iter().all(|v| v.is_finite()),
+        "Miri ortho_proj build/GGUF/apply, composite_adapter_cache_key, parse_decensor_strength, and resolve_adapter_request are UB-free",
+        || format!("ph={ph:#x} ck_proj={ck_proj:#x} ck_combo={ck_combo:#x} ra={ra_combo:?}"),
+    )?;
+    fold_digest(&mut digest, ph ^ ck_combo ^ (op_x32[0].to_bits() as u64));
+    checks += 1;
+
     Ok((checks, digest))
 }
 
@@ -4588,6 +4681,35 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
         };
     repack_bf16_to_f16_into(&[], &mut a7_f16_out);
     let a7_bf16_ok = a7_bf16_exact && a7_f16_out.is_empty();
+    let a8_hyst_cfg = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_VCACHE_HYSTERESIS").then(|| "1.50".to_string())
+    });
+    let a8_q8_dax_mib = estimate_dspark_r4_reserve_mib_from_shapes(
+        3,
+        384,
+        5_120,
+        2_048,
+        GgmlType::Q8_0,
+        GgmlType::Q8_0,
+        GgmlType::Q8_0,
+        3_200 * 1024 * 1024,
+        64 * 1024 * 1024,
+        true,
+        true,
+    );
+    let a8_track1_ok = choose_stage1_schedule(2_304, 1, 1, 1, 10) == Stage1Schedule::Sub64
+        && choose_stage1_schedule(2_304, 2, 1, 1, 10) == Stage1Schedule::Sub128
+        && choose_stage1_schedule(2_304, 3, 1, 1, 10) == Stage1Schedule::Direct256
+        && choose_stage1_schedule(2_304, 3, 4, 4, 12) == Stage1Schedule::Direct256
+        && effective_r4_pin_cap_bytes(64 << 30, Some(32u64 << 30)) == (32 << 30) - (512 << 20)
+        && effective_r4_pin_cap_bytes(64 << 30, Some(256u64 << 20)) == 0
+        && dspark_r4_block_bytes(GgmlType::IQ2_XXS) == Some(296)
+        && dspark_r4_block_bytes(GgmlType::Q2_K) == Some(336)
+        && dspark_r4_block_bytes(GgmlType::MXFP4) == Some(544)
+        && a8_q8_dax_mib == 576
+        && a8_hyst_cfg
+            .as_ref()
+            .is_ok_and(|c| (c.vcache_hysteresis - 1.5).abs() < 1e-6);
     let a7_ok = effective_arena_excl(true, true)
         && a7_eng_cfg.as_ref().is_ok_and(|c| {
             c.engram_gguf.as_deref() == Some(std::path::Path::new("/optane-pool/engram-q8.gguf"))
@@ -4605,6 +4727,7 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
         && is_unrecoverable_step_error("DSpark wo_a unsupported dtype BF16")
         && !is_unrecoverable_step_error("temporary retryable hiccup")
         && a7_bf16_ok
+        && a8_track1_ok
         && a7_ns == 4
         && a7_r0 == (0, 1_280)
         && a7_r3 == (3_840, 5_120)

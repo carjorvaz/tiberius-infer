@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
-use ti_cuda::{CudaBuffer, CudaContext, CudaPinnedBuffer, CudaStream};
+use ti_cuda::{CudaBuffer, CudaContext, CudaPinnedBuffer, CudaStream, OrthoProjPtx};
 use ti_format::gguf::GgmlType;
 
 use crate::config::{
@@ -350,11 +350,15 @@ pub struct MuseGpuScratch {
     pub d_topk_part_idx: CudaBuffer,
     pub d_inv_temps: CudaBuffer,
     pub d_ckpt_tmp: CudaBuffer,
+    pub d_proj_scales: CudaBuffer,
     pub h_head_out_pinned: CudaPinnedBuffer,
     pub h_step_in_pinned: CudaPinnedBuffer,
     pub h_full_logits_pinned: CudaPinnedBuffer,
+    pub h_proj_scales_pinned: CudaPinnedBuffer,
     pub last_inv_temps: [f32; MAX_LOGIT_ROWS],
     pub last_inv_temps_len: usize,
+    pub last_proj_scales: [f32; MAX_LOGIT_ROWS],
+    pub last_proj_scales_len: usize,
     pub d_taps: Option<CudaBuffer>,
     pub d_taps_q8: Option<CudaBuffer>,
     pub d_df_h: Option<CudaBuffer>,
@@ -520,9 +524,11 @@ impl MuseGpuScratch {
         let d_topk_part_idx = alloc_tracked(ctx, topk_part_elems * 4, vram_used, vram_cap)?;
         let d_inv_temps = alloc_tracked(ctx, MAX_LOGIT_ROWS * 4, vram_used, vram_cap)?;
         let d_ckpt_tmp = alloc_tracked(ctx, m * max_d_qd * 4, vram_used, vram_cap)?;
+        let d_proj_scales = alloc_tracked(ctx, m * 4, vram_used, vram_cap)?;
         let h_head_out_pinned = ctx.alloc_pinned_bytes(HEAD_OUT_TOTAL_BYTES)?;
         let h_step_in_pinned = ctx.alloc_pinned_bytes(STEP_IN_TOTAL_BYTES)?;
         let h_full_logits_pinned = ctx.alloc_pinned_bytes(vocab.saturating_mul(4).max(4))?;
+        let h_proj_scales_pinned = ctx.alloc_pinned_bytes(m * 4)?;
 
         let mut d_taps = None;
         let mut d_taps_q8 = None;
@@ -663,11 +669,15 @@ impl MuseGpuScratch {
             d_topk_part_idx,
             d_inv_temps,
             d_ckpt_tmp,
+            d_proj_scales,
             h_head_out_pinned,
             h_step_in_pinned,
             h_full_logits_pinned,
+            h_proj_scales_pinned,
             last_inv_temps: [f32::NAN; MAX_LOGIT_ROWS],
             last_inv_temps_len: 0,
+            last_proj_scales: [f32::NAN; MAX_LOGIT_ROWS],
+            last_proj_scales_len: 0,
             d_taps,
             d_taps_q8,
             d_df_h,
@@ -807,6 +817,70 @@ impl MuseGpuScratch {
             stream,
         )
     }
+
+    pub fn upload_proj_scales_pinned(
+        &mut self,
+        row_proj_scales: &[f32],
+        offset: usize,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if m > PREFILL_CHUNK_MAX {
+            return Err(format!(
+                "upload_proj_scales_pinned m={m} exceeds PREFILL_CHUNK_MAX={PREFILL_CHUNK_MAX}"
+            ));
+        }
+        if m <= MAX_LOGIT_ROWS {
+            let mut stage = [0.0f32; MAX_LOGIT_ROWS];
+            for (i, dst) in stage.iter_mut().take(m).enumerate() {
+                *dst = if offset + i < row_proj_scales.len() {
+                    row_proj_scales[offset + i]
+                } else if row_proj_scales.len() == 1 {
+                    row_proj_scales[0]
+                } else {
+                    0.0
+                };
+            }
+            let unchanged = self.last_proj_scales_len >= m
+                && (0..m).all(|i| self.last_proj_scales[i].to_bits() == stage[i].to_bits());
+            if unchanged {
+                return Ok(());
+            }
+            let nbytes = m * 4;
+            let dst = &mut self.h_proj_scales_pinned.as_mut_slice()[..nbytes];
+            for (i, &v) in stage.iter().take(m).enumerate() {
+                dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                self.last_proj_scales[i] = v;
+            }
+            self.last_proj_scales_len = m;
+            return self.d_proj_scales.upload_at_async(
+                0,
+                &self.h_proj_scales_pinned.as_slice()[..nbytes],
+                stream,
+            );
+        }
+        self.last_proj_scales_len = 0;
+        let nbytes = m * 4;
+        let dst = &mut self.h_proj_scales_pinned.as_mut_slice()[..nbytes];
+        for i in 0..m {
+            let v = if offset + i < row_proj_scales.len() {
+                row_proj_scales[offset + i]
+            } else if row_proj_scales.len() == 1 {
+                row_proj_scales[0]
+            } else {
+                0.0
+            };
+            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        self.d_proj_scales.upload_at_async(
+            0,
+            &self.h_proj_scales_pinned.as_slice()[..nbytes],
+            stream,
+        )
+    }
 }
 
 #[inline]
@@ -858,6 +932,7 @@ fn kv_bucket_for_splits(swa_splits: usize, full_splits: usize) -> u16 {
 #[allow(clippy::too_many_arguments)]
 fn run_target_layers_on_stream(
     ptx: &MusePtx,
+    ortho_ptx: Option<&OrthoProjPtx>,
     weights: &MuseGpuWeights,
     kv_pool: &MuseGpuKvPool,
     scratch: &MuseGpuScratch,
@@ -1314,6 +1389,19 @@ fn run_target_layers_on_stream(
             cfg.post_norm_eps,
             stream,
         )?;
+        if let Some(op) = ortho_ptx {
+            if let Some(Some(proj_layer)) = weights.ortho_proj_layers.get(il) {
+                op.apply_layer_f32(
+                    scratch.d_h.as_device_ptr(),
+                    proj_layer,
+                    scratch.d_proj_scales.as_device_ptr(),
+                    m,
+                    1,
+                    weights.ortho_proj_mode.is_half_space(),
+                    stream,
+                )?;
+            }
+        }
     }
     let _ = kvd;
     Ok(())
@@ -1506,6 +1594,7 @@ fn download_f32_slice(
 #[allow(clippy::too_many_arguments)]
 fn run_target_layers_with_checkpoints(
     ptx: &MusePtx,
+    ortho_ptx: Option<&OrthoProjPtx>,
     weights: &MuseGpuWeights,
     kv_pool: &MuseGpuKvPool,
     scratch: &MuseGpuScratch,
@@ -1516,6 +1605,7 @@ fn run_target_layers_with_checkpoints(
     tap_layers: &[usize],
     stream: &CudaStream,
     checkpoints: &mut BTreeMap<String, Vec<f32>>,
+    mut extract_last_tok: Option<&mut Vec<Vec<f32>>>,
 ) -> Result<(), String> {
     let d = cfg.hidden_size;
     let qd = cfg.q_dim();
@@ -1533,10 +1623,12 @@ fn run_target_layers_with_checkpoints(
         cfg.rms_eps,
         stream,
     )?;
-    checkpoints.insert(
-        "embd_norm".to_string(),
-        download_f32_slice(&scratch.d_h, m * d, stream)?,
-    );
+    if extract_last_tok.is_none() {
+        checkpoints.insert(
+            "embd_norm".to_string(),
+            download_f32_slice(&scratch.d_h, m * d, stream)?,
+        );
+    }
 
     for (il, layer) in weights.layers.iter().enumerate() {
         if d_taps_ptr != 0 && n_taps > 0 {
@@ -1887,13 +1979,35 @@ fn run_target_layers_with_checkpoints(
             cfg.post_norm_eps,
             stream,
         )?;
-        if il == 0 {
+        if let Some(op) = ortho_ptx {
+            if let Some(Some(proj_layer)) = weights.ortho_proj_layers.get(il) {
+                op.apply_layer_f32(
+                    scratch.d_h.as_device_ptr(),
+                    proj_layer,
+                    scratch.d_proj_scales.as_device_ptr(),
+                    m,
+                    1,
+                    weights.ortho_proj_mode.is_half_space(),
+                    stream,
+                )?;
+            }
+        }
+        if let Some(ref mut out_res) = extract_last_tok {
+            let mut row = vec![0.0f32; d];
+            let byte_off = (m - 1).saturating_mul(d).saturating_mul(4);
+            scratch.d_h.download_at_async(byte_off, &mut row, stream)?;
+            stream.synchronize()?;
+            out_res.push(row);
+        }
+        if il == 0 && extract_last_tok.is_none() {
             checkpoints.insert(
                 "ffn_post_norm-0".to_string(),
                 download_f32_slice(&scratch.d_ckpt_tmp, m * d, stream)?,
             );
         }
-        if CHECKPOINT_L_OUT_LAYERS.contains(&il) || il + 1 == weights.layers.len() {
+        if extract_last_tok.is_none()
+            && (CHECKPOINT_L_OUT_LAYERS.contains(&il) || il + 1 == weights.layers.len())
+        {
             checkpoints.insert(
                 format!("l_out-{il}"),
                 download_f32_slice(&scratch.d_h, m * d, stream)?,
@@ -2753,6 +2867,57 @@ pub fn forward_batch_gpu(
     auto_inject_dflash2: bool,
     stream: &CudaStream,
 ) -> Result<MuseGpuBatchOutput, String> {
+    forward_batch_gpu_with_proj(
+        ptx,
+        None,
+        weights,
+        df_weights,
+        kv_pool,
+        scratch,
+        graphs,
+        cublas,
+        cfg,
+        mode,
+        tokens,
+        positions,
+        slot_ids,
+        logit_rows,
+        &[],
+        use_int8_tc,
+        prefer_f16_tc_prefill,
+        head_mode,
+        inv_temps,
+        record_checkpoints,
+        auto_inject_dflash2,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_gpu_with_proj(
+    ptx: &MusePtx,
+    ortho_ptx: Option<&OrthoProjPtx>,
+    weights: &MuseGpuWeights,
+    df_weights: Option<&DFlash2GpuWeights>,
+    kv_pool: &mut MuseGpuKvPool,
+    scratch: &mut MuseGpuScratch,
+    graphs: &mut MuseDecodeGraphs,
+    cublas: Option<&CublasHandle>,
+    cfg: &MuseConfig,
+    mode: MuseBatchMode,
+    tokens: &[i32],
+    positions: &[i32],
+    slot_ids: &[usize],
+    logit_rows: &[usize],
+    row_proj_scales: &[f32],
+    use_int8_tc: bool,
+    prefer_f16_tc_prefill: bool,
+    head_mode: MuseHeadMode,
+    inv_temps: &[f32],
+    record_checkpoints: bool,
+    auto_inject_dflash2: bool,
+    stream: &CudaStream,
+) -> Result<MuseGpuBatchOutput, String> {
     if tokens.is_empty() {
         return Ok(MuseGpuBatchOutput {
             logits: Vec::new(),
@@ -2775,6 +2940,8 @@ pub fn forward_batch_gpu(
     let t_total = Instant::now();
     let d = cfg.hidden_size;
     let vocab = cfg.vocab_size;
+    let has_proj = ortho_ptx.is_some() && weights.ortho_proj_active_layers > 0;
+    let eff_ortho_ptx = if has_proj { ortho_ptx } else { None };
     let tap_layers: &[usize] = df_weights
         .map(|dw| dw.cfg.target_layers.as_slice())
         .unwrap_or(&[]);
@@ -2828,6 +2995,9 @@ pub fn forward_batch_gpu(
                 }
 
                 scratch.d_pos.upload_async(chunk_pos, stream)?;
+                if has_proj {
+                    scratch.upload_proj_scales_pinned(row_proj_scales, chunk_start, chunk_len, stream)?;
+                }
                 match &weights.token_embd {
                     TokenEmbdStorage::Gpu {
                         buf,
@@ -2872,6 +3042,7 @@ pub fn forward_batch_gpu(
                 if record_checkpoints && chunk_start == 0 && chunk_end == total_m {
                     run_target_layers_with_checkpoints(
                         ptx,
+                        eff_ortho_ptx,
                         weights,
                         kv_pool,
                         scratch,
@@ -2882,10 +3053,12 @@ pub fn forward_batch_gpu(
                         tap_layers,
                         stream,
                         &mut checkpoints,
+                        None,
                     )?;
                 } else {
                     run_target_layers_on_stream(
                         ptx,
+                        eff_ortho_ptx,
                         weights,
                         kv_pool,
                         scratch,
@@ -3031,6 +3204,9 @@ pub fn forward_batch_gpu(
             if eff_head_mode == MuseHeadMode::CompactTopK64 && !logit_rows.is_empty() {
                 scratch.upload_inv_temps_pinned_if_changed(inv_temps, logit_rows.len(), stream)?;
             }
+            if has_proj {
+                scratch.upload_proj_scales_pinned(row_proj_scales, 0, m, stream)?;
+            }
             let gpu_embd = weights.token_embd.is_gpu();
             if gpu_embd {
                 if use_pinned_in {
@@ -3095,6 +3271,7 @@ pub fn forward_batch_gpu(
                     }
                     run_target_layers_on_stream(
                         ptx,
+                        eff_ortho_ptx,
                         weights,
                         kv_pool,
                         scratch,
@@ -3142,6 +3319,7 @@ pub fn forward_batch_gpu(
                 if record_checkpoints {
                     run_target_layers_with_checkpoints(
                         ptx,
+                        eff_ortho_ptx,
                         weights,
                         kv_pool,
                         scratch,
@@ -3152,10 +3330,12 @@ pub fn forward_batch_gpu(
                         tap_layers,
                         stream,
                         &mut checkpoints,
+                        None,
                     )?;
                 } else {
                     run_target_layers_on_stream(
                         ptx,
+                        eff_ortho_ptx,
                         weights,
                         kv_pool,
                         scratch,
@@ -3292,6 +3472,9 @@ pub fn forward_batch_gpu(
             if eff_head_mode == MuseHeadMode::CompactTopK64 && !logit_rows.is_empty() {
                 scratch.upload_inv_temps_pinned_if_changed(inv_temps, logit_rows.len(), stream)?;
             }
+            if has_proj {
+                scratch.upload_proj_scales_pinned(row_proj_scales, 0, m, stream)?;
+            }
             if weights.token_embd.is_gpu() {
                 if use_pinned_in {
                     scratch.upload_step_tok_ids_pinned(tokens, stream)?;
@@ -3353,6 +3536,7 @@ pub fn forward_batch_gpu(
                     }
                     run_target_layers_on_stream(
                         ptx,
+                        eff_ortho_ptx,
                         weights,
                         kv_pool,
                         scratch,
@@ -3399,6 +3583,7 @@ pub fn forward_batch_gpu(
                 }
                 run_target_layers_on_stream(
                     ptx,
+                    eff_ortho_ptx,
                     weights,
                     kv_pool,
                     scratch,
@@ -3516,4 +3701,138 @@ pub fn forward_batch_gpu(
             total_us,
         },
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_layer_residuals_gpu(
+    ptx: &MusePtx,
+    weights: &MuseGpuWeights,
+    kv_pool: &mut MuseGpuKvPool,
+    scratch: &mut MuseGpuScratch,
+    cublas: Option<&CublasHandle>,
+    cfg: &MuseConfig,
+    slot: usize,
+    tokens: &[i32],
+    use_int8_tc: bool,
+    prefer_f16_tc_prefill: bool,
+    stream: &CudaStream,
+) -> Result<Vec<Vec<f32>>, String> {
+    if tokens.is_empty() {
+        return Err("extract_layer_residuals_gpu requires non-empty tokens".to_string());
+    }
+    if slot >= kv_pool.max_slots {
+        return Err(format!("extract_layer_residuals_gpu invalid slot={slot}"));
+    }
+    kv_pool.clear_slot(slot);
+    let d = cfg.hidden_size;
+    let total_m = tokens.len();
+    let positions: Vec<i32> = (0..total_m).map(|i| i as i32).collect();
+    let safe_swa_chunk = if kv_pool.swa_ring_slots >= kv_pool.full_slots_per_seq {
+        PREFILL_CHUNK_MAX
+    } else {
+        kv_pool
+            .swa_ring_slots
+            .saturating_sub(kv_pool.swa_window)
+            .max(1)
+    };
+    let max_chunk = PREFILL_CHUNK_MAX.min(safe_swa_chunk);
+    let mut chunk_start = 0usize;
+    let mut out_residuals = Vec::with_capacity(cfg.n_layers);
+    let mut dummy_ckpts = BTreeMap::new();
+
+    while chunk_start < total_m {
+        let chunk_len = (total_m - chunk_start).min(max_chunk);
+        let chunk_end = chunk_start + chunk_len;
+        let chunk_toks = &tokens[chunk_start..chunk_end];
+        let chunk_pos = &positions[chunk_start..chunk_end];
+        for &p in chunk_pos {
+            if p < 0 || (p as usize) >= kv_pool.full_slots_per_seq {
+                return Err(format!(
+                    "extract_layer_residuals_gpu pos={p} exceeds GPU full KV capacity {}",
+                    kv_pool.full_slots_per_seq
+                ));
+            }
+        }
+        scratch.d_pos.upload_async(chunk_pos, stream)?;
+        match &weights.token_embd {
+            TokenEmbdStorage::Gpu {
+                buf,
+                embed_code,
+                vocab_size,
+                ..
+            } => {
+                scratch.d_tok_ids.upload_async(chunk_toks, stream)?;
+                ptx.embed_gather_f32(
+                    buf.as_device_ptr(),
+                    scratch.d_tok_ids.as_device_ptr(),
+                    scratch.d_h.as_device_ptr(),
+                    chunk_len,
+                    d,
+                    *vocab_size,
+                    *embed_code,
+                    stream,
+                )?;
+            }
+            TokenEmbdStorage::Host { .. } => {
+                let need = chunk_len * d;
+                weights
+                    .token_embd
+                    .lookup_host_into(chunk_toks, &mut scratch.h_embd_stage[..need])?;
+                scratch
+                    .d_h
+                    .upload_async(&scratch.h_embd_stage[..need], stream)?;
+            }
+        }
+        let gemm = MuseGemmCtx {
+            cublas,
+            d_x_f16: scratch.d_x_f16.as_device_ptr(),
+            d_w_f16: scratch.d_w_f16.as_device_ptr(),
+            w_f16_max_elems: scratch.w_f16_max_elems,
+            x_f16_max_elems: scratch.x_f16_max_elems,
+            use_int8_tc,
+            prefer_f16_tc_prefill,
+            allow_cublas: true,
+        };
+        if chunk_end == total_m {
+            run_target_layers_with_checkpoints(
+                ptx,
+                None,
+                weights,
+                kv_pool,
+                scratch,
+                cfg,
+                &gemm,
+                chunk_len,
+                slot,
+                &[],
+                stream,
+                &mut dummy_ckpts,
+                Some(&mut out_residuals),
+            )?;
+        } else {
+            run_target_layers_on_stream(
+                ptx,
+                None,
+                weights,
+                kv_pool,
+                scratch,
+                cfg,
+                &gemm,
+                chunk_len,
+                Some(slot),
+                1,
+                1,
+                &[],
+                stream,
+            )?;
+        }
+        if let Some(&lp) = chunk_pos.last() {
+            let nl = (lp as usize).saturating_add(1);
+            if nl > kv_pool.slot_lens[slot] {
+                kv_pool.slot_lens[slot] = nl;
+            }
+        }
+        chunk_start = chunk_end;
+    }
+    Ok(out_residuals)
 }

@@ -12,6 +12,7 @@ use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
 use ti_format::gguf::GgufModel;
 use ti_format::lora::validate_lora_scale;
+use ti_format::ortho_proj::{validate_proj_strength, OrthoProjBasis, OrthoProjMode};
 use ti_format::StrataFile;
 use ti_glm53::config::{Glm53KvQuant, Glm53RuntimeConfig, Glm53Track};
 use ti_glm53::gpu_runtime::spec_mtp::GLM53_MAX_MTP_K;
@@ -34,7 +35,7 @@ use ti_sched::{MockModelRunner, SchedulerConfig, DEFAULT_THINK_WRAP_FRAC};
 use ti_server::dsv41_runner::Dsv41ModelRunner;
 use ti_server::glm53_runner::Glm53ModelRunner;
 use ti_server::http::{
-    serve, EngineHandle, ServerConfig, ServerLoraConfig, MAX_ENGINE_QUEUE,
+    serve, EngineHandle, ServerConfig, ServerLoraConfig, ServerOrthoProjConfig, MAX_ENGINE_QUEUE,
 };
 use ti_server::inkling2_runner::Inkling2ModelRunner;
 use ti_server::muse_runner::MuseModelRunner;
@@ -109,6 +110,11 @@ fn print_help() {
            --lora-alias <NAME>         Served model alias enabling LoRA (default: <model-id>-uncensored)\n\
            --lora-default-scale <F32>  Default LoRA scale for --lora-alias requests (default: 1.0, range 0.0..=2.0)\n\
            --lora-include-experts      Attempt loading 3D routed-expert LoRA tensors (DeepSeek-V4.1; default: skip)\n\
+           --decensor-basis <PATH>     Optional live half-space ortho_proj GGUF basis (DeepSeek-V4.1 / NemoChonk / Muse)\n\
+           --decensor-alias <NAME>     Served model alias enabling --decensor-basis (default: <model-id>-decensored)\n\
+           --decensor-default-strength <F32>  Default decensor strength for --decensor-alias (default: 1.0, range 0.0..=2.0)\n\
+           --decensor-mode <half|full> Override ortho_proj mode (half_space|full_space; default: basis GGUF metadata)\n\
+           --combo-alias <NAME>        Served alias enabling LoRA + decensor together (default: <model-id>-uncensored-decensored)\n\
            --decode-pcie-auto          Auto-balance Qwen4/QFN decode miss PCIe vs CPU split (default: on)\n\
            --no-decode-pcie-auto       Disable Qwen4/QFN decode miss PCIe auto-balancing\n\
            --dsa-kv-host               Keep Hy4 DSA KV in Zone-B host-mapped UVA RAM (saves VRAM at >=256K)\n\
@@ -340,6 +346,11 @@ fn run() -> Result<(), (i32, String)> {
     let mut lora_alias: Option<String> = None;
     let mut lora_default_scale: f32 = 1.0;
     let mut lora_include_experts = false;
+    let mut decensor_basis_path: Option<PathBuf> = None;
+    let mut decensor_alias: Option<String> = None;
+    let mut decensor_default_strength: Option<f32> = None;
+    let mut decensor_mode_override: Option<OrthoProjMode> = None;
+    let mut combo_alias: Option<String> = None;
     let mut verify_tok: Option<String> = None;
 
     let mut i = 1usize;
@@ -687,6 +698,36 @@ fn run() -> Result<(), (i32, String)> {
             "--lora-include-experts" => {
                 lora_include_experts = true;
             }
+            "--decensor-basis" => {
+                decensor_basis_path = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--decensor-basis").map_err(|e| (2, e))?,
+                ));
+            }
+            "--decensor-alias" => {
+                let raw = req_arg(&args, &mut i, "--decensor-alias").map_err(|e| (2, e))?;
+                if raw.trim().is_empty() {
+                    return Err((2, "--decensor-alias must be non-empty".to_string()));
+                }
+                decensor_alias = Some(raw.to_string());
+            }
+            "--decensor-default-strength" => {
+                let raw = parse_finite_f32(&args, &mut i, "--decensor-default-strength")
+                    .map_err(|e| (2, e))?;
+                decensor_default_strength = Some(validate_proj_strength(raw).map_err(|e| (2, e))?);
+            }
+            "--decensor-mode" => {
+                let raw = req_arg(&args, &mut i, "--decensor-mode").map_err(|e| (2, e))?;
+                decensor_mode_override = Some(
+                    OrthoProjMode::from_str_mode(raw).map_err(|e| (2, format!("--decensor-mode: {e}")))?,
+                );
+            }
+            "--combo-alias" => {
+                let raw = req_arg(&args, &mut i, "--combo-alias").map_err(|e| (2, e))?;
+                if raw.trim().is_empty() {
+                    return Err((2, "--combo-alias must be non-empty".to_string()));
+                }
+                combo_alias = Some(raw.to_string());
+            }
             "--mock" => {
                 set_model_target(&mut model_target, ModelTarget::Mock)?;
             }
@@ -721,6 +762,24 @@ fn run() -> Result<(), (i32, String)> {
     }
     if lora_path.is_none() && lora_include_experts {
         return Err((2, "--lora-include-experts requires --lora <PATH>".to_string()));
+    }
+    if decensor_basis_path.is_none() && decensor_alias.is_some() {
+        return Err((2, "--decensor-alias requires --decensor-basis <PATH>".to_string()));
+    }
+    if decensor_basis_path.is_none() && decensor_mode_override.is_some() {
+        return Err((2, "--decensor-mode requires --decensor-basis <PATH>".to_string()));
+    }
+    if decensor_basis_path.is_none() && decensor_default_strength.is_some() {
+        return Err((
+            2,
+            "--decensor-default-strength requires --decensor-basis <PATH>".to_string(),
+        ));
+    }
+    if combo_alias.is_some() && (lora_path.is_none() || decensor_basis_path.is_none()) {
+        return Err((
+            2,
+            "--combo-alias requires both --lora <PATH> and --decensor-basis <PATH>".to_string(),
+        ));
     }
 
     if let Some(text) = verify_tok {
@@ -1057,6 +1116,27 @@ fn run() -> Result<(), (i32, String)> {
             }
         });
 
+    let loaded_decensor_basis = match &decensor_basis_path {
+        Some(dp) => {
+            if !matches!(
+                resolved_target,
+                ResolvedModelTarget::Dsv41Gguf(_)
+                    | ResolvedModelTarget::NemoChonkGguf(_)
+                    | ResolvedModelTarget::MuseGguf(_)
+            ) {
+                return Err((
+                    2,
+                    "--decensor-basis is supported only for DeepSeek-V4.1 (--gguf), NemoChonk (--nemochonk-gguf), and Muse (--muse-gguf)".to_string(),
+                ));
+            }
+            Some(
+                OrthoProjBasis::load_gguf(dp)
+                    .map_err(|e| (1, format!("load --decensor-basis {}: {e}", dp.display())))?,
+            )
+        }
+        None => None,
+    };
+
     let addr = format!("{host}:{port}");
     let listener =
         TcpListener::bind(&addr).map_err(|e| (1, format!("failed binding {addr}: {e}")))?;
@@ -1284,6 +1364,10 @@ fn run() -> Result<(), (i32, String)> {
             if layer_major_prefill {
                 rt.runtime_cfg.layer_major_prefill = true;
             }
+            if let Some(ref basis) = loaded_decensor_basis {
+                rt.attach_ortho_proj(basis, decensor_mode_override)
+                    .map_err(|e| (1, format!("Dsv41Runtime::attach_ortho_proj failed: {e}")))?;
+            }
             let tok = Hy4Tokenizer::from_gguf(&rt.model)
                 .map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
             let total_vram_bytes = rt.total_vram_bytes();
@@ -1316,6 +1400,25 @@ fn run() -> Result<(), (i32, String)> {
             } else {
                 None
             };
+            let proj_cfg = if rt.has_ortho_proj() {
+                let def_strength = decensor_default_strength.unwrap_or_else(|| {
+                    loaded_decensor_basis
+                        .as_ref()
+                        .map(|b| b.default_strength)
+                        .unwrap_or(1.0)
+                });
+                Some(build_server_proj_config(
+                    &model_id,
+                    lora_cfg.as_ref(),
+                    rt.ortho_proj_hash(),
+                    rt.ortho_proj_mode(),
+                    decensor_alias,
+                    combo_alias,
+                    def_strength,
+                )?)
+            } else {
+                None
+            };
             let lora_label = lora_cfg
                 .as_ref()
                 .map(|c| {
@@ -1328,11 +1431,25 @@ fn run() -> Result<(), (i32, String)> {
                     )
                 })
                 .unwrap_or_else(|| "off".to_string());
+            let decensor_label = proj_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (layers={}, mode={}, strength={:.2}, vram={:.2}MiB)",
+                        c.alias,
+                        rt.ortho_proj_active_layers(),
+                        c.mode.as_str(),
+                        c.default_strength,
+                        rt.ortho_proj_vram_bytes() as f64 / (1024.0 * 1024.0)
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
             eprintln!(
-                "[ti-server] loaded GGUF {} | model={} | lora={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | layer_major={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded GGUF {} | model={} | lora={} | decensor={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | layer_major={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 lora_label,
+                decensor_label,
                 total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 vram_experts_loaded,
                 gguf_slots,
@@ -1355,7 +1472,7 @@ fn run() -> Result<(), (i32, String)> {
             };
             let dsv41_max_ctx = rt.max_ctx;
             let runner = Dsv41ModelRunner::new(rt);
-            let engine = EngineHandle::try_spawn_with_lora(
+            let engine = EngineHandle::try_spawn_with_adapters(
                 runner,
                 sched_cfg,
                 tok,
@@ -1367,6 +1484,7 @@ fn run() -> Result<(), (i32, String)> {
                 },
                 think_wrap_frac,
                 lora_cfg,
+                proj_cfg,
             )
             .map_err(|e| (1, e))?;
             let res = serve(listener, engine, Arc::clone(&stop));
@@ -1606,6 +1724,12 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(rp) = record_expert_profile {
                 runner.set_record_profile_path(Some(rp));
             }
+            if let Some(ref basis) = loaded_decensor_basis {
+                runner
+                    .rt
+                    .attach_ortho_proj(basis, decensor_mode_override)
+                    .map_err(|e| (1, format!("NemoChonkRuntime::attach_ortho_proj failed: {e}")))?;
+            }
 
             let total_vram_bytes = runner.vram_used_bytes();
             let vram_experts_loaded = runner.vram_expert_count();
@@ -1638,6 +1762,25 @@ fn run() -> Result<(), (i32, String)> {
             } else {
                 None
             };
+            let proj_cfg = if runner.rt.has_ortho_proj() {
+                let def_strength = decensor_default_strength.unwrap_or_else(|| {
+                    loaded_decensor_basis
+                        .as_ref()
+                        .map(|b| b.default_strength)
+                        .unwrap_or(1.0)
+                });
+                Some(build_server_proj_config(
+                    &model_id,
+                    lora_cfg.as_ref(),
+                    runner.rt.ortho_proj_hash(),
+                    runner.rt.ortho_proj_mode(),
+                    decensor_alias,
+                    combo_alias,
+                    def_strength,
+                )?)
+            } else {
+                None
+            };
             let lora_label = lora_cfg
                 .as_ref()
                 .map(|c| {
@@ -1649,12 +1792,26 @@ fn run() -> Result<(), (i32, String)> {
                     )
                 })
                 .unwrap_or_else(|| "off".to_string());
+            let decensor_label = proj_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (layers={}, mode={}, strength={:.2}, vram={:.2}MiB)",
+                        c.alias,
+                        runner.rt.ortho_proj_active_layers(),
+                        c.mode.as_str(),
+                        c.default_strength,
+                        runner.rt.ortho_proj_vram_bytes() as f64 / (1024.0 * 1024.0)
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded NemoChonk {} | model={} | lora={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | trunk_quant={} | trunk_q8={} | graphs={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded NemoChonk {} | model={} | lora={} | decensor={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | trunk_quant={} | trunk_q8={} | graphs={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 lora_label,
+                decensor_label,
                 runner.rt.config().variant().as_str(),
                 tok.dialect,
                 tel.active_isa,
@@ -1684,7 +1841,7 @@ fn run() -> Result<(), (i32, String)> {
                 max_pending: MAX_ENGINE_QUEUE,
                 ..SchedulerConfig::default()
             };
-            let engine = EngineHandle::try_spawn_with_lora(
+            let engine = EngineHandle::try_spawn_with_adapters(
                 runner,
                 sched_cfg,
                 tok,
@@ -1696,6 +1853,7 @@ fn run() -> Result<(), (i32, String)> {
                 },
                 think_wrap_frac,
                 lora_cfg,
+                proj_cfg,
             )
             .map_err(|e| (1, e))?;
             let res = serve(listener, engine, Arc::clone(&stop));
@@ -1762,13 +1920,19 @@ fn run() -> Result<(), (i32, String)> {
                 .map_err(|e| (1, format!("load Muse GGUF tokenizer: {e}")))?;
             drop(gm);
 
-            let runner = if muse_cpu_fallback {
+            let mut runner = if muse_cpu_fallback {
                 MuseModelRunner::open_cpu_fallback(&gp, effective_dflash2.as_deref(), rt_cfg)
                     .map_err(|e| (1, format!("MuseModelRunner::open_cpu_fallback failed: {e}")))?
             } else {
                 MuseModelRunner::open(&gp, effective_dflash2.as_deref(), rt_cfg, cap_mib)
                     .map_err(|e| (1, format!("MuseModelRunner::open failed: {e}")))?
             };
+            if let Some(ref basis) = loaded_decensor_basis {
+                runner
+                    .rt
+                    .attach_ortho_proj(basis, decensor_mode_override)
+                    .map_err(|e| (1, format!("MuseRuntime::attach_ortho_proj failed: {e}")))?;
+            }
 
             let total_vram_bytes = runner.vram_used_bytes();
             let muse_max_ctx = runner.max_context();
@@ -1779,11 +1943,44 @@ fn run() -> Result<(), (i32, String)> {
             let muse_embd_gpu = runner.rt.is_token_embd_gpu();
             let chunk = prefill_chunk.unwrap_or(1024).max(16);
             let model_id = model_id_override.unwrap_or_else(|| "muse-glimmer-30b".to_string());
+            let proj_cfg = if runner.rt.has_ortho_proj() {
+                let def_strength = decensor_default_strength.unwrap_or_else(|| {
+                    loaded_decensor_basis
+                        .as_ref()
+                        .map(|b| b.default_strength)
+                        .unwrap_or(1.0)
+                });
+                Some(build_server_proj_config(
+                    &model_id,
+                    None,
+                    runner.rt.ortho_proj_hash(),
+                    runner.rt.ortho_proj_mode(),
+                    decensor_alias,
+                    combo_alias,
+                    def_strength,
+                )?)
+            } else {
+                None
+            };
+            let decensor_label = proj_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (layers={}, mode={}, strength={:.2}, vram={:.2}MiB)",
+                        c.alias,
+                        runner.rt.ortho_proj_active_layers(),
+                        c.mode.as_str(),
+                        c.default_strength,
+                        runner.rt.ortho_proj_vram_bytes() as f64 / (1024.0 * 1024.0)
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded Muse-Glimmer {} | model={} | dialect={:?} | gpu={} | embd_gpu={} | cublas={} | dflash2={} (n_max={}) | graphs={} | startup_ms={} | vram={:.2} GiB | slots={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded Muse-Glimmer {} | model={} | decensor={} | dialect={:?} | gpu={} | embd_gpu={} | cublas={} | dflash2={} (n_max={}) | graphs={} | startup_ms={} | vram={:.2} GiB | slots={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
+                decensor_label,
                 tok.dialect,
                 tel.gpu_active,
                 muse_embd_gpu,
@@ -1808,7 +2005,7 @@ fn run() -> Result<(), (i32, String)> {
                 max_pending: MAX_ENGINE_QUEUE,
                 ..SchedulerConfig::default()
             };
-            let engine = EngineHandle::try_spawn_with_think_wrap_frac(
+            let engine = EngineHandle::try_spawn_with_adapters(
                 runner,
                 sched_cfg,
                 tok,
@@ -1819,6 +2016,8 @@ fn run() -> Result<(), (i32, String)> {
                     total_vram_bytes,
                 },
                 think_wrap_frac,
+                None,
+                proj_cfg,
             )
             .map_err(|e| (1, e))?;
             let res = serve(listener, engine, Arc::clone(&stop));
@@ -2025,6 +2224,55 @@ fn run() -> Result<(), (i32, String)> {
             Ok(())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_server_proj_config(
+    model_id: &str,
+    lora_cfg: Option<&ServerLoraConfig>,
+    proj_hash: u64,
+    proj_mode: OrthoProjMode,
+    decensor_alias: Option<String>,
+    combo_alias: Option<String>,
+    default_strength: f32,
+) -> Result<ServerOrthoProjConfig, (i32, String)> {
+    let alias = decensor_alias.unwrap_or_else(|| format!("{model_id}-decensored"));
+    if alias == model_id {
+        return Err((
+            2,
+            format!("--decensor-alias '{alias}' must differ from base model id '{model_id}'"),
+        ));
+    }
+    if let Some(lc) = lora_cfg {
+        if alias == lc.alias {
+            return Err((
+                2,
+                format!(
+                    "--decensor-alias '{alias}' must differ from --lora-alias '{}'",
+                    lc.alias
+                ),
+            ));
+        }
+    }
+    let resolved_combo = if lora_cfg.is_some() {
+        let ca = combo_alias.unwrap_or_else(|| format!("{model_id}-uncensored-decensored"));
+        if ca == model_id || ca == alias || lora_cfg.is_some_and(|lc| ca == lc.alias) {
+            return Err((
+                2,
+                format!("--combo-alias '{ca}' must differ from base, lora, and decensor aliases"),
+            ));
+        }
+        Some(ca)
+    } else {
+        None
+    };
+    Ok(ServerOrthoProjConfig {
+        alias,
+        combo_alias: resolved_combo,
+        proj_hash,
+        default_strength,
+        mode: proj_mode,
+    })
 }
 
 fn main() {

@@ -14,6 +14,7 @@ use ti_cuda::cublas::CublasHandle;
 use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::GgufModel;
 use ti_format::lora::{validate_lora_scale, LoraAdapter};
+use ti_format::ortho_proj::{validate_proj_strength, OrthoProjBasis, OrthoProjMode};
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
 use ti_moe::dax_throttle::{
     DaxCachePriorConfig, DaxStepDecision, DaxThrottleConfig, DaxThrottleMode, DaxThrottleState,
@@ -43,9 +44,10 @@ use cuda_graphs::NemoChonkDecodeGraphs;
 pub use gpu_exec::{GpuBatchOutput, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use gpu_exec::{
     calibrate_mtp_routing_step_gpu, draft_mtp_greedy_gpu, draft_mtp_stochastic_gpu,
-    forward_batch_gpu, forward_batch_gpu_with_lora, forward_mtp_kv_catchup_batch_gpu,
-    forward_mtp_step_gpu, forward_token_gpu_with_lora, GpuBatchMode, GpuCpuMoeWork,
-    GpuMtpDraftShortlist, GpuScratch, GpuSlotPool, GpuSpecSnapshots, GpuStepTimings, GpuStepTrace,
+    extract_chunk_last_tok_residuals_gpu, forward_batch_gpu, forward_batch_gpu_with_adapters,
+    forward_mtp_kv_catchup_batch_gpu, forward_mtp_step_gpu, forward_token_gpu_with_adapters,
+    GpuBatchMode, GpuCpuMoeWork, GpuMtpDraftShortlist, GpuScratch, GpuSlotPool, GpuSpecSnapshots,
+    GpuStepTimings, GpuStepTrace,
 };
 use gpu_weights::{
     alloc_tracked, load_gpu_and_cpu_arena_from_gguf, upload_gpu_from_cpu_model, GpuModelWeights,
@@ -209,6 +211,10 @@ pub struct NemoChonkRuntime {
     slot_adapter_keys: Vec<u64>,
     slot_lora_scales: Vec<f32>,
     batch_lora_scales: Vec<f32>,
+    slot_proj_scales: Vec<f32>,
+    batch_proj_scales: Vec<f32>,
+    default_proj_scale: f32,
+    cpu_ortho_proj: Option<(OrthoProjBasis, OrthoProjMode)>,
     slot_mtp_gates: Vec<NemoChonkAdaptiveMtpGate>,
     pending_spec_slot: Option<usize>,
     last_spec_slot: Option<usize>,
@@ -1017,6 +1023,7 @@ impl NemoChonkRuntime {
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
         let slot_adapter_keys = vec![0u64; rt_cfg.max_slots];
         let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
+        let slot_proj_scales = vec![0.0f32; rt_cfg.max_slots];
         let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
         let graphs = NemoChonkDecodeGraphs::new(rt_cfg.use_cuda_graphs);
         let layer_major_prefill_enabled = rt_cfg.layer_major_prefill
@@ -1122,6 +1129,10 @@ impl NemoChonkRuntime {
             slot_adapter_keys,
             slot_lora_scales,
             batch_lora_scales: Vec::new(),
+            slot_proj_scales,
+            batch_proj_scales: Vec::new(),
+            default_proj_scale: 0.0,
+            cpu_ortho_proj: None,
             slot_mtp_gates,
             pending_spec_slot: None,
             last_spec_slot: None,
@@ -1218,6 +1229,7 @@ impl NemoChonkRuntime {
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
         let slot_adapter_keys = vec![0u64; rt_cfg.max_slots];
         let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
+        let slot_proj_scales = vec![0.0f32; rt_cfg.max_slots];
         let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
 
         let telemetry = NemoChonkTelemetry {
@@ -1252,6 +1264,10 @@ impl NemoChonkRuntime {
             slot_adapter_keys,
             slot_lora_scales,
             batch_lora_scales: Vec::new(),
+            slot_proj_scales,
+            batch_proj_scales: Vec::new(),
+            default_proj_scale: 0.0,
+            cpu_ortho_proj: None,
             slot_mtp_gates,
             pending_spec_slot: None,
             last_spec_slot: None,
@@ -1350,6 +1366,209 @@ impl NemoChonkRuntime {
     pub fn set_batch_lora_scales(&mut self, row_lora_scales: &[f32]) {
         self.batch_lora_scales.clear();
         self.batch_lora_scales.extend_from_slice(row_lora_scales);
+    }
+
+    #[inline]
+    pub fn has_ortho_proj(&self) -> bool {
+        self.ortho_proj_active_layers() > 0
+    }
+
+    #[inline]
+    pub fn ortho_proj_hash(&self) -> u64 {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.ortho_proj_hash,
+            RuntimeBackend::Cpu(_) => self
+                .cpu_ortho_proj
+                .as_ref()
+                .map_or(0, |(b, _)| b.proj_hash_u64()),
+        }
+    }
+
+    #[inline]
+    pub fn ortho_proj_mode(&self) -> OrthoProjMode {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.ortho_proj_mode,
+            RuntimeBackend::Cpu(_) => self
+                .cpu_ortho_proj
+                .as_ref()
+                .map_or(OrthoProjMode::HalfSpace, |(_, m)| *m),
+        }
+    }
+
+    #[inline]
+    pub fn ortho_proj_active_layers(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.ortho_proj_active_layers,
+            RuntimeBackend::Cpu(_) => self
+                .cpu_ortho_proj
+                .as_ref()
+                .map_or(0, |(b, _)| b.active_layer_count()),
+        }
+    }
+
+    #[inline]
+    pub fn ortho_proj_vram_bytes(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.ortho_proj_vram_bytes,
+            RuntimeBackend::Cpu(_) => 0,
+        }
+    }
+
+    pub fn attach_ortho_proj(
+        &mut self,
+        basis: &OrthoProjBasis,
+        mode_override: Option<OrthoProjMode>,
+    ) -> Result<(), String> {
+        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let prev_b = g.weights.ortho_proj_vram_bytes;
+                g.weights.attach_ortho_proj(
+                    &g.ctx,
+                    &g.stream,
+                    basis,
+                    mode_override,
+                    vram_cap_bytes,
+                )?;
+                g.graphs.invalidate(&g.stream)?;
+                g.prefix_cache.clear();
+                g.prefix_cache_bytes = 0;
+                g.vram_total_bytes = g
+                    .vram_total_bytes
+                    .saturating_sub(prev_b)
+                    .saturating_add(g.weights.ortho_proj_vram_bytes);
+                self.telemetry.vram_used_bytes = g.vram_total_bytes;
+                Ok(())
+            }
+            RuntimeBackend::Cpu(c) => {
+                if basis.hidden_dim != self.cfg.n_embd {
+                    return Err(format!(
+                        "NemoChonkRuntime::attach_ortho_proj hidden_dim {} != {}",
+                        basis.hidden_dim, self.cfg.n_embd
+                    ));
+                }
+                let mode = basis.effective_mode(mode_override);
+                self.cpu_ortho_proj = Some((basis.clone(), mode));
+                c.prefix_cache.clear();
+                c.prefix_cache_bytes = 0;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn clear_ortho_proj(&mut self) {
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let prev_b = g.weights.ortho_proj_vram_bytes;
+                g.weights.clear_ortho_proj();
+                let _ = g.graphs.invalidate(&g.stream);
+                g.prefix_cache.clear();
+                g.prefix_cache_bytes = 0;
+                g.vram_total_bytes = g.vram_total_bytes.saturating_sub(prev_b);
+                self.telemetry.vram_used_bytes = g.vram_total_bytes;
+            }
+            RuntimeBackend::Cpu(c) => {
+                self.cpu_ortho_proj = None;
+                c.prefix_cache.clear();
+                c.prefix_cache_bytes = 0;
+            }
+        }
+        self.default_proj_scale = 0.0;
+        self.batch_proj_scales.clear();
+        for s in &mut self.slot_proj_scales {
+            *s = 0.0;
+        }
+    }
+
+    pub fn set_default_proj_scale(&mut self, scale: f32) -> Result<(), String> {
+        let s = validate_proj_strength(scale)?;
+        if s != 0.0 && !self.has_ortho_proj() {
+            return Err("non-zero decensor_strength requested with no ortho_proj basis loaded".to_string());
+        }
+        self.default_proj_scale = s;
+        Ok(())
+    }
+
+    pub fn set_slot_proj_scale(&mut self, slot: usize, scale: f32) -> Result<(), String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!(
+                "set_slot_proj_scale slot {slot} >= max_slots {}",
+                self.rt_cfg.max_slots
+            ));
+        }
+        let s = validate_proj_strength(scale)?;
+        if s != 0.0 && !self.has_ortho_proj() {
+            return Err("non-zero decensor_strength requested with no ortho_proj basis loaded".to_string());
+        }
+        self.slot_proj_scales[slot] = s;
+        Ok(())
+    }
+
+    pub fn set_batch_proj_scales(&mut self, row_proj_scales: &[f32]) {
+        self.batch_proj_scales.clear();
+        self.batch_proj_scales.extend_from_slice(row_proj_scales);
+    }
+
+    #[inline]
+    fn effective_slot_proj_scale(&self, slot: usize) -> f32 {
+        let s = self.slot_proj_scales.get(slot).copied().unwrap_or(0.0);
+        if s != 0.0 {
+            s
+        } else {
+            self.default_proj_scale
+        }
+    }
+
+    pub fn extract_layer_residuals_f32(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>, String> {
+        if tokens.is_empty() {
+            return Err("extract_layer_residuals_f32 requires non-empty tokens".to_string());
+        }
+        let slot = 0usize;
+        self.reset_slot(slot)?;
+        let mut tok_u32 = Vec::with_capacity(tokens.len());
+        for &t in tokens {
+            tok_u32.push(
+                u32::try_from(t)
+                    .map_err(|_| format!("negative token id {t} in extract_layer_residuals_f32"))?,
+            );
+        }
+        let prec = self.cpu_precision();
+        let pool_ref = self.pool.as_ref();
+        let RuntimeBackend::Gpu(g) = &mut self.backend else {
+            return Err("NemoChonkRuntime::extract_layer_residuals_f32 requires CUDA GPU backend".to_string());
+        };
+        let n = tok_u32.len();
+        let mut off = 0usize;
+        let mut out = Vec::new();
+        while off < n {
+            let chunk_len = (n - off).min(PREFILL_CHUNK_MAX);
+            let is_last = off + chunk_len == n;
+            let res = extract_chunk_last_tok_residuals_gpu(
+                &g.ptx,
+                g.cublas.as_ref(),
+                &g.weights,
+                &g.token_embd,
+                g.arena.as_mut(),
+                g.dax_store.as_ref(),
+                &mut g.vcache,
+                &mut g.slot_pool,
+                &mut g.scratch,
+                &mut g.cpu_work,
+                &mut g.graphs,
+                pool_ref,
+                &tok_u32[off..off + chunk_len],
+                slot,
+                off,
+                prec,
+                is_last,
+                &g.stream,
+            )?;
+            if is_last {
+                out = res;
+            }
+            off += chunk_len;
+        }
+        Ok(out)
     }
 
     pub fn save_expert_profile(&self, path: &Path) -> Result<(), String> {
@@ -1754,11 +1973,18 @@ impl NemoChonkRuntime {
         } else {
             Vec::new()
         };
+        let slot_proj = self.effective_slot_proj_scale(slot);
+        let proj_scales = if slot_proj != 0.0 {
+            vec![slot_proj; n]
+        } else {
+            Vec::new()
+        };
         let mut logit_slots = vec![None; 1];
         self.run_gpu_single_seq_prefill_run(
             slot,
             tokens,
             &scales,
+            &proj_scales,
             0,
             0,
             &[n - 1],
@@ -1844,7 +2070,8 @@ impl NemoChonkRuntime {
         collect_checkpoints: bool,
     ) -> Result<GpuStepTrace, String> {
         let scale = self.slot_lora_scales.get(slot).copied().unwrap_or(0.0);
-        self.forward_token_with_trace_and_lora(slot, token_id, scale, collect_checkpoints)
+        let proj = self.effective_slot_proj_scale(slot);
+        self.forward_token_with_trace_and_adapters(slot, token_id, scale, proj, collect_checkpoints)
     }
 
     pub fn forward_token_with_trace_and_lora(
@@ -1852,6 +2079,24 @@ impl NemoChonkRuntime {
         slot: usize,
         token_id: u32,
         lora_scale: f32,
+        collect_checkpoints: bool,
+    ) -> Result<GpuStepTrace, String> {
+        let proj = self.effective_slot_proj_scale(slot);
+        self.forward_token_with_trace_and_adapters(
+            slot,
+            token_id,
+            lora_scale,
+            proj,
+            collect_checkpoints,
+        )
+    }
+
+    pub fn forward_token_with_trace_and_adapters(
+        &mut self,
+        slot: usize,
+        token_id: u32,
+        lora_scale: f32,
+        proj_scale: f32,
         collect_checkpoints: bool,
     ) -> Result<GpuStepTrace, String> {
         if slot >= self.rt_cfg.max_slots {
@@ -1863,7 +2108,7 @@ impl NemoChonkRuntime {
         let pool_ref = self.pool.as_ref();
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                let tr = forward_token_gpu_with_lora(
+                let tr = forward_token_gpu_with_adapters(
                     &g.ptx,
                     g.cublas.as_ref(),
                     &g.weights,
@@ -1880,6 +2125,7 @@ impl NemoChonkRuntime {
                     pool_ref,
                     token_id,
                     lora_scale,
+                    proj_scale,
                     prec,
                     max_swaps,
                     collect_checkpoints,
@@ -2610,6 +2856,7 @@ impl NemoChonkRuntime {
         self.reset_slot(slot)?;
         self.slot_adapter_keys[slot] = adapter_key;
         self.slot_lora_scales[slot] = 0.0;
+        self.slot_proj_scales[slot] = 0.0;
         if let RuntimeBackend::Gpu(g) = &mut self.backend {
             g.slot_pool.in_use[slot] = true;
         }
@@ -2652,6 +2899,7 @@ impl NemoChonkRuntime {
             self.slot_tokens[slot].clear();
             self.slot_adapter_keys[slot] = 0;
             self.slot_lora_scales[slot] = 0.0;
+            self.slot_proj_scales[slot] = 0.0;
             self.slot_mtp_gates[slot].reset();
             if self.last_spec_slot == Some(slot) {
                 self.last_spec_slot = None;
@@ -2853,11 +3101,13 @@ impl NemoChonkRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_gpu_single_seq_prefill_run(
         &mut self,
         slot: usize,
         tokens: &[i32],
         row_lora_scales: &[f32],
+        row_proj_scales: &[f32],
         start_pos: usize,
         global_offset: usize,
         logit_rows: &[usize],
@@ -2878,8 +3128,11 @@ impl NemoChonkRuntime {
             );
         }
 
+        let proj_active = self.has_ortho_proj()
+            && row_proj_scales.iter().any(|&s| s.is_finite() && s != 0.0);
         let span_cfg = self.span_prefill_cfg;
-        let can_span_backend = self.layer_major_prefill_enabled
+        let can_span_backend = !proj_active
+            && self.layer_major_prefill_enabled
             && self.cfg.moe_latent_size > 0
             && self.cfg.moe_latent_size % 32 == 0
             && match &self.backend {
@@ -2946,6 +3199,11 @@ impl NemoChonkRuntime {
                 } else {
                     &[]
                 };
+                let chunk_proj_scales: &[f32] = if row_proj_scales.len() == n {
+                    &row_proj_scales[off..off + chunk_len]
+                } else {
+                    &[]
+                };
                 if use_span_now {
                     if g.span_workspace.is_none() {
                         let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
@@ -2991,7 +3249,7 @@ impl NemoChonkRuntime {
                         &g.stream,
                     )?
                 } else {
-                    forward_batch_gpu_with_lora(
+                    forward_batch_gpu_with_adapters(
                         &g.ptx,
                         g.cublas.as_ref(),
                         &g.weights,
@@ -3008,6 +3266,7 @@ impl NemoChonkRuntime {
                         pool_ref,
                         &tok_u32[off..off + chunk_len],
                         chunk_scales,
+                        chunk_proj_scales,
                         GpuBatchMode::SingleSeqPrefill {
                             slot,
                             start_pos: cur_pos,
@@ -3066,12 +3325,14 @@ impl NemoChonkRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_gpu_multi_slot_decode_run(
         &mut self,
         slots: &[usize],
         tokens: &[i32],
         positions: &[i32],
         row_lora_scales: &[f32],
+        row_proj_scales: &[f32],
         global_offset: usize,
         logit_rows: &[usize],
         logit_slots: &mut [Option<Vec<f32>>],
@@ -3120,7 +3381,7 @@ impl NemoChonkRuntime {
             let RuntimeBackend::Gpu(g) = &mut self.backend else {
                 return Err("run_gpu_multi_slot_decode_run called on CPU backend".to_string());
             };
-            forward_batch_gpu_with_lora(
+            forward_batch_gpu_with_adapters(
                 &g.ptx,
                 g.cublas.as_ref(),
                 &g.weights,
@@ -3137,6 +3398,7 @@ impl NemoChonkRuntime {
                 pool_ref,
                 &tok_u32,
                 row_lora_scales,
+                row_proj_scales,
                 GpuBatchMode::MultiSlotDecode { slots, positions },
                 &local_lrs,
                 prec,
@@ -3184,6 +3446,7 @@ impl NemoChonkRuntime {
             None
         };
         let mut row_scales = Vec::with_capacity(n);
+        let mut row_proj_scales = Vec::with_capacity(n);
         for (i, seq_st) in seq_states.iter().enumerate() {
             let s = if i < self.batch_lora_scales.len() {
                 self.batch_lora_scales[i]
@@ -3194,7 +3457,14 @@ impl NemoChonkRuntime {
                     .unwrap_or(0.0)
             };
             row_scales.push(s);
+            let ps = if i < self.batch_proj_scales.len() {
+                validate_proj_strength(self.batch_proj_scales[i])?
+            } else {
+                self.effective_slot_proj_scale(seq_st.swa_ring_id)
+            };
+            row_proj_scales.push(ps);
         }
+        self.batch_proj_scales.clear();
         let vocab = self.cfg.vocab_size;
         let is_gpu = matches!(self.backend, RuntimeBackend::Gpu(_));
         let update_mtp = self.rt_cfg.mtp_draft_depth > 0 && self.cfg.has_mtp();
@@ -3228,7 +3498,7 @@ impl NemoChonkRuntime {
                         let RuntimeBackend::Gpu(g) = &mut self.backend else {
                             return Err("SpecVerify backend mismatch".to_string());
                         };
-                        forward_batch_gpu_with_lora(
+                        forward_batch_gpu_with_adapters(
                             &g.ptx,
                             g.cublas.as_ref(),
                             &g.weights,
@@ -3245,6 +3515,7 @@ impl NemoChonkRuntime {
                             pool_ref,
                             &tok_u32,
                             &row_scales,
+                            &row_proj_scales,
                             GpuBatchMode::SpecVerify {
                                 slot: first_slot,
                                 start_pos,
@@ -3297,6 +3568,7 @@ impl NemoChonkRuntime {
                         s0,
                         &tokens[idx..same_end],
                         &row_scales[idx..same_end],
+                        &row_proj_scales[idx..same_end],
                         p0 as usize,
                         idx,
                         logit_rows,
@@ -3336,6 +3608,7 @@ impl NemoChonkRuntime {
                         &tokens[idx..dec_end],
                         &positions[idx..dec_end],
                         &row_scales[idx..dec_end],
+                        &row_proj_scales[idx..dec_end],
                         idx,
                         logit_rows,
                         &mut logit_slots,
@@ -3362,7 +3635,13 @@ impl NemoChonkRuntime {
                 } else {
                     None
                 };
-                let tr = self.forward_token_with_trace_and_lora(s0, tok, row_scales[idx], false)?;
+                let tr = self.forward_token_with_trace_and_adapters(
+                    s0,
+                    tok,
+                    row_scales[idx],
+                    row_proj_scales[idx],
+                    false,
+                )?;
                 if let Some(prev_h) = prev_mtp_catchup {
                     self.catchup_mtp_kv_batch_gpu(s0, &[tok], &prev_h)?;
                 }
@@ -3490,11 +3769,18 @@ impl NemoChonkRuntime {
                 } else {
                     Vec::new()
                 };
+                let slot_proj = self.effective_slot_proj_scale(slot);
+                let prompt_proj_scales = if slot_proj != 0.0 {
+                    vec![slot_proj; n]
+                } else {
+                    Vec::new()
+                };
                 let mut logit_slots = vec![None; 1];
                 self.run_gpu_single_seq_prefill_run(
                     slot,
                     prompt_tokens,
                     &prompt_scales,
+                    &prompt_proj_scales,
                     0,
                     0,
                     &[n - 1],
@@ -3681,6 +3967,12 @@ impl NemoChonkRuntime {
                 } else {
                     Vec::new()
                 };
+                let slot_proj = self.effective_slot_proj_scale(slot);
+                let verify_proj_scales = if slot_proj != 0.0 {
+                    vec![slot_proj; verify_u32.len()]
+                } else {
+                    Vec::new()
+                };
                 let logit_rows: Vec<usize> = (0..=k).collect();
                 let prec = self.cpu_precision();
                 let out = {
@@ -3688,7 +3980,7 @@ impl NemoChonkRuntime {
                     let RuntimeBackend::Gpu(g) = &mut self.backend else {
                         return Err("SpecVerify backend mismatch".to_string());
                     };
-                    forward_batch_gpu_with_lora(
+                    forward_batch_gpu_with_adapters(
                         &g.ptx,
                         g.cublas.as_ref(),
                         &g.weights,
@@ -3705,6 +3997,7 @@ impl NemoChonkRuntime {
                         pool_ref,
                         &verify_u32,
                         &verify_scales,
+                        &verify_proj_scales,
                         GpuBatchMode::SpecVerify {
                             slot,
                             start_pos: base_seq_len,

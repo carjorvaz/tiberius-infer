@@ -633,7 +633,7 @@ fn build_pairs(tensors: &[LoraTensorLoc]) -> Result<BTreeMap<String, LoraPairSpe
     Ok(pairs)
 }
 
-fn read_gguf_tensor_bytes(gguf: &GgufModel, name: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_gguf_tensor_bytes(gguf: &GgufModel, name: &str) -> Result<Vec<u8>, String> {
     if let Some(slice) = gguf.tensor_bytes(name) {
         return Ok(slice.to_vec());
     }
@@ -953,7 +953,7 @@ fn align_up(pos: usize, align: usize) -> Result<usize, String> {
     }
 }
 
-fn parse_gguf_bytes(buf: &[u8]) -> Result<(BTreeMap<String, GgufValue>, Vec<LoraTensorLoc>), String> {
+pub(crate) fn parse_gguf_bytes(buf: &[u8]) -> Result<(BTreeMap<String, GgufValue>, Vec<LoraTensorLoc>), String> {
     let mut cur = MemCursor::new(buf);
     if cur.take(4)? != GGUF_MAGIC {
         return Err("invalid GGUF magic".to_string());

@@ -3,7 +3,7 @@
 use ti_sim::harness::SimConfig;
 use ti_sim::{
     diff_cpu, diff_dsv41, diff_engram, diff_ergo, diff_glm53, diff_hy4, diff_inkling2, diff_lora,
-    diff_muse, diff_nemochonk, diff_qwen4, diff_roofline_cuda,
+    diff_muse, diff_nemochonk, diff_qwen4, diff_roofline_cuda, ortho_proj_oracle,
 };
 
 #[test]
@@ -130,6 +130,14 @@ fn diff_muse_suite() {
 fn diff_lora_suite() {
     let cfg = SimConfig::from_env();
     if let Err(err) = diff_lora::run(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_ortho_proj_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = ortho_proj_oracle::run(&cfg) {
         panic!("{err}");
     }
 }

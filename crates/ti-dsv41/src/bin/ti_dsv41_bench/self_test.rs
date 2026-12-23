@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 
-use ti_cuda::{CudaContext, CudaModule, CudaStream};
+use ti_cuda::{CudaContext, CudaModule, CudaStream, DeviceOrthoProjLayer, OrthoProjPtx};
 use ti_dsv41::cpu_iq::repack_r4::{r4_n_groups, repack_q3_k_r4_range, BlockQ3KR4};
 use ti_dsv41::dspark::PrunedDraftVocab;
 use ti_dsv41::forward_cpu::Dsv41CpuLoraPair;
@@ -50,6 +50,7 @@ pub(super) fn run_standalone_kernel_self_tests() -> Result<(), String> {
     verify_lora_r8_kernels_on(&ctx, &stream, &kernels, &module)?;
     verify_compact_shortlist_kernels_on(&ctx, &stream, &kernels, &module)?;
     verify_layer_major_prefill_and_shortlist_on(&ctx, &stream, &kernels)?;
+    verify_ortho_proj_kernels_on(&ctx, &stream)?;
     stream.synchronize()?;
     println!("[ti-dsv41-bench] standalone --kernel-self-test PASS");
     Ok(())
@@ -2691,8 +2692,8 @@ impl RuntimeSelfTest<'_> {
         bench_40("hc_pre", nl * hc * d * 4, &mut |_il| {
             self.hc_pre(self.inp_buf.as_device_ptr(), self.attn_pre.as_device_ptr(), self.cur_f32.as_device_ptr(), 1)
         })?;
-        bench_40("hc_post + dtod", nl * hc * d * 12, &mut |_il| {
-            self.launch_layer_ffn_post(0, 1)
+        bench_40("hc_post + dtod", nl * hc * d * 12, &mut |il| {
+            self.launch_layer_ffn_post(il, 0, 1)
         })?;
         bench_40("rope_dsv41 (64h)", nl * self.cfg.n_head * self.cfg.n_rot * 8, &mut |il| {
             self.apply_rope(self.q.as_device_ptr(), self.dev_pos.as_device_ptr(), 1, self.cfg.n_head, DSV41_HEAD_DIM, n_nope, self.cfg.compress_ratios[il] != 0, 1.0)
@@ -5269,6 +5270,170 @@ fn verify_layer_major_prefill_and_shortlist_on(
 
     eprintln!(
         "[layer-major+shortlist] hc_post(rel={rel_hc:.2e}) + combine_hc(rel={rel_comb:.2e}) + multi-slab scatter(rel={rel_slab:.2e}) + corpus shortlist round-trip PASS"
+    );
+    Ok(())
+}
+
+fn verify_ortho_proj_kernels_on(ctx: &CudaContext, stream: &CudaStream) -> Result<(), String> {
+    let ptx = OrthoProjPtx::load(ctx)?;
+    let mut state: u64 = 0x517c_c1b7_2722_0a95;
+    let mut next_f32 = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((state >> 40) as u32) as f32 / ((1u32 << 24) as f32);
+        (u * 2.0) - 1.0
+    };
+
+    let cases: &[(usize, usize, usize, usize)] = &[
+        (4, 1, 256, 1),
+        (4, 3, 512, 4),
+        (4, 4, 512, 8),
+        (4, 1, 257, 4),
+    ];
+
+    let mut worst_err = 0.0f64;
+    let mut total_checks = 0usize;
+
+    for &(nt, n_streams, d, rank) in cases {
+        let mut basis_f64 = vec![0.0f64; rank * d];
+        for j in 0..rank {
+            for c in 0..d {
+                basis_f64[j * d + c] = next_f32() as f64;
+            }
+            for prev in 0..j {
+                let mut dot = 0.0f64;
+                for c in 0..d {
+                    dot += basis_f64[j * d + c] * basis_f64[prev * d + c];
+                }
+                for c in 0..d {
+                    basis_f64[j * d + c] -= dot * basis_f64[prev * d + c];
+                }
+            }
+            let mut n2 = 0.0f64;
+            for c in 0..d {
+                let v = basis_f64[j * d + c];
+                n2 += v * v;
+            }
+            let inv = 1.0 / n2.sqrt();
+            for c in 0..d {
+                basis_f64[j * d + c] *= inv;
+            }
+        }
+        let basis_f32: Vec<f32> = basis_f64.iter().map(|&v| v as f32).collect();
+        let thresh_f32: Vec<f32> = (0..rank).map(|j| 0.35f32 + 0.12f32 * (j as f32)).collect();
+        let layer = DeviceOrthoProjLayer::upload(
+            ctx,
+            stream,
+            &basis_f32,
+            Some(&thresh_f32),
+            d,
+            rank,
+        )?;
+
+        let total_rows = nt * n_streams;
+        let mut x_orig = vec![0.0f32; total_rows * d];
+        for r in 0..total_rows {
+            let tok = r / n_streams;
+            for c in 0..d {
+                x_orig[r * d + c] = next_f32() * 0.25;
+            }
+            let push = if tok == 2 { -2.5f32 } else { 2.5f32 };
+            for j in 0..rank {
+                let mult = if tok == 2 {
+                    push
+                } else if (j + r) % 2 == 0 {
+                    push
+                } else {
+                    -1.25f32
+                };
+                for c in 0..d {
+                    x_orig[r * d + c] += mult * basis_f32[j * d + c];
+                }
+            }
+        }
+
+        let row_scales: Vec<f32> = vec![0.0f32, 1.0f32, 1.25f32, 0.5f32];
+        let d_scales = ctx.alloc_bytes(nt * 4)?;
+        d_scales.upload_async(&row_scales, stream)?;
+        let d_x = ctx.alloc_bytes(x_orig.len() * 4)?;
+
+        for &half_space in &[true, false] {
+            d_x.upload_async(&x_orig, stream)?;
+            ptx.apply_layer_f32(
+                d_x.as_device_ptr(),
+                &layer,
+                d_scales.as_device_ptr(),
+                nt,
+                n_streams,
+                half_space,
+                stream,
+            )?;
+            let mut x_gpu = vec![0.0f32; x_orig.len()];
+            d_x.download_async(&mut x_gpu, stream)?;
+            stream.synchronize()?;
+
+            for r in 0..total_rows {
+                let tok = r / n_streams;
+                let s = row_scales[tok] as f64;
+                let mut ref_row: Vec<f64> = x_orig[r * d..(r + 1) * d]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect();
+                let mut coeffs = [0.0f64; 8];
+                let mut any_active = false;
+                if s != 0.0 {
+                    for j in 0..rank {
+                        let mut dot = 0.0f64;
+                        for c in 0..d {
+                            dot += ref_row[c] * (basis_f32[j * d + c] as f64);
+                        }
+                        let excess = if half_space {
+                            (dot - (thresh_f32[j] as f64)).max(0.0)
+                        } else {
+                            dot
+                        };
+                        coeffs[j] = s * excess;
+                        if coeffs[j] != 0.0 {
+                            any_active = true;
+                        }
+                    }
+                    if any_active {
+                        for j in 0..rank {
+                            let cj = coeffs[j];
+                            if cj != 0.0 {
+                                for c in 0..d {
+                                    ref_row[c] -= cj * (basis_f32[j * d + c] as f64);
+                                }
+                            }
+                        }
+                    }
+                }
+                for c in 0..d {
+                    let got = x_gpu[r * d + c];
+                    let orig = x_orig[r * d + c];
+                    if s == 0.0 || !any_active {
+                        assert_eq!(
+                            got.to_bits(),
+                            orig.to_bits(),
+                            "k_ortho_proj_f32 must be bit-exact no-op when scale==0 or inactive half-space (nt={nt} ns={n_streams} d={d} rank={rank} half={half_space} r={r} c={c})"
+                        );
+                    } else {
+                        let err = ((got as f64) - ref_row[c]).abs();
+                        if err > worst_err {
+                            worst_err = err;
+                        }
+                        assert!(
+                            err <= 1e-5,
+                            "k_ortho_proj_f32 max_err={err:.3e} > 1e-5 (nt={nt} ns={n_streams} d={d} rank={rank} half={half_space} r={r} c={c})"
+                        );
+                    }
+                }
+                total_checks += 1;
+            }
+        }
+    }
+
+    eprintln!(
+        "[ortho-proj] k_ortho_proj_f32 self-test ({total_checks} row checks, half+full, n_streams={{1,3,4}}, rank={{1,4,8}}, aligned+unaligned, bit-exact no-op) max_err={worst_err:.2e} PASS"
     );
     Ok(())
 }

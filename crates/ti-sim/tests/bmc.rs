@@ -3,7 +3,8 @@
 use ti_sim::bmc_dst::{
     run_bmc_dax_cache_prior, run_bmc_dax_throttle, run_bmc_dsv41, run_bmc_glm53, run_bmc_hy4,
     run_bmc_inkling2, run_bmc_kv, run_bmc_lora, run_bmc_moe, run_bmc_muse, run_bmc_nemochonk,
-    run_bmc_qwen4, run_bmc_sched, run_bmc_server_anthropic_sse, run_bmc_server_openai_sse,
+    run_bmc_ortho_proj, run_bmc_qwen4, run_bmc_sched, run_bmc_server_anthropic_sse,
+    run_bmc_server_openai_sse,
 };
 
 #[test]
@@ -107,6 +108,13 @@ fn bmc_muse_exhaustive() {
 #[test]
 fn bmc_lora_exhaustive() {
     if let Err(err) = run_bmc_lora() {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn bmc_ortho_proj_exhaustive() {
+    if let Err(err) = run_bmc_ortho_proj() {
         panic!("{err}");
     }
 }

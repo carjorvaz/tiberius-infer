@@ -5,9 +5,10 @@ use std::os::unix::fs::FileExt;
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
-use ti_cuda::{CudaBuffer, CudaContext, CudaStream};
+use ti_cuda::{CudaBuffer, CudaContext, CudaStream, DeviceOrthoProjLayer, OrthoProjPtx};
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::LoraAdapter;
+use ti_format::ortho_proj::{OrthoProjBasis, OrthoProjMode};
 use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::vcache_policy::PromoteCmd;
 
@@ -1508,6 +1509,12 @@ pub struct GpuModelWeights {
     pub lora_hash: u64,
     pub lora_pair_count: usize,
     pub lora_vram_bytes: usize,
+    pub ortho_ptx: Option<OrthoProjPtx>,
+    pub ortho_proj_layers: Vec<Option<DeviceOrthoProjLayer>>,
+    pub ortho_proj_mode: OrthoProjMode,
+    pub ortho_proj_hash: u64,
+    pub ortho_proj_active_layers: usize,
+    pub ortho_proj_vram_bytes: usize,
 }
 
 impl GpuModelWeights {
@@ -1636,6 +1643,91 @@ impl GpuModelWeights {
         self.lora_hash = adapter.adapter_hash_u64();
         self.lora_pair_count = attached;
         Ok(attached)
+    }
+
+    pub fn attach_ortho_proj(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        basis: &OrthoProjBasis,
+        mode_override: Option<OrthoProjMode>,
+        vram_cap_bytes: usize,
+    ) -> Result<(), String> {
+        let arch = basis.architecture.trim();
+        if !arch.is_empty() && !arch.eq_ignore_ascii_case("nemochonk") {
+            return Err(format!(
+                "GpuModelWeights::attach_ortho_proj architecture mismatch: expected 'nemochonk', got '{arch}'"
+            ));
+        }
+        let d = self.cfg.n_embd;
+        if basis.hidden_dim != d {
+            return Err(format!(
+                "GpuModelWeights::attach_ortho_proj hidden_dim {} != model n_embd {d}",
+                basis.hidden_dim
+            ));
+        }
+        if self.ortho_ptx.is_none() {
+            self.ortho_ptx = Some(OrthoProjPtx::load(ctx)?);
+        }
+        let n_layers = self.layers.len();
+        let mut staged: Vec<Option<DeviceOrthoProjLayer>> = (0..n_layers).map(|_| None).collect();
+        let mut added_bytes = 0usize;
+        let base_vram = self
+            .vram_weight_bytes
+            .saturating_sub(self.ortho_proj_vram_bytes);
+        let mut active_count = 0usize;
+        for (&il, lb) in &basis.layers {
+            if il >= n_layers {
+                return Err(format!(
+                    "GpuModelWeights::attach_ortho_proj layer {il} out of range 0..{n_layers}"
+                ));
+            }
+            let dev = DeviceOrthoProjLayer::upload(
+                ctx,
+                stream,
+                &lb.basis,
+                Some(&lb.thresholds),
+                d,
+                lb.rank,
+            )?;
+            let b = dev.vram_bytes();
+            added_bytes = added_bytes
+                .checked_add(b)
+                .ok_or_else(|| "GpuModelWeights::attach_ortho_proj VRAM overflow".to_string())?;
+            if base_vram.saturating_add(added_bytes) > vram_cap_bytes {
+                return Err(format!(
+                    "GpuModelWeights::attach_ortho_proj VRAM budget exceeded: {} MiB > cap {} MiB",
+                    base_vram.saturating_add(added_bytes) >> 20,
+                    vram_cap_bytes >> 20
+                ));
+            }
+            staged[il] = Some(dev);
+            active_count += 1;
+        }
+        if active_count == 0 {
+            return Err("GpuModelWeights::attach_ortho_proj basis has 0 active layers".to_string());
+        }
+        stream.synchronize()?;
+        self.ortho_proj_layers = staged;
+        self.ortho_proj_mode = basis.effective_mode(mode_override);
+        self.ortho_proj_hash = basis.proj_hash_u64();
+        self.ortho_proj_active_layers = active_count;
+        self.vram_weight_bytes = base_vram.saturating_add(added_bytes);
+        self.ortho_proj_vram_bytes = added_bytes;
+        Ok(())
+    }
+
+    pub fn clear_ortho_proj(&mut self) {
+        for slot in &mut self.ortho_proj_layers {
+            *slot = None;
+        }
+        self.vram_weight_bytes = self
+            .vram_weight_bytes
+            .saturating_sub(self.ortho_proj_vram_bytes);
+        self.ortho_proj_vram_bytes = 0;
+        self.ortho_proj_active_layers = 0;
+        self.ortho_proj_hash = 0;
+        self.ortho_proj_mode = OrthoProjMode::HalfSpace;
     }
 }
 
@@ -2337,6 +2429,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
 
     stream.synchronize()?;
 
+    let n_layers = layers.len();
     let weights = GpuModelWeights {
         cfg: cfg.clone(),
         output,
@@ -2366,6 +2459,12 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
         lora_hash: 0,
         lora_pair_count: 0,
         lora_vram_bytes: 0,
+        ortho_ptx: None,
+        ortho_proj_layers: (0..n_layers).map(|_| None).collect(),
+        ortho_proj_mode: OrthoProjMode::HalfSpace,
+        ortho_proj_hash: 0,
+        ortho_proj_active_layers: 0,
+        ortho_proj_vram_bytes: 0,
     };
 
     Ok((weights, token_embd, arena, dax_store))
@@ -2747,6 +2846,7 @@ pub fn upload_gpu_from_cpu_model(
 
     stream.synchronize()?;
 
+    let n_layers = layers.len();
     let weights = GpuModelWeights {
         cfg: cfg.clone(),
         output,
@@ -2776,6 +2876,12 @@ pub fn upload_gpu_from_cpu_model(
         lora_hash: cpu_model.lora_hash,
         lora_pair_count: cpu_model.lora_pair_count,
         lora_vram_bytes: 0,
+        ortho_ptx: None,
+        ortho_proj_layers: (0..n_layers).map(|_| None).collect(),
+        ortho_proj_mode: OrthoProjMode::HalfSpace,
+        ortho_proj_hash: 0,
+        ortho_proj_active_layers: 0,
+        ortho_proj_vram_bytes: 0,
     };
 
     Ok((weights, cpu_model.token_embd.clone(), arena))

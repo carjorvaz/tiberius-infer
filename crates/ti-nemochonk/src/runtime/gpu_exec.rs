@@ -828,6 +828,7 @@ impl GpuScratchLayout {
         add(NC_LOGITS_TOPK_MAX * 4);
         add(NC_LOGITS_TOPK_MAX * 4);
         add(self.max_batch * 4);
+        add(self.max_batch * 4);
         tot
     }
 }
@@ -901,6 +902,7 @@ pub struct GpuScratch {
     pub d_sample_out_val: CudaBuffer,
     pub d_sample_out_idx: CudaBuffer,
     pub d_lora_scales: CudaBuffer,
+    pub d_proj_scales: CudaBuffer,
     pub h_emb: PinnedBuf<f32>,
     pub h_moe_ids: PinnedBuf<i32>,
     pub h_moe_weights: PinnedBuf<f32>,
@@ -923,6 +925,7 @@ pub struct GpuScratch {
     pub h_sample_val: PinnedBuf<f32>,
     pub h_sample_idx: PinnedBuf<i32>,
     pub h_lora_scales: PinnedBuf<f32>,
+    pub h_proj_scales: PinnedBuf<f32>,
     pub h_cpu_miss_m1: Vec<(usize, f32)>,
     pub h_cpu_miss_routes: Vec<BatchExpertRoute>,
     pub h_all_eids: Vec<usize>,
@@ -1104,6 +1107,7 @@ impl GpuScratch {
         let d_sample_out_val = alloc_tracked(ctx, NC_LOGITS_TOPK_MAX * 4, vram_used, vram_cap)?;
         let d_sample_out_idx = alloc_tracked(ctx, NC_LOGITS_TOPK_MAX * 4, vram_used, vram_cap)?;
         let d_lora_scales = alloc_tracked(ctx, max_batch * 4, vram_used, vram_cap)?;
+        let d_proj_scales = alloc_tracked(ctx, max_batch * 4, vram_used, vram_cap)?;
         let span_cap = lay.span_cap;
 
         Ok(Self {
@@ -1175,6 +1179,7 @@ impl GpuScratch {
             d_sample_out_val,
             d_sample_out_idx,
             d_lora_scales,
+            d_proj_scales,
             h_emb: PinnedBuf::alloc_zeroed(ctx, max_batch * d)?,
             h_moe_ids: PinnedBuf::alloc_zeroed(ctx, max_moe_slots)?,
             h_moe_weights: PinnedBuf::alloc_zeroed(ctx, max_moe_slots)?,
@@ -1197,6 +1202,7 @@ impl GpuScratch {
             h_sample_val: PinnedBuf::alloc_zeroed(ctx, NC_LOGITS_TOPK_MAX)?,
             h_sample_idx: PinnedBuf::alloc_zeroed(ctx, NC_LOGITS_TOPK_MAX)?,
             h_lora_scales: PinnedBuf::alloc_zeroed(ctx, max_batch)?,
+            h_proj_scales: PinnedBuf::alloc_zeroed(ctx, max_batch)?,
             h_cpu_miss_m1: Vec::with_capacity(top_k_cap),
             h_cpu_miss_routes: Vec::with_capacity(max_moe_slots),
             h_all_eids: Vec::with_capacity(max_moe_slots),
@@ -1254,6 +1260,80 @@ impl GpuScratch {
             .upload_at_async(0, &self.h_lora_scales[..m], stream)?;
         Ok(true)
     }
+
+    pub fn prepare_proj_scales(
+        &mut self,
+        row_scales: &[f32],
+        m: usize,
+        weights_has_proj: bool,
+        stream: &CudaStream,
+    ) -> Result<bool, String> {
+        if !weights_has_proj || m == 0 {
+            return Ok(false);
+        }
+        if m > self.max_batch {
+            return Err(format!(
+                "prepare_proj_scales m={m} exceeds max_batch={}",
+                self.max_batch
+            ));
+        }
+        let mut any_active = false;
+        if row_scales.is_empty() {
+            self.h_proj_scales[..m].fill(0.0);
+        } else if row_scales.len() == 1 {
+            let s = row_scales[0];
+            if !s.is_finite() {
+                return Err(format!("non-finite row proj_scale {s}"));
+            }
+            if s != 0.0 {
+                any_active = true;
+            }
+            self.h_proj_scales[..m].fill(s);
+        } else if row_scales.len() == m {
+            for &s in row_scales {
+                if !s.is_finite() {
+                    return Err(format!("non-finite row proj_scale {s}"));
+                }
+                if s != 0.0 {
+                    any_active = true;
+                }
+            }
+            self.h_proj_scales[..m].copy_from_slice(row_scales);
+        } else {
+            return Err(format!(
+                "prepare_proj_scales row_scales len {} != m {m}",
+                row_scales.len()
+            ));
+        }
+        self.d_proj_scales
+            .upload_at_async(0, &self.h_proj_scales[..m], stream)?;
+        Ok(any_active)
+    }
+}
+
+#[inline]
+fn launch_layer_ortho_proj_gpu(
+    weights: &GpuModelWeights,
+    il: usize,
+    m: usize,
+    sc: &GpuScratch,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    if let (Some(op), Some(Some(proj))) = (
+        weights.ortho_ptx.as_ref(),
+        weights.ortho_proj_layers.get(il),
+    ) {
+        op.apply_layer_f32(
+            sc.d_streams.as_device_ptr(),
+            proj,
+            sc.d_proj_scales.as_device_ptr(),
+            m,
+            weights.cfg.wide_stream_count,
+            weights.ortho_proj_mode.is_half_space(),
+            stream,
+        )?;
+    }
+    Ok(())
 }
 
 struct InFlightCpuMoe<'a> {
@@ -4018,6 +4098,9 @@ fn run_whole_step_graph_gpu(
                             sc_ref,
                             s,
                         )?;
+                        if !matches!(layer.ffn, GpuFfnWeights::LatentMoE(_)) {
+                            launch_layer_ortho_proj_gpu(weights, il, m, sc_ref, s)?;
+                        }
                     }
                     GpuMixerWeights::MqaDsa(mqa) => {
                         let mslot = slot_pool
@@ -4106,6 +4189,9 @@ fn run_whole_step_graph_gpu(
                             sc_ref,
                             s,
                         )?;
+                        if !matches!(layer.ffn, GpuFfnWeights::LatentMoE(_)) {
+                            launch_layer_ortho_proj_gpu(weights, il, m, sc_ref, s)?;
+                        }
                     }
                 }
 
@@ -4208,6 +4294,7 @@ fn run_whole_step_graph_gpu(
                         s_cnt,
                         s,
                     )?;
+                    launch_layer_ortho_proj_gpu(weights, il, m, sc_ref, s)?;
                 }
             }
 
@@ -4351,6 +4438,54 @@ pub fn forward_token_gpu_with_lora(
     cublas: Option<&CublasHandle>,
     weights: &GpuModelWeights,
     token_embd: &RawWeightMatrix,
+    arena: Option<&mut NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    vcache: &mut NemoChonkVcache,
+    slot_pool: &mut GpuSlotPool,
+    slot: usize,
+    sc: &mut GpuScratch,
+    cpu_work: &mut GpuCpuMoeWork,
+    graphs: &mut NemoChonkDecodeGraphs,
+    whole_step: Option<&mut NcWholeStepResources>,
+    pool: Option<&PinnedWorkerPool>,
+    token_id: u32,
+    lora_scale: f32,
+    precision: CpuMoePrecision,
+    max_swaps_per_step: usize,
+    collect_checkpoints: bool,
+    stream: &CudaStream,
+) -> Result<GpuStepTrace, String> {
+    forward_token_gpu_with_adapters(
+        ptx,
+        cublas,
+        weights,
+        token_embd,
+        arena,
+        dax,
+        vcache,
+        slot_pool,
+        slot,
+        sc,
+        cpu_work,
+        graphs,
+        whole_step,
+        pool,
+        token_id,
+        lora_scale,
+        0.0,
+        precision,
+        max_swaps_per_step,
+        collect_checkpoints,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_token_gpu_with_adapters(
+    ptx: &NemoChonkPtx,
+    cublas: Option<&CublasHandle>,
+    weights: &GpuModelWeights,
+    token_embd: &RawWeightMatrix,
     mut arena: Option<&mut NemochonkCpuArena>,
     dax: Option<&OptaneDaxDirectStore>,
     vcache: &mut NemoChonkVcache,
@@ -4363,6 +4498,7 @@ pub fn forward_token_gpu_with_lora(
     pool: Option<&PinnedWorkerPool>,
     token_id: u32,
     lora_scale: f32,
+    proj_scale: f32,
     precision: CpuMoePrecision,
     max_swaps_per_step: usize,
     collect_checkpoints: bool,
@@ -4401,6 +4537,12 @@ pub fn forward_token_gpu_with_lora(
     let can_graph =
         !collect_checkpoints && graphs.is_enabled() && slot < GRAPH_MULTI_SLOT_TAG as usize;
     let lora_active = sc.prepare_lora_scales(&[lora_scale], weights.lora_pair_count > 0, stream)?;
+    let _proj_active = sc.prepare_proj_scales(
+        &[proj_scale],
+        1,
+        weights.ortho_proj_active_layers > 0,
+        stream,
+    )?;
     let lora_active_u8 = u8::from(lora_active);
 
     token_embd.dequant_row(tok, &mut sc.h_emb[..d])?;
@@ -4634,7 +4776,11 @@ pub fn forward_token_gpu_with_lora(
                                 s_cnt,
                                 s,
                             )?;
-                            launch_layer_ffn_prefix_gpu(ptx, &gemm, cfg, layer, 1, lora_active, sc, s)
+                            launch_layer_ffn_prefix_gpu(ptx, &gemm, cfg, layer, 1, lora_active, sc, s)?;
+                            if !matches!(layer.ffn, GpuFfnWeights::LatentMoE(_)) {
+                                launch_layer_ortho_proj_gpu(weights, il, 1, sc, s)?;
+                            }
+                            Ok(())
                         },
                     )?;
                     timings.gdp_us = timings
@@ -4736,7 +4882,11 @@ pub fn forward_token_gpu_with_lora(
                                 s_cnt,
                                 s,
                             )?;
-                            launch_layer_ffn_prefix_gpu(ptx, &gemm, cfg, layer, 1, lora_active, sc, s)
+                            launch_layer_ffn_prefix_gpu(ptx, &gemm, cfg, layer, 1, lora_active, sc, s)?;
+                            if !matches!(layer.ffn, GpuFfnWeights::LatentMoE(_)) {
+                                launch_layer_ortho_proj_gpu(weights, il, 1, sc, s)?;
+                            }
+                            Ok(())
                         },
                     )?;
                     timings.attn_dsa_us = timings
@@ -4833,7 +4983,8 @@ pub fn forward_token_gpu_with_lora(
                         lora_active,
                         sc,
                         s,
-                    )
+                    )?;
+                    launch_layer_ortho_proj_gpu(weights, il, 1, sc, s)
                 },
             )?;
             timings.gpu_moe_us = timings
@@ -5013,7 +5164,7 @@ pub fn forward_batch_gpu_with_lora(
     cublas: Option<&CublasHandle>,
     weights: &GpuModelWeights,
     token_embd: &RawWeightMatrix,
-    mut arena: Option<&mut NemochonkCpuArena>,
+    arena: Option<&mut NemochonkCpuArena>,
     dax: Option<&OptaneDaxDirectStore>,
     vcache: &mut NemoChonkVcache,
     slot_pool: &mut GpuSlotPool,
@@ -5031,6 +5182,180 @@ pub fn forward_batch_gpu_with_lora(
     max_swaps_per_step: usize,
     prefill_swaps_per_chunk: usize,
     collect_checkpoints: bool,
+    stream: &CudaStream,
+) -> Result<GpuBatchOutput, String> {
+    forward_batch_gpu_with_adapters_inner(
+        ptx,
+        cublas,
+        weights,
+        token_embd,
+        arena,
+        dax,
+        vcache,
+        slot_pool,
+        spec_snapshots,
+        sc,
+        cpu_work,
+        graphs,
+        whole_step,
+        pool,
+        tokens,
+        row_lora_scales,
+        &[],
+        mode,
+        logit_rows,
+        precision,
+        max_swaps_per_step,
+        prefill_swaps_per_chunk,
+        collect_checkpoints,
+        None,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_gpu_with_adapters(
+    ptx: &NemoChonkPtx,
+    cublas: Option<&CublasHandle>,
+    weights: &GpuModelWeights,
+    token_embd: &RawWeightMatrix,
+    arena: Option<&mut NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    vcache: &mut NemoChonkVcache,
+    slot_pool: &mut GpuSlotPool,
+    spec_snapshots: Option<&mut GpuSpecSnapshots>,
+    sc: &mut GpuScratch,
+    cpu_work: &mut GpuCpuMoeWork,
+    graphs: &mut NemoChonkDecodeGraphs,
+    whole_step: Option<&mut NcWholeStepResources>,
+    pool: Option<&PinnedWorkerPool>,
+    tokens: &[u32],
+    row_lora_scales: &[f32],
+    row_proj_scales: &[f32],
+    mode: GpuBatchMode<'_>,
+    logit_rows: &[usize],
+    precision: CpuMoePrecision,
+    max_swaps_per_step: usize,
+    prefill_swaps_per_chunk: usize,
+    collect_checkpoints: bool,
+    stream: &CudaStream,
+) -> Result<GpuBatchOutput, String> {
+    forward_batch_gpu_with_adapters_inner(
+        ptx,
+        cublas,
+        weights,
+        token_embd,
+        arena,
+        dax,
+        vcache,
+        slot_pool,
+        spec_snapshots,
+        sc,
+        cpu_work,
+        graphs,
+        whole_step,
+        pool,
+        tokens,
+        row_lora_scales,
+        row_proj_scales,
+        mode,
+        logit_rows,
+        precision,
+        max_swaps_per_step,
+        prefill_swaps_per_chunk,
+        collect_checkpoints,
+        None,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_chunk_last_tok_residuals_gpu(
+    ptx: &NemoChonkPtx,
+    cublas: Option<&CublasHandle>,
+    weights: &GpuModelWeights,
+    token_embd: &RawWeightMatrix,
+    arena: Option<&mut NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    vcache: &mut NemoChonkVcache,
+    slot_pool: &mut GpuSlotPool,
+    sc: &mut GpuScratch,
+    cpu_work: &mut GpuCpuMoeWork,
+    graphs: &mut NemoChonkDecodeGraphs,
+    pool: Option<&PinnedWorkerPool>,
+    tokens: &[u32],
+    slot: usize,
+    start_pos: usize,
+    precision: CpuMoePrecision,
+    capture_last_token: bool,
+    stream: &CudaStream,
+) -> Result<Vec<Vec<f32>>, String> {
+    let mut extracted = if capture_last_token {
+        Vec::with_capacity(weights.layers.len())
+    } else {
+        Vec::new()
+    };
+    let cap_opt = if capture_last_token {
+        Some(&mut extracted)
+    } else {
+        None
+    };
+    let _ = forward_batch_gpu_with_adapters_inner(
+        ptx,
+        cublas,
+        weights,
+        token_embd,
+        arena,
+        dax,
+        vcache,
+        slot_pool,
+        None,
+        sc,
+        cpu_work,
+        graphs,
+        None,
+        pool,
+        tokens,
+        &[],
+        &[],
+        GpuBatchMode::SingleSeqPrefill { slot, start_pos },
+        &[],
+        precision,
+        0,
+        0,
+        false,
+        cap_opt,
+        stream,
+    )?;
+    Ok(extracted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_batch_gpu_with_adapters_inner(
+    ptx: &NemoChonkPtx,
+    cublas: Option<&CublasHandle>,
+    weights: &GpuModelWeights,
+    token_embd: &RawWeightMatrix,
+    mut arena: Option<&mut NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    vcache: &mut NemoChonkVcache,
+    slot_pool: &mut GpuSlotPool,
+    spec_snapshots: Option<&mut GpuSpecSnapshots>,
+    sc: &mut GpuScratch,
+    cpu_work: &mut GpuCpuMoeWork,
+    graphs: &mut NemoChonkDecodeGraphs,
+    whole_step: Option<&mut NcWholeStepResources>,
+    pool: Option<&PinnedWorkerPool>,
+    tokens: &[u32],
+    row_lora_scales: &[f32],
+    row_proj_scales: &[f32],
+    mode: GpuBatchMode<'_>,
+    logit_rows: &[usize],
+    precision: CpuMoePrecision,
+    max_swaps_per_step: usize,
+    prefill_swaps_per_chunk: usize,
+    collect_checkpoints: bool,
+    mut extract_last_tok: Option<&mut Vec<Vec<f32>>>,
     stream: &CudaStream,
 ) -> Result<GpuBatchOutput, String> {
     let m = tokens.len();
@@ -5070,6 +5395,12 @@ pub fn forward_batch_gpu_with_lora(
     }
     let lora_active =
         sc.prepare_lora_scales(row_lora_scales, weights.lora_pair_count > 0, stream)?;
+    let _proj_active = sc.prepare_proj_scales(
+        row_proj_scales,
+        m,
+        weights.ortho_proj_active_layers > 0,
+        stream,
+    )?;
     let lora_active_u8 = u8::from(lora_active);
 
     for (t, &tok_u) in tokens.iter().enumerate() {
@@ -5189,6 +5520,7 @@ pub fn forward_batch_gpu_with_lora(
         GpuBatchMode::SingleSeqPrefill { .. } => false,
     };
     if !collect_checkpoints
+        && extract_last_tok.is_none()
         && graphs.is_enabled()
         && can_whole_mode
         && full_head_all_rows_early
@@ -5314,6 +5646,7 @@ pub fn forward_batch_gpu_with_lora(
     };
     let step_allows_promote = promote_budget > 0;
     let can_graph = !collect_checkpoints
+        && extract_last_tok.is_none()
         && graphs.is_enabled()
         && match mode {
             GpuBatchMode::SpecVerify { slot, .. } => {
@@ -5491,7 +5824,11 @@ pub fn forward_batch_gpu_with_lora(
                                 s_cnt,
                                 s,
                             )?;
-                            launch_layer_ffn_prefix_gpu(ptx, &gemm, cfg, layer, m, lora_active, sc, s)
+                            launch_layer_ffn_prefix_gpu(ptx, &gemm, cfg, layer, m, lora_active, sc, s)?;
+                            if !matches!(layer.ffn, GpuFfnWeights::LatentMoE(_)) {
+                                launch_layer_ortho_proj_gpu(weights, il, m, sc, s)?;
+                            }
+                            Ok(())
                         },
                     )?;
                     timings.gdp_us = timings
@@ -5593,7 +5930,11 @@ pub fn forward_batch_gpu_with_lora(
                                 s_cnt,
                                 s,
                             )?;
-                            launch_layer_ffn_prefix_gpu(ptx, &gemm, cfg, layer, m, lora_active, sc, s)
+                            launch_layer_ffn_prefix_gpu(ptx, &gemm, cfg, layer, m, lora_active, sc, s)?;
+                            if !matches!(layer.ffn, GpuFfnWeights::LatentMoE(_)) {
+                                launch_layer_ortho_proj_gpu(weights, il, m, sc, s)?;
+                            }
+                            Ok(())
                         },
                     )?;
                     timings.attn_dsa_us = timings
@@ -5690,7 +6031,8 @@ pub fn forward_batch_gpu_with_lora(
                         lora_active,
                         sc,
                         s,
-                    )
+                    )?;
+                    launch_layer_ortho_proj_gpu(weights, il, m, sc, s)
                 },
             )?;
             timings.gpu_moe_us = timings
@@ -5716,6 +6058,26 @@ pub fn forward_batch_gpu_with_lora(
                 &mut timings,
                 stream,
             )?;
+        }
+
+        if let Some(ref mut out_res) = extract_last_tok {
+            let mut last_streams = vec![0.0f32; s_cnt * d];
+            let byte_off = (m - 1).saturating_mul(s_cnt).saturating_mul(d).saturating_mul(4);
+            sc.d_streams
+                .download_at_async(byte_off, &mut last_streams, stream)?;
+            stream.synchronize()?;
+            let inv_s = 1.0f32 / (s_cnt as f32);
+            let mut mean = vec![0.0f32; d];
+            for s_idx in 0..s_cnt {
+                let src = &last_streams[s_idx * d..(s_idx + 1) * d];
+                for c in 0..d {
+                    mean[c] += src[c];
+                }
+            }
+            for v in &mut mean {
+                *v *= inv_s;
+            }
+            out_res.push(mean);
         }
 
         if collect_checkpoints {

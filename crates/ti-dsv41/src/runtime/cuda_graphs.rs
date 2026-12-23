@@ -323,14 +323,14 @@ impl Dsv41Runtime {
                         .launch(&self.stream)?;
                 } else if cap.active {
                     let g = self.stream.capture_graph(|_| {
-                        self.launch_layer_ffn_post(0, nt)?;
+                        self.launch_layer_ffn_post(il, 0, nt)?;
                         self.launch_pre_attn_for_target(target, il + 1, 0, nt, async_engram)
                     })?;
                     g.launch(&self.stream)?;
                     cap.cap_ffn_post.push(None);
                     cap.cap_ffn_post_next_pre.push(Some(g));
                 } else {
-                    self.launch_layer_ffn_post(0, nt)?;
+                    self.launch_layer_ffn_post(il, 0, nt)?;
                     self.launch_pre_attn_for_target(target, il + 1, 0, nt, async_engram)?;
                 }
                 Ok(true)
@@ -347,23 +347,23 @@ impl Dsv41Runtime {
                 } else if cap.active {
                     let g = self
                         .stream
-                        .capture_graph(|_| self.launch_layer_ffn_post(0, nt))?;
+                        .capture_graph(|_| self.launch_layer_ffn_post(il, 0, nt))?;
                     g.launch(&self.stream)?;
                     cap.cap_ffn_post.push(Some(g));
                     cap.cap_ffn_post_next_pre.push(None);
                 } else {
-                    self.launch_layer_ffn_post(0, nt)?;
+                    self.launch_layer_ffn_post(il, 0, nt)?;
                 }
                 Ok(false)
             }
         } else if self.cfg.hc_mult == 4 && (self.cfg.n_embd & 3) == 0 {
-            self.launch_layer_ffn_post(0, nt)?;
+            self.launch_layer_ffn_post(il, 0, nt)?;
             Ok(false)
         } else {
             let mut fsub = 0usize;
             while fsub < nt {
                 let fsm = (nt - fsub).min(ATTN_SUBCHUNK);
-                self.launch_layer_ffn_post(fsub, fsm)?;
+                self.launch_layer_ffn_post(il, fsub, fsm)?;
                 fsub += fsm;
             }
             Ok(false)

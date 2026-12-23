@@ -17,6 +17,12 @@ use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel};
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
+use ti_format::json::{parse_json, JVal};
+use ti_format::ortho_proj::{
+    build_ortho_proj_basis_f64, validate_proj_strength, write_ortho_proj_gguf, OrthoProjBasis,
+    OrthoProjBuildConfig, OrthoProjMode, MAX_HARMLESS_PCS, MAX_ORTHO_PROJ_RANK,
+    MAX_ORTHO_PROJ_SAMPLES,
+};
 
 fn run_profile_decode_kernels(rt: &Dsv41Runtime) -> Result<(), String> {
     self_test::profile_decode_kernels(rt)
@@ -1712,6 +1718,220 @@ fn run_build_shortlist(
     Ok(())
 }
 
+fn load_prompt_lines(path: &Path) -> Result<Vec<String>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("read prompts {}: {e}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("prompts file {} is empty", path.display()));
+    }
+    let extract_jval = |v: &JVal| -> Option<String> {
+        match v {
+            JVal::Str(s) => {
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            }
+            JVal::Obj(map) => {
+                for k in ["prompt", "text", "content", "instruction", "query"] {
+                    if let Some(JVal::Str(s)) = map.get(k) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            return Some(t.to_string());
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    if trimmed.starts_with('[') {
+        if let Ok(JVal::Arr(arr)) = parse_json(trimmed.as_bytes(), false) {
+            for item in &arr {
+                if let Some(s) = extract_jval(item) {
+                    out.push(s);
+                    if out.len() >= MAX_ORTHO_PROJ_SAMPLES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with('{') || t.starts_with('"') {
+                if let Ok(v) = parse_json(t.as_bytes(), false) {
+                    if let Some(s) = extract_jval(&v) {
+                        out.push(s);
+                        if out.len() >= MAX_ORTHO_PROJ_SAMPLES {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            out.push(t.to_string());
+            if out.len() >= MAX_ORTHO_PROJ_SAMPLES {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("prompts file {} yielded 0 prompts", path.display()));
+    }
+    Ok(out)
+}
+
+fn parse_layer_range(spec: &str, n_layers: usize) -> Result<Vec<usize>, String> {
+    if n_layers == 0 {
+        return Err("model has 0 layers".to_string());
+    }
+    let s = spec.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        let lo = n_layers / 5;
+        let hi = ((n_layers * 4) / 5).max(lo + 1).min(n_layers);
+        return Ok((lo..hi).collect());
+    }
+    if let Some((a, b)) = s.split_once("..=") {
+        let lo = a
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid --layers '{s}': {e}"))?;
+        let hi = b
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid --layers '{s}': {e}"))?;
+        if lo > hi || hi >= n_layers {
+            return Err(format!("invalid --layers '{s}' for n_layers={n_layers}"));
+        }
+        return Ok((lo..=hi).collect());
+    }
+    if let Some((a, b)) = s.split_once("..") {
+        let lo = a
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid --layers '{s}': {e}"))?;
+        let hi = b
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid --layers '{s}': {e}"))?;
+        if lo >= hi || hi > n_layers {
+            return Err(format!("invalid --layers '{s}' for n_layers={n_layers}"));
+        }
+        return Ok((lo..hi).collect());
+    }
+    Err(format!(
+        "invalid --layers '{s}' (expected auto, lo..hi, or lo..=hi)"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_extract_decensor_basis(
+    rt: &mut Dsv41Runtime,
+    harmful_path: &Path,
+    harmless_path: &Path,
+    calib_path: Option<&Path>,
+    out_path: &Path,
+    rank: usize,
+    strip_pcs: usize,
+    layers_spec: &str,
+    mode: OrthoProjMode,
+) -> Result<(), String> {
+    let vocab = BenchVocab::from_gguf(&rt.model)
+        .ok_or("missing tokenizer.ggml.tokens in GGUF metadata")?;
+    let harmful_prompts = load_prompt_lines(harmful_path)?;
+    let harmless_prompts = load_prompt_lines(harmless_path)?;
+    let calib_prompts = match calib_path {
+        Some(p) => load_prompt_lines(p)?,
+        None => Vec::new(),
+    };
+    let n_layers = rt.cfg.block_count;
+    let hidden_dim = rt.cfg.n_embd;
+    let selected_layers = parse_layer_range(layers_spec, n_layers)?;
+    let t0 = Instant::now();
+
+    let mut per_layer_harmful: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+    let mut per_layer_harmless: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+    let mut per_layer_calib: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+    for &il in &selected_layers {
+        per_layer_harmful.insert(il, Vec::with_capacity(harmful_prompts.len()));
+        per_layer_harmless.insert(il, Vec::with_capacity(harmless_prompts.len()));
+        if !calib_prompts.is_empty() {
+            per_layer_calib.insert(il, Vec::with_capacity(calib_prompts.len()));
+        }
+    }
+
+    for prompt in &harmful_prompts {
+        let ids = vocab.encode_chat_prompt(prompt, false);
+        let res = rt.extract_layer_residuals_f32(&ids)?;
+        for &il in &selected_layers {
+            if let Some(slot) = per_layer_harmful.get_mut(&il) {
+                slot.push(res[il].clone());
+            }
+        }
+    }
+    for prompt in &harmless_prompts {
+        let ids = vocab.encode_chat_prompt(prompt, false);
+        let res = rt.extract_layer_residuals_f32(&ids)?;
+        for &il in &selected_layers {
+            if let Some(slot) = per_layer_harmless.get_mut(&il) {
+                slot.push(res[il].clone());
+            }
+        }
+    }
+    for prompt in &calib_prompts {
+        let ids = vocab.encode_chat_prompt(prompt, false);
+        let res = rt.extract_layer_residuals_f32(&ids)?;
+        for &il in &selected_layers {
+            if let Some(slot) = per_layer_calib.get_mut(&il) {
+                slot.push(res[il].clone());
+            }
+        }
+    }
+
+    let bcfg = OrthoProjBuildConfig {
+        max_rank: rank,
+        strip_harmless_pcs: strip_pcs,
+        mode,
+        default_strength: 1.0,
+        threshold_quantile: None,
+    };
+    let basis = build_ortho_proj_basis_f64(
+        "deepseek41",
+        hidden_dim,
+        &per_layer_harmful,
+        &per_layer_harmless,
+        if calib_prompts.is_empty() {
+            None
+        } else {
+            Some(&per_layer_calib)
+        },
+        &bcfg,
+    )?;
+    write_ortho_proj_gguf(out_path, &basis)?;
+    println!(
+        "DSV41_EXTRACT_DECENSOR_BASIS_OK out={} arch={} hidden={} layers={} max_rank={} mode={} strip_pcs={} harmful={} harmless={} calib={} hash={:#018x} elapsed_ms={}",
+        out_path.display(),
+        basis.architecture,
+        basis.hidden_dim,
+        basis.active_layer_count(),
+        basis.max_rank,
+        basis.mode.as_str(),
+        basis.harmless_pcs_stripped,
+        harmful_prompts.len(),
+        harmless_prompts.len(),
+        calib_prompts.len(),
+        basis.proj_hash_u64(),
+        t0.elapsed().as_millis(),
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mut model_path: Option<PathBuf> = None;
@@ -1722,6 +1942,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut shortlist_corpus: Vec<String> = Vec::new();
     let mut shortlist_size: usize = 32_768;
     let mut shortlist_out: Option<PathBuf> = None;
+    let mut decensor_basis: Option<PathBuf> = None;
+    let mut decensor_strength: Option<f32> = None;
+    let mut decensor_mode: Option<OrthoProjMode> = None;
+    let mut extract_decensor_basis = false;
+    let mut harmful_path: Option<PathBuf> = None;
+    let mut harmless_path: Option<PathBuf> = None;
+    let mut calib_path: Option<PathBuf> = None;
+    let mut extract_rank: usize = 1;
+    let mut extract_strip_pcs: usize = MAX_HARMLESS_PCS;
+    let mut extract_layers = "auto".to_string();
+    let mut extract_mode = OrthoProjMode::HalfSpace;
     let mut ai = 1usize;
     while ai < args.len() {
         let a = &args[ai];
@@ -1794,6 +2025,115 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ai += 2;
         } else if let Some(val) = a.strip_prefix("--coh-mode=") {
             coh_mode_cli = Some(CohStreamMode::parse(val)?);
+            ai += 1;
+        } else if a == "--decensor-basis" {
+            let val = args
+                .get(ai + 1)
+                .ok_or("missing path after --decensor-basis")?;
+            decensor_basis = Some(PathBuf::from(val));
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--decensor-basis=") {
+            decensor_basis = Some(PathBuf::from(val));
+            ai += 1;
+        } else if a == "--decensor-strength" {
+            let val = args
+                .get(ai + 1)
+                .ok_or("missing float after --decensor-strength")?;
+            let parsed = val
+                .parse::<f32>()
+                .map_err(|e| format!("invalid --decensor-strength {val:?}: {e}"))?;
+            decensor_strength = Some(validate_proj_strength(parsed)?);
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--decensor-strength=") {
+            let parsed = val
+                .parse::<f32>()
+                .map_err(|e| format!("invalid --decensor-strength {val:?}: {e}"))?;
+            decensor_strength = Some(validate_proj_strength(parsed)?);
+            ai += 1;
+        } else if a == "--decensor-mode" {
+            let val = args
+                .get(ai + 1)
+                .ok_or("missing value after --decensor-mode (half|full)")?;
+            decensor_mode = Some(OrthoProjMode::from_str_mode(val)?);
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--decensor-mode=") {
+            decensor_mode = Some(OrthoProjMode::from_str_mode(val)?);
+            ai += 1;
+        } else if a == "--extract-decensor-basis" {
+            extract_decensor_basis = true;
+            ai += 1;
+        } else if a == "--harmful" {
+            let val = args.get(ai + 1).ok_or("missing path after --harmful")?;
+            harmful_path = Some(PathBuf::from(val));
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--harmful=") {
+            harmful_path = Some(PathBuf::from(val));
+            ai += 1;
+        } else if a == "--harmless" {
+            let val = args.get(ai + 1).ok_or("missing path after --harmless")?;
+            harmless_path = Some(PathBuf::from(val));
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--harmless=") {
+            harmless_path = Some(PathBuf::from(val));
+            ai += 1;
+        } else if a == "--calib" {
+            let val = args.get(ai + 1).ok_or("missing path after --calib")?;
+            calib_path = Some(PathBuf::from(val));
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--calib=") {
+            calib_path = Some(PathBuf::from(val));
+            ai += 1;
+        } else if a == "--rank" {
+            let val = args.get(ai + 1).ok_or("missing integer after --rank")?;
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|e| format!("invalid --rank {val:?}: {e}"))?;
+            if parsed == 0 || parsed > MAX_ORTHO_PROJ_RANK {
+                return Err(format!("--rank must be in 1..={MAX_ORTHO_PROJ_RANK}, got {parsed}").into());
+            }
+            extract_rank = parsed;
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--rank=") {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|e| format!("invalid --rank {val:?}: {e}"))?;
+            if parsed == 0 || parsed > MAX_ORTHO_PROJ_RANK {
+                return Err(format!("--rank must be in 1..={MAX_ORTHO_PROJ_RANK}, got {parsed}").into());
+            }
+            extract_rank = parsed;
+            ai += 1;
+        } else if a == "--strip-pcs" {
+            let val = args.get(ai + 1).ok_or("missing integer after --strip-pcs")?;
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|e| format!("invalid --strip-pcs {val:?}: {e}"))?;
+            if parsed > MAX_HARMLESS_PCS {
+                return Err(format!("--strip-pcs must be <= {MAX_HARMLESS_PCS}, got {parsed}").into());
+            }
+            extract_strip_pcs = parsed;
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--strip-pcs=") {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|e| format!("invalid --strip-pcs {val:?}: {e}"))?;
+            if parsed > MAX_HARMLESS_PCS {
+                return Err(format!("--strip-pcs must be <= {MAX_HARMLESS_PCS}, got {parsed}").into());
+            }
+            extract_strip_pcs = parsed;
+            ai += 1;
+        } else if a == "--layers" {
+            let val = args.get(ai + 1).ok_or("missing range after --layers")?;
+            extract_layers = val.clone();
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--layers=") {
+            extract_layers = val.to_string();
+            ai += 1;
+        } else if a == "--mode" {
+            let val = args.get(ai + 1).ok_or("missing value after --mode (half|full)")?;
+            extract_mode = OrthoProjMode::from_str_mode(val)?;
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--mode=") {
+            extract_mode = OrthoProjMode::from_str_mode(val)?;
             ai += 1;
         } else if a.starts_with('-') {
             return Err(format!("unknown argument {a:?}").into());
@@ -1871,6 +2211,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mem_avail_gib()
     );
     assert!(v_used_mib <= 21504.0, "VRAM limit exceeded: {v_used_mib}");
+
+    if extract_decensor_basis {
+        let hp = harmful_path
+            .as_deref()
+            .ok_or("--extract-decensor-basis requires --harmful <path>")?;
+        let bp = harmless_path
+            .as_deref()
+            .ok_or("--extract-decensor-basis requires --harmless <path>")?;
+        let op = shortlist_out
+            .as_deref()
+            .ok_or("--extract-decensor-basis requires --out <path.gguf>")?;
+        run_extract_decensor_basis(
+            &mut rt,
+            hp,
+            bp,
+            calib_path.as_deref(),
+            op,
+            extract_rank,
+            extract_strip_pcs,
+            &extract_layers,
+            extract_mode,
+        )?;
+        return Ok(());
+    }
+
+    if let Some(ref bp) = decensor_basis {
+        let basis = OrthoProjBasis::load_gguf(bp)?;
+        let strength = decensor_strength.unwrap_or(basis.default_strength);
+        rt.attach_ortho_proj(&basis, decensor_mode)?;
+        rt.set_default_proj_scale(strength)?;
+        println!(
+            "DSV41_DECENSOR_BASIS_OK path={} layers={} mode={} strength={:.3} vram_kib={:.1} hash={:#018x}",
+            bp.display(),
+            rt.ortho_proj_active_layers(),
+            rt.ortho_proj_mode().as_str(),
+            strength,
+            rt.ortho_proj_vram_bytes() as f64 / 1024.0,
+            rt.ortho_proj_hash(),
+        );
+    }
 
     let run_mcurve = std::env::var("TI_DSV41_BENCH_MCURVE").ok().as_deref() == Some("1");
     let run_spec = std::env::var("TI_DSV41_BENCH_SPEC").ok().as_deref() == Some("1");

@@ -6,6 +6,7 @@ pub mod cublas;
 pub mod cublaslt;
 pub mod ffi;
 pub mod graph_cache;
+pub mod ortho_proj_ptx;
 pub mod ptx;
 
 pub use arena::{
@@ -24,6 +25,9 @@ pub use cublaslt::{
     DEFAULT_CUBLASLT_CACHE_CAPACITY,
 };
 pub use graph_cache::{LruCacheCore, LruGraphCache, DEFAULT_GRAPH_CACHE_CAPACITY};
+pub use ortho_proj_ptx::{
+    DeviceOrthoProjLayer, OrthoProjPtx, ORTHO_PROJ_MAX_RANK, ORTHO_PROJ_STATIC_SMEM_BYTES,
+};
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::atomic::{AtomicU64, Ordering};

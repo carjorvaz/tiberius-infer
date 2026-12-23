@@ -176,6 +176,7 @@ pub struct Dsv41ModelRunner {
     prefix_index: Dsv41PrefixCacheIndex,
     prefix_snaps: Vec<(u64, Dsv41KvSnapshot)>,
     batch_lora_scales: Vec<f32>,
+    batch_proj_scales: Vec<f32>,
     suffix_sync_state: Option<(usize, usize)>,
     last_step_metrics: RunnerStepMetrics,
     pending_spec_start_pos: Option<usize>,
@@ -299,6 +300,7 @@ impl Dsv41ModelRunner {
             prefix_index: Dsv41PrefixCacheIndex::default_bounded(),
             prefix_snaps: Vec::with_capacity(8),
             batch_lora_scales: Vec::with_capacity(DSV41_MAX_SPEC_M),
+            batch_proj_scales: Vec::with_capacity(DSV41_MAX_SPEC_M),
             suffix_sync_state: None,
             last_step_metrics: RunnerStepMetrics::default(),
             pending_spec_start_pos: None,
@@ -594,6 +596,11 @@ impl ModelRunner for Dsv41ModelRunner {
     fn set_batch_lora_scales(&mut self, row_lora_scales: &[f32]) {
         self.batch_lora_scales.clear();
         self.batch_lora_scales.extend_from_slice(row_lora_scales);
+    }
+
+    fn set_batch_proj_scales(&mut self, row_proj_scales: &[f32]) {
+        self.batch_proj_scales.clear();
+        self.batch_proj_scales.extend_from_slice(row_proj_scales);
     }
 
     fn reserve_positions(
@@ -1086,6 +1093,12 @@ impl Dsv41ModelRunner {
         } else {
             self.rt.set_batch_lora_scales(&[]);
         }
+        if self.batch_proj_scales.len() >= end {
+            self.rt
+                .set_batch_proj_scales(&self.batch_proj_scales[start..end]);
+        } else {
+            self.rt.set_batch_proj_scales(&[]);
+        }
     }
 
     fn forward_single_slot_readout(
@@ -1464,6 +1477,7 @@ impl Dsv41ModelRunner {
             lg
         };
         self.batch_lora_scales.clear();
+        self.batch_proj_scales.clear();
 
         let d_hits = self.rt.vcache.hits.saturating_sub(prev_hits);
         let d_acc = self.rt.vcache.accesses.saturating_sub(prev_accesses);

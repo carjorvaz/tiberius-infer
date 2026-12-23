@@ -34,6 +34,7 @@ pub mod miri_unsafe;
 pub mod muse_dst;
 pub mod nemochonk_dst;
 pub mod oracle_quants;
+pub mod ortho_proj_oracle;
 pub mod protocol_dst;
 pub mod qwen4_dst;
 pub mod sched_dst;
@@ -79,6 +80,7 @@ pub const SUITE_NAMES: &[&str] = &[
     "diff_nemochonk",
     "diff_qwen4",
     "diff_roofline_cuda",
+    "ortho_proj_oracle",
 ];
 
 pub fn run_dst(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
@@ -143,6 +145,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "diff_nemochonk" => Ok(vec![diff_nemochonk::run(cfg)?]),
         "diff_qwen4" => Ok(vec![diff_qwen4::run(cfg)?]),
         "diff_roofline_cuda" => Ok(vec![diff_roofline_cuda::run(cfg)?]),
+        "ortho_proj_oracle" => Ok(vec![ortho_proj_oracle::run(cfg)?]),
         other => Err(SimFailure::new(
             "ti_sim",
             "cli_dispatch",

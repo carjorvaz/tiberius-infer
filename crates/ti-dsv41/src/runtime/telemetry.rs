@@ -16,6 +16,8 @@ pub struct Dsv41PhaseTelemetry {
     pub decode_tokens: u64,
     pub steps: u64,
     pub gpu_trunk_us: u64,
+    pub prefill_gpu_trunk_us: u64,
+    pub decode_gpu_trunk_us: u64,
     pub cpu_moe_us: u64,
     pub pcie_dma_us: u64,
     pub kv_attn_us: u64,
@@ -52,6 +54,12 @@ impl Dsv41PhaseTelemetry {
         self.decode_tokens = self.decode_tokens.saturating_add(other.decode_tokens);
         self.steps = self.steps.saturating_add(other.steps);
         self.gpu_trunk_us = self.gpu_trunk_us.saturating_add(other.gpu_trunk_us);
+        self.prefill_gpu_trunk_us = self
+            .prefill_gpu_trunk_us
+            .saturating_add(other.prefill_gpu_trunk_us);
+        self.decode_gpu_trunk_us = self
+            .decode_gpu_trunk_us
+            .saturating_add(other.decode_gpu_trunk_us);
         self.cpu_moe_us = self.cpu_moe_us.saturating_add(other.cpu_moe_us);
         self.pcie_dma_us = self.pcie_dma_us.saturating_add(other.pcie_dma_us);
         self.kv_attn_us = self.kv_attn_us.saturating_add(other.kv_attn_us);
@@ -428,10 +436,35 @@ impl Dsv41Runtime {
     }
 
     pub(super) fn record_step_other_us(&mut self, prev: &Dsv41PhaseTelemetry, step_total_us: u64) {
-        let accounted = self
+        let trunk_delta = self
             .phase_telemetry
             .gpu_trunk_us
-            .saturating_sub(prev.gpu_trunk_us)
+            .saturating_sub(prev.gpu_trunk_us);
+        let pref_toks = self
+            .phase_telemetry
+            .prefill_tokens
+            .saturating_sub(prev.prefill_tokens);
+        let dec_toks = self
+            .phase_telemetry
+            .decode_tokens
+            .saturating_sub(prev.decode_tokens);
+        let tot_toks = pref_toks.saturating_add(dec_toks);
+        let pref_trunk = if tot_toks == 0 || pref_toks == 0 {
+            0
+        } else if dec_toks == 0 {
+            trunk_delta
+        } else {
+            ((trunk_delta as u128).saturating_mul(pref_toks as u128) / (tot_toks as u128)) as u64
+        };
+        self.phase_telemetry.prefill_gpu_trunk_us = self
+            .phase_telemetry
+            .prefill_gpu_trunk_us
+            .saturating_add(pref_trunk);
+        self.phase_telemetry.decode_gpu_trunk_us = self
+            .phase_telemetry
+            .decode_gpu_trunk_us
+            .saturating_add(trunk_delta.saturating_sub(pref_trunk));
+        let accounted = trunk_delta
             .saturating_add(
                 self.phase_telemetry
                     .kv_attn_us

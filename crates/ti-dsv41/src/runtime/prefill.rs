@@ -6,6 +6,7 @@ use ti_cuda::{
     CUDA_R_16F, CUDA_R_32F,
 };
 use ti_format::gguf::GgmlType;
+use ti_format::ortho_proj::{apply_ortho_proj_layer_f32, validate_proj_strength};
 
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
@@ -5936,6 +5937,18 @@ impl Dsv41Runtime {
         } else {
             Vec::new()
         };
+        let span_proj_scales = if self.ortho_proj_active_layers > 0
+            && self.pending_row_proj_scales.len() == span_len
+        {
+            let v = core::mem::take(&mut self.pending_row_proj_scales);
+            for &s in &v {
+                let _ = validate_proj_strength(s)?;
+            }
+            v
+        } else {
+            self.pending_row_proj_scales.clear();
+            Vec::new()
+        };
 
         let half_chunk = self.max_chunk / 2;
         let can_ping_pong = half_chunk > ATTN_SUBCHUNK
@@ -7327,6 +7340,27 @@ impl Dsv41Runtime {
                         d,
                         Some(self.pool),
                     );
+                    if let Some(ref lb) = self.layers[il].ortho_proj_host {
+                        let mode = self.ortho_proj_mode;
+                        for tok_off in 0..take {
+                            let global_r = r0 + tok_off;
+                            let ps = if span_proj_scales.len() == span_len {
+                                span_proj_scales[global_r]
+                            } else {
+                                self.default_proj_scale
+                            };
+                            if ps != 0.0 {
+                                apply_ortho_proj_layer_f32(
+                                    &mut scratch.span_inp
+                                        [global_r * hc * d..(global_r + 1) * hc * d],
+                                    d,
+                                    lb,
+                                    ps,
+                                    mode,
+                                )?;
+                            }
+                        }
+                    }
                     if !has_s1 && si + 1 < n_stripes {
                         let next_r0 = (si + 1) * pin_rows_cap;
                         let next_take = (span_len - next_r0).min(pin_rows_cap);
@@ -7357,6 +7391,25 @@ impl Dsv41Runtime {
                     d,
                     Some(self.pool),
                 );
+                if let Some(ref lb) = self.layers[il].ortho_proj_host {
+                    let mode = self.ortho_proj_mode;
+                    for r in 0..span_len {
+                        let ps = if span_proj_scales.len() == span_len {
+                            span_proj_scales[r]
+                        } else {
+                            self.default_proj_scale
+                        };
+                        if ps != 0.0 {
+                            apply_ortho_proj_layer_f32(
+                                &mut scratch.span_inp[r * hc * d..(r + 1) * hc * d],
+                                d,
+                                lb,
+                                ps,
+                                mode,
+                            )?;
+                        }
+                    }
+                }
             }
             self.phase_telemetry.gpu_trunk_us = self
                 .phase_telemetry
@@ -7382,7 +7435,8 @@ impl Dsv41Runtime {
             }
             {
                 let eids = core::mem::take(&mut self.access_eids);
-                let res = self.record_and_promote_vcache(il, &eids, false, 0.999, 1.25);
+                let hyst = self.runtime_cfg.vcache_hysteresis;
+                let res = self.record_and_promote_vcache(il, &eids, false, 0.999, hyst);
                 self.access_eids = eids;
                 res?;
             }
@@ -7472,6 +7526,13 @@ impl Dsv41Runtime {
         } else {
             Vec::new()
         };
+        let all_proj_scales = if self.ortho_proj_active_layers > 0
+            && self.pending_row_proj_scales.len() == tokens.len()
+        {
+            core::mem::take(&mut self.pending_row_proj_scales)
+        } else {
+            Vec::new()
+        };
         let max_lm_span = spans
             .iter()
             .filter(|sp| sp.len > self.max_chunk)
@@ -7494,6 +7555,11 @@ impl Dsv41Runtime {
                     self.pending_row_lora_scales.clear();
                     self.pending_row_lora_scales
                         .extend_from_slice(&all_lora_scales[sp.offset..sp.offset + sp.len]);
+                }
+                if all_proj_scales.len() == tokens.len() {
+                    self.pending_row_proj_scales.clear();
+                    self.pending_row_proj_scales
+                        .extend_from_slice(&all_proj_scales[sp.offset..sp.offset + sp.len]);
                 }
                 out = if sp.len <= self.max_chunk {
                     self.forward_chunk_impl_slot_readout(

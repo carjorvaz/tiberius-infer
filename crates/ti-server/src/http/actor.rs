@@ -4,7 +4,10 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ti_format::lora::{adapter_cache_key, validate_lora_scale};
+use ti_format::lora::validate_lora_scale;
+use ti_format::ortho_proj::{
+    composite_adapter_cache_key, validate_proj_strength, OrthoProjMode,
+};
 use ti_sched::{
     AtomicPromptProgressTable, EngineMetrics, FinishReason, ModelRunner, Priority, PromptProgress,
     RequestAdapter, RequestOptions, RequestSubmission, SamplingParams, Scheduler, SchedulerConfig,
@@ -100,51 +103,125 @@ pub struct ServerLoraConfig {
     pub default_scale: f32,
 }
 
-pub fn resolve_lora_request(
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerOrthoProjConfig {
+    pub alias: String,
+    pub combo_alias: Option<String>,
+    pub proj_hash: u64,
+    pub default_strength: f32,
+    pub mode: OrthoProjMode,
+}
+
+fn effective_combo_alias(base_model_id: &str, pc: &ServerOrthoProjConfig) -> String {
+    match pc.combo_alias.as_deref() {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => format!("{base_model_id}-uncensored-decensored"),
+    }
+}
+
+pub fn resolve_adapter_request(
     base_model_id: &str,
     lora_cfg: Option<&ServerLoraConfig>,
+    proj_cfg: Option<&ServerOrthoProjConfig>,
     req_model: Option<&str>,
-    explicit_scale: Option<f32>,
+    explicit_lora_scale: Option<f32>,
+    explicit_decensor_strength: Option<f32>,
 ) -> Result<(String, RequestAdapter), String> {
     let echoed_model = req_model
         .filter(|s| !s.is_empty())
         .unwrap_or(base_model_id)
         .to_string();
     let active_lora = lora_cfg.filter(|c| c.adapter_hash != 0);
-    let adapter = match explicit_scale {
+    let active_proj = proj_cfg.filter(|c| c.proj_hash != 0);
+    let combo_alias = match (active_lora, active_proj) {
+        (Some(_), Some(pc)) => Some(effective_combo_alias(base_model_id, pc)),
+        _ => None,
+    };
+    let is_combo_alias = combo_alias
+        .as_deref()
+        .zip(req_model)
+        .map(|(a, m)| a == m)
+        .unwrap_or(false);
+    let is_lora_alias = active_lora
+        .zip(req_model)
+        .map(|(lc, m)| lc.alias == m)
+        .unwrap_or(false);
+    let is_proj_alias = active_proj
+        .zip(req_model)
+        .map(|(pc, m)| pc.alias == m)
+        .unwrap_or(false);
+
+    let lora_scale = match explicit_lora_scale {
         Some(raw) => {
             let s = validate_lora_scale(raw)?;
-            if s > 0.0 {
-                let Some(lc) = active_lora else {
-                    return Err(
-                        "lora_scale > 0 requested but no LoRA adapter is loaded on this server"
-                            .to_string(),
-                    );
-                };
-                RequestAdapter {
-                    lora_scale: s,
-                    adapter_key: adapter_cache_key(lc.adapter_hash, s),
+            if s > 0.0 && active_lora.is_none() {
+                return Err(
+                    "lora_scale > 0 requested but no LoRA adapter is loaded on this server"
+                        .to_string(),
+                );
+            }
+            s
+        }
+        None => {
+            if is_lora_alias || is_combo_alias {
+                match active_lora {
+                    Some(lc) => validate_lora_scale(lc.default_scale)?,
+                    None => 0.0,
                 }
             } else {
-                RequestAdapter::default()
+                0.0
             }
         }
-        None => match (active_lora, req_model) {
-            (Some(lc), Some(m)) if m == lc.alias => {
-                let s = validate_lora_scale(lc.default_scale)?;
-                if s > 0.0 {
-                    RequestAdapter {
-                        lora_scale: s,
-                        adapter_key: adapter_cache_key(lc.adapter_hash, s),
-                    }
-                } else {
-                    RequestAdapter::default()
-                }
-            }
-            _ => RequestAdapter::default(),
-        },
     };
+
+    let proj_scale = match explicit_decensor_strength {
+        Some(raw) => {
+            let s = validate_proj_strength(raw)?;
+            if s > 0.0 && active_proj.is_none() {
+                return Err(
+                    "decensor_strength > 0 requested but no --decensor-basis is loaded on this server"
+                        .to_string(),
+                );
+            }
+            s
+        }
+        None => {
+            if is_proj_alias || is_combo_alias {
+                match active_proj {
+                    Some(pc) => validate_proj_strength(pc.default_strength)?,
+                    None => 0.0,
+                }
+            } else {
+                0.0
+            }
+        }
+    };
+
+    let lora_hash = active_lora.map(|c| c.adapter_hash).unwrap_or(0);
+    let proj_hash = active_proj.map(|c| c.proj_hash).unwrap_or(0);
+    let proj_mode = active_proj
+        .map(|c| c.mode)
+        .unwrap_or(OrthoProjMode::HalfSpace);
+    let adapter_key =
+        composite_adapter_cache_key(lora_hash, lora_scale, proj_hash, proj_scale, proj_mode);
+    let adapter = RequestAdapter::with_proj(lora_scale, proj_scale, adapter_key);
     Ok((echoed_model, adapter))
+}
+
+pub fn resolve_lora_request(
+    base_model_id: &str,
+    lora_cfg: Option<&ServerLoraConfig>,
+    req_model: Option<&str>,
+    explicit_scale: Option<f32>,
+) -> Result<(String, RequestAdapter), String> {
+    resolve_adapter_request(
+        base_model_id,
+        lora_cfg,
+        None,
+        req_model,
+        explicit_scale,
+        None,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -758,6 +835,7 @@ pub struct EngineHandle {
     pub phase_telemetry: Arc<AtomicPhaseTelemetry>,
     pub cfg: ServerConfig,
     pub lora_cfg: Option<ServerLoraConfig>,
+    pub proj_cfg: Option<ServerOrthoProjConfig>,
     failed_errors: Arc<Mutex<FailedRequestErrors>>,
     pub(super) shutdown_flag: Arc<AtomicBool>,
     worker_thread: thread::Thread,
@@ -857,7 +935,27 @@ impl EngineHandle {
         think_wrap_frac: f32,
         lora_cfg: Option<ServerLoraConfig>,
     ) -> Result<Arc<Self>, String> {
-        Self::try_spawn_with_caps_and_lora(
+        Self::try_spawn_with_adapters(
+            runner,
+            sched_cfg,
+            tokenizer,
+            srv_cfg,
+            think_wrap_frac,
+            lora_cfg,
+            None,
+        )
+    }
+
+    pub fn try_spawn_with_adapters<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
+        runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Hy4Tokenizer,
+        srv_cfg: ServerConfig,
+        think_wrap_frac: f32,
+        lora_cfg: Option<ServerLoraConfig>,
+        proj_cfg: Option<ServerOrthoProjConfig>,
+    ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_caps_and_adapters(
             runner,
             sched_cfg,
             Arc::new(tokenizer),
@@ -866,6 +964,7 @@ impl EngineHandle {
             MAX_CONTROL_QUEUE,
             think_wrap_frac,
             lora_cfg,
+            proj_cfg,
         )
     }
 
@@ -878,7 +977,7 @@ impl EngineHandle {
         max_control_queue: usize,
         think_wrap_frac: f32,
     ) -> Result<Arc<Self>, String> {
-        Self::try_spawn_with_caps_and_lora(
+        Self::try_spawn_with_caps_and_adapters(
             runner,
             sched_cfg,
             tokenizer,
@@ -887,11 +986,38 @@ impl EngineHandle {
             max_control_queue,
             think_wrap_frac,
             None,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn try_spawn_with_caps_and_lora<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
+        runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Arc<Hy4Tokenizer>,
+        srv_cfg: ServerConfig,
+        max_queue: usize,
+        max_control_queue: usize,
+        think_wrap_frac: f32,
+        lora_cfg: Option<ServerLoraConfig>,
+    ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_caps_and_adapters(
+            runner,
+            sched_cfg,
+            tokenizer,
+            srv_cfg,
+            max_queue,
+            max_control_queue,
+            think_wrap_frac,
+            lora_cfg,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_spawn_with_caps_and_adapters<
+        R: ModelRunner + PhaseMetricsSnapshot + Send + 'static,
+    >(
         runner: R,
         mut sched_cfg: SchedulerConfig,
         tokenizer: Arc<Hy4Tokenizer>,
@@ -900,6 +1026,7 @@ impl EngineHandle {
         max_control_queue: usize,
         think_wrap_frac: f32,
         lora_cfg: Option<ServerLoraConfig>,
+        proj_cfg: Option<ServerOrthoProjConfig>,
     ) -> Result<Arc<Self>, String> {
         if max_queue == 0 {
             return Err("max_queue must be >= 1".to_string());
@@ -1276,6 +1403,7 @@ impl EngineHandle {
             phase_telemetry,
             cfg: srv_cfg,
             lora_cfg,
+            proj_cfg,
             failed_errors,
             shutdown_flag,
             worker_thread,
@@ -1318,16 +1446,51 @@ impl EngineHandle {
         )
     }
 
+    pub fn served_model_ids(&self) -> Vec<String> {
+        let mut ids = Vec::with_capacity(4);
+        ids.push(self.cfg.model_id.clone());
+        let active_lora = self.lora_cfg.as_ref().filter(|c| c.adapter_hash != 0);
+        let active_proj = self.proj_cfg.as_ref().filter(|c| c.proj_hash != 0);
+        if let Some(lc) = active_lora {
+            if !ids.contains(&lc.alias) {
+                ids.push(lc.alias.clone());
+            }
+        }
+        if let Some(pc) = active_proj {
+            if !ids.contains(&pc.alias) {
+                ids.push(pc.alias.clone());
+            }
+            if active_lora.is_some() {
+                let combo = effective_combo_alias(&self.cfg.model_id, pc);
+                if !ids.contains(&combo) {
+                    ids.push(combo);
+                }
+            }
+        }
+        ids
+    }
+
     pub fn resolve_request_adapter(
         &self,
         req_model: Option<&str>,
         explicit_scale: Option<f32>,
     ) -> Result<(String, RequestAdapter), String> {
-        resolve_lora_request(
+        self.resolve_request_adapters(req_model, explicit_scale, None)
+    }
+
+    pub fn resolve_request_adapters(
+        &self,
+        req_model: Option<&str>,
+        explicit_lora_scale: Option<f32>,
+        explicit_decensor_strength: Option<f32>,
+    ) -> Result<(String, RequestAdapter), String> {
+        resolve_adapter_request(
             &self.cfg.model_id,
             self.lora_cfg.as_ref(),
+            self.proj_cfg.as_ref(),
             req_model,
-            explicit_scale,
+            explicit_lora_scale,
+            explicit_decensor_strength,
         )
     }
 

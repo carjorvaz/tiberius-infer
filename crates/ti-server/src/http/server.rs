@@ -314,23 +314,18 @@ fn dispatch_request_with_probe<W: Write, P: DisconnectProbe>(
         }
         ("GET", "/v1/models") => {
             let now = unix_secs();
-            let mut entries = format!(
-                "{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"tiberius-infer\",\"context_length\":{},\"max_model_len\":{}}}",
-                json_escape(&engine.cfg.model_id),
-                now,
-                engine.cfg.max_context,
-                engine.cfg.max_context,
-            );
-            if let Some(ref lc) = engine.lora_cfg {
-                if lc.adapter_hash != 0 {
-                    entries.push_str(&format!(
-                        ",{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"tiberius-infer\",\"context_length\":{},\"max_model_len\":{}}}",
-                        json_escape(&lc.alias),
-                        now,
-                        engine.cfg.max_context,
-                        engine.cfg.max_context,
-                    ));
+            let mut entries = String::new();
+            for (idx, mid) in engine.served_model_ids().iter().enumerate() {
+                if idx > 0 {
+                    entries.push(',');
                 }
+                entries.push_str(&format!(
+                    "{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"tiberius-infer\",\"context_length\":{},\"max_model_len\":{}}}",
+                    json_escape(mid),
+                    now,
+                    engine.cfg.max_context,
+                    engine.cfg.max_context,
+                ));
             }
             let body = format!("{{\"object\":\"list\",\"data\":[{entries}]}}");
             write_response(w, "200 OK", "application/json", body.as_bytes(), req.close_conn)

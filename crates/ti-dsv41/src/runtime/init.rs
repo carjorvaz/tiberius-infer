@@ -5,16 +5,17 @@ use std::time::{Duration, Instant};
 use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, CudaModule, CudaStream};
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::LoraAdapter;
+use ti_format::ortho_proj::OrthoProjMode;
 use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleConfig, DaxThrottleState};
 use ti_moe::thermal::OptaneThermalPoller;
 
 use crate::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
     build_r4_prewarm_vram_mask, compute_r4_budget_plan, effective_pre_dspark_zone_a_avail_mib,
-    estimate_dspark_r4_reserve_mib_from_file_bytes, is_h1_full_r4_coverage, linux_zone_a_mem_bytes,
-    r4_matrix_bytes, should_recycle_r4_on_vcache_promote,
-    should_use_inclusive_r4_prewarm_with_excl, R4BudgetInput, R4IdlePauseGuard,
-    DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_MAX_MIB,
+    estimate_dspark_r4_reserve_mib_from_file_bytes, estimate_dspark_r4_reserve_mib_from_gguf_path,
+    is_h1_full_r4_coverage, linux_zone_a_mem_bytes, r4_matrix_bytes,
+    should_recycle_r4_on_vcache_promote, should_use_inclusive_r4_prewarm_with_excl, R4BudgetInput,
+    R4IdlePauseGuard, DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_MAX_MIB,
 };
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::engram::engram_row_bytes;
@@ -835,6 +836,8 @@ impl Dsv41Runtime {
                 wo_b_lora: None,
                 ffn_down_shexp_lora: None,
                 engram_kv_lora: None,
+                ortho_proj: None,
+                ortho_proj_host: None,
             });
         }
 
@@ -993,6 +996,7 @@ impl Dsv41Runtime {
         }
         let engram_kv_proj = ctx.alloc_bytes(ATTN_SUBCHUNK * (hc + 1) * d * 4)?;
         let d_lora_scales = ctx.alloc_bytes(max_chunk * 4)?;
+        let d_proj_scales = ctx.alloc_bytes(max_chunk * 4)?;
 
         let pin_emb = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_pos = ctx.alloc_pinned_bytes(max_chunk * 4)?;
@@ -1018,6 +1022,7 @@ impl Dsv41Runtime {
             }
         }
         let pin_lora_scales = ctx.alloc_pinned_bytes(max_chunk * 4)?;
+        let pin_proj_scales = ctx.alloc_pinned_bytes(max_chunk * 4)?;
         let h_pcie_stage = [
             ctx.alloc_pinned_bytes(pcie_pin_stride)?,
             ctx.alloc_pinned_bytes(pcie_pin_stride)?,
@@ -1097,11 +1102,18 @@ impl Dsv41Runtime {
         };
         let mut rt_cfg = rt_cfg;
         if dspark_gguf_present && rt_cfg.r4_dspark_reserve_mib.is_none() {
-            rt_cfg.r4_dspark_reserve_mib = rt_cfg
-                .dspark_gguf
-                .as_ref()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| estimate_dspark_r4_reserve_mib_from_file_bytes(m.len()));
+            rt_cfg.r4_dspark_reserve_mib = rt_cfg.dspark_gguf.as_ref().and_then(|p| {
+                estimate_dspark_r4_reserve_mib_from_gguf_path(
+                    p,
+                    rt_cfg.dspark_q2k_r4,
+                    detected_dax,
+                )
+                .or_else(|| {
+                    std::fs::metadata(p)
+                        .ok()
+                        .map(|m| estimate_dspark_r4_reserve_mib_from_file_bytes(m.len()))
+                })
+            });
         }
         let dspark_res_eff = if dspark_gguf_present {
             rt_cfg
@@ -1559,6 +1571,7 @@ impl Dsv41Runtime {
             engram_rows_dev,
             engram_kv_proj,
             d_lora_scales,
+            d_proj_scales,
             pin_emb,
             pin_engram_rows,
             pin_pos,
@@ -1577,6 +1590,7 @@ impl Dsv41Runtime {
             pin_compact_inv_temps,
             pin_compact_out,
             pin_lora_scales,
+            pin_proj_scales,
             h_pcie_stage,
             lora_active: false,
             lora_hash,
@@ -1585,6 +1599,15 @@ impl Dsv41Runtime {
             lora_skipped_3d_pairs,
             pending_row_lora_scales: Vec::with_capacity(max_chunk),
             default_lora_scale: 0.0,
+            ortho_proj_ptx: None,
+            ortho_proj_active: false,
+            ortho_proj_mode: OrthoProjMode::HalfSpace,
+            ortho_proj_hash: 0,
+            ortho_proj_active_layers: 0,
+            ortho_proj_vram_bytes: 0,
+            pending_row_proj_scales: Vec::with_capacity(max_chunk),
+            default_proj_scale: 0.0,
+            extract_last_tok_residuals: None,
             exp_pairs,
             gpu_hits: Vec::with_capacity(cfg.n_expert),
             pcie_misses: Vec::with_capacity(cfg.n_expert),
@@ -1790,8 +1813,10 @@ impl Dsv41Runtime {
     }
 
     pub(super) fn poll_vcache_and_repack(&mut self) -> Result<(), String> {
-        self.vcache.poll_completions(&self.moe)?;
-        self.repack_pending_vcache_slots()?;
+        if self.vcache.has_pending_promotions() {
+            self.vcache.poll_completions(&self.moe)?;
+            self.repack_pending_vcache_slots()?;
+        }
         self.sync_soa_repack_on_main_stream()
     }
 
@@ -1829,8 +1854,10 @@ impl Dsv41Runtime {
             }
             return self.repack_pending_vcache_slots();
         }
-        self.vcache.poll_completions(&self.moe)?;
-        self.repack_pending_vcache_slots()?;
+        if self.vcache.has_pending_promotions() {
+            self.vcache.poll_completions(&self.moe)?;
+            self.repack_pending_vcache_slots()?;
+        }
         self.sync_soa_repack_on_main_stream()?;
         if eff_promote && self.runtime_cfg.vcache_r4_dma && self.runtime_cfg.vcache_r4_pin_mib > 0 {
             let _ = self.vcache.try_register_r4_slabs_capped(

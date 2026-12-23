@@ -578,7 +578,11 @@ impl<R: ModelRunner> Scheduler<R> {
                 self.cfg.max_pending
             ));
         }
-        let adapter = RequestAdapter::new(opts.adapter.lora_scale, opts.adapter.adapter_key);
+        let adapter = RequestAdapter::with_proj(
+            opts.adapter.lora_scale,
+            opts.adapter.proj_scale,
+            opts.adapter.adapter_key,
+        );
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         let priority = req.priority;
         let entry = PendingRequest::Fresh {

@@ -198,6 +198,11 @@ impl<R: ModelRunner> Scheduler<R> {
                 .map(|&idx| self.running[idx].adapter.lora_scale)
                 .collect();
             self.runner.set_batch_lora_scales(&row_lora_scales);
+            let row_proj_scales: Vec<f32> = batch_req_idx
+                .iter()
+                .map(|&idx| self.running[idx].adapter.proj_scale)
+                .collect();
+            self.runner.set_batch_proj_scales(&row_proj_scales);
             if use_compact_with_z {
                 let row_margins: Vec<f32> = batch_req_idx
                     .iter()
@@ -580,6 +585,9 @@ impl<R: ModelRunner> Scheduler<R> {
                             let row_lora_scales =
                                 vec![self.running[0].adapter.lora_scale; 1 + m];
                             self.runner.set_batch_lora_scales(&row_lora_scales);
+                            let row_proj_scales =
+                                vec![self.running[0].adapter.proj_scale; 1 + m];
+                            self.runner.set_batch_proj_scales(&row_proj_scales);
                             if use_compact_with_z {
                                 let row_margins = vec![
                                     logit_row_margin_with_z(&self.running[0].sampling);

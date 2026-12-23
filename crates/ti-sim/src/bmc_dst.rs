@@ -2320,6 +2320,7 @@ pub use crate::bmc_server::{
     run_bmc_server, run_bmc_server_anthropic_sse, run_bmc_server_openai_sse,
 };
 pub use crate::lora_dst::run_bmc_lora;
+pub use crate::ortho_proj_oracle::run_bmc_ortho_proj;
 
 pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
@@ -2335,7 +2336,8 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let dsv41 = run_bmc_dsv41()?;
     let hy4 = run_bmc_hy4()?;
     let server = run_bmc_server()?;
-    report.seeds_run = 12;
+    let ortho = run_bmc_ortho_proj()?;
+    report.seeds_run = 13;
     report.ticks_total = kv.transitions_checked
         + sched.transitions_checked
         + moe.transitions_checked
@@ -2347,7 +2349,8 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + qwen4.transitions_checked
         + dsv41.transitions_checked
         + hy4.transitions_checked
-        + server.transitions_checked;
+        + server.transitions_checked
+        + ortho.transitions_checked;
     report.checks_passed = kv.checks_passed
         + sched.checks_passed
         + moe.checks_passed
@@ -2359,6 +2362,7 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + qwen4.checks_passed
         + dsv41.checks_passed
         + hy4.checks_passed
-        + server.checks_passed;
+        + server.checks_passed
+        + ortho.checks_passed;
     Ok(report)
 }

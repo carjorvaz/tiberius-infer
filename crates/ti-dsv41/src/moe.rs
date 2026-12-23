@@ -45,6 +45,7 @@ pub const fn choose_stage1_schedule(
     nt: usize,
     n_workers: usize,
 ) -> Stage1Schedule {
+    let _ = nt;
     if ff == 0 || ff % QK_K != 0 {
         return Stage1Schedule::Unfused;
     }
@@ -53,18 +54,10 @@ pub const fn choose_stage1_schedule(
     }
     let nb_ff = ff / QK_K;
     let total_blks = n_sub_batches.saturating_mul(nb_ff);
-    if total_blks >= 2 * n_workers && total_blks % n_workers == 0 {
+    if total_blks >= n_workers.saturating_mul(2) {
         return Stage1Schedule::Direct256;
     }
-    if nt > 8 && total_blks >= 3 * n_workers {
-        return Stage1Schedule::Direct256;
-    }
-    if nt >= 2 && nt <= 8 && total_blks >= 6 * n_workers {
-        return Stage1Schedule::Direct256;
-    }
-    if total_blks.saturating_mul(2) >= 2 * n_workers
-        && total_blks.saturating_mul(2) % n_workers == 0
-    {
+    if total_blks >= n_workers {
         return Stage1Schedule::Sub128;
     }
     Stage1Schedule::Sub64

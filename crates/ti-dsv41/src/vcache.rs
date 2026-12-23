@@ -18,14 +18,73 @@ use crate::cpu_iq::Dsv41CpuPool;
 use crate::moe::CpuMoeExperts;
 
 pub const DSV41_VRAM_HARD_CAP_BYTES: usize = 20_700usize * 1024 * 1024;
+pub const R4_PIN_MEMLOCK_HEADROOM_BYTES: usize = 512 * 1024 * 1024;
 const VPROM_RING_LEN: usize = 40;
 const PRELOAD_BATCH: usize = 8;
 const HOST_PAGE_SIZE: usize = 4096;
 
 #[cfg(target_os = "linux")]
+#[repr(C)]
+struct RLimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+#[cfg(target_os = "linux")]
 extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
     fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    fn getrlimit(resource: i32, rlim: *mut RLimit) -> i32;
+}
+
+#[inline]
+pub const fn effective_r4_pin_cap_bytes(
+    requested_bytes: usize,
+    memlock_soft_limit_bytes: Option<u64>,
+) -> usize {
+    if requested_bytes == 0 {
+        return 0;
+    }
+    let Some(limit) = memlock_soft_limit_bytes else {
+        return requested_bytes;
+    };
+    if limit == u64::MAX {
+        return requested_bytes;
+    }
+    let avail_u64 = limit.saturating_sub(R4_PIN_MEMLOCK_HEADROOM_BYTES as u64);
+    if avail_u64 >= usize::MAX as u64 {
+        requested_bytes
+    } else {
+        let avail = avail_u64 as usize;
+        if avail < requested_bytes {
+            avail
+        } else {
+            requested_bytes
+        }
+    }
+}
+
+pub fn linux_memlock_soft_limit_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        const RLIMIT_MEMLOCK: i32 = 8;
+        let mut rl = RLimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: rl is a valid stack-allocated RLimit passed to POSIX getrlimit(RLIMIT_MEMLOCK).
+        let rc = unsafe { getrlimit(RLIMIT_MEMLOCK, &mut rl as *mut RLimit) };
+        let eff = rl.rlim_cur.min(rl.rlim_max);
+        if rc != 0 || eff == u64::MAX {
+            None
+        } else {
+            Some(eff)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 #[inline]
@@ -839,10 +898,11 @@ impl Dsv41Vcache {
         moe: &CpuMoeExperts,
         max_pin_bytes: usize,
     ) -> usize {
+        let eff_cap = effective_r4_pin_cap_bytes(max_pin_bytes, linux_memlock_soft_limit_bytes());
         if !self.enabled
             || !self.vcache_r4_dma
             || !self.r4_zero_copy_safe
-            || max_pin_bytes == 0
+            || eff_cap == 0
             || self.pinned_dma.failed_attempts > 0
         {
             return 0;
@@ -852,8 +912,8 @@ impl Dsv41Vcache {
             if addr == 0 || len == 0 || self.pinned_dma.is_range_covered(addr, len) {
                 continue;
             }
-            if self.pinned_dma.registered_bytes.saturating_add(len) > max_pin_bytes {
-                break;
+            if self.pinned_dma.registered_bytes.saturating_add(len) > eff_cap {
+                continue;
             }
             if self.pinned_dma.try_register_region(ctx, addr as *const u8, len) {
                 newly_reg += 1;
@@ -1144,6 +1204,11 @@ impl Dsv41Vcache {
         }
         self.copy_stream.synchronize()?;
         Ok(())
+    }
+
+    #[inline]
+    pub fn has_pending_promotions(&self) -> bool {
+        self.enabled && self.vprom_ring.iter().any(|slot| slot.pending.is_some())
     }
 
     pub fn poll_completions(&mut self, _moe: &CpuMoeExperts) -> Result<(), String> {

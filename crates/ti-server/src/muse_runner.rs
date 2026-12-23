@@ -94,6 +94,18 @@ impl ModelRunner for MuseModelRunner {
         self.rt.allocate_seq(prompt_tokens)
     }
 
+    fn allocate_seq_with_adapter(
+        &mut self,
+        prompt_tokens: &[i32],
+        adapter_key: u64,
+    ) -> Result<SeqKvState, String> {
+        self.rt.allocate_seq_with_adapter(prompt_tokens, adapter_key)
+    }
+
+    fn set_batch_proj_scales(&mut self, row_proj_scales: &[f32]) {
+        self.rt.set_batch_proj_scales(row_proj_scales);
+    }
+
     fn reserve_positions(
         &mut self,
         seq: &mut SeqKvState,

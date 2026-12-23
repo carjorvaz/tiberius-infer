@@ -2,6 +2,7 @@ mod calibrate;
 mod oracle;
 mod self_test;
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,11 @@ use std::time::Instant;
 
 use ti_format::gguf::GgufModel;
 use ti_format::json::{parse_json, JVal};
+use ti_format::ortho_proj::{
+    build_ortho_proj_basis_f64, validate_proj_strength, write_ortho_proj_gguf, OrthoProjBasis,
+    OrthoProjBuildConfig, OrthoProjMode, MAX_HARMLESS_PCS, MAX_ORTHO_PROJ_RANK,
+    MAX_ORTHO_PROJ_SAMPLES,
+};
 use ti_kv::{KvDtype, PagedKvPool};
 use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::suffix::SuffixDraftConfig;
@@ -65,6 +71,17 @@ struct CliArgs {
     use_cuda_graphs: Option<bool>,
     device_id: i32,
     max_tokens: Option<usize>,
+    decensor_basis: Option<String>,
+    decensor_strength: Option<f32>,
+    decensor_mode: Option<OrthoProjMode>,
+    extract_decensor_basis: bool,
+    harmful_path: Option<String>,
+    harmless_path: Option<String>,
+    calib_path: Option<String>,
+    extract_rank: usize,
+    extract_strip_pcs: usize,
+    extract_layers: String,
+    extract_mode: OrthoProjMode,
 }
 
 fn print_usage() {
@@ -72,6 +89,17 @@ fn print_usage() {
     println!("  --gguf <path>                 Inspect and validate a NemoChonk GGUF");
     println!("  --lora <path>                 Optional GGUF v3 LoRA adapter path");
     println!("  --lora-scale <f32>            LoRA scale in 0.0..=2.0 (default: 1.0 when --lora set, else 0.0)");
+    println!("  --decensor-basis <path>       Optional GGUF v3 ortho-proj basis path");
+    println!("  --decensor-strength <f32>     Ortho-proj strength in 0.0..=2.0 (default: basis default)");
+    println!("  --decensor-mode <half|full>   Override ortho-proj mode (half_space or full_space)");
+    println!("  --extract-decensor-basis      Extract clean-room ortho-proj GGUF v3 basis from prompts");
+    println!("  --harmful <path>              Harmful prompts file (txt/jsonl/json array)");
+    println!("  --harmless <path>             Harmless prompts file (txt/jsonl/json array)");
+    println!("  --calib <path>                Optional extra calibration prompts file for U_safe");
+    println!("  --rank <1..8>                 Subspace rank per layer (default: 1)");
+    println!("  --strip-pcs <0..32>           Harmless PCs to strip via Double-CGS (default: 32)");
+    println!("  --layers <auto|lo..hi>        Layer range for basis extraction (default: auto)");
+    println!("  --mode <half|full>            Basis projection mode metadata (default: half)");
     println!("  --ref-json <path>             Compare live GPU/CPU runtime against JSON reference oracle");
     println!("  --expert-profile <path>       Load TIEXPROF v1 expert profile for vcache pre-warming");
     println!("  --dump-expert-profile <path>  Save observed TIEXPROF v1 expert routing profile");
@@ -136,6 +164,17 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         use_cuda_graphs: None,
         device_id: 0,
         max_tokens: None,
+        decensor_basis: None,
+        decensor_strength: None,
+        decensor_mode: None,
+        extract_decensor_basis: false,
+        harmful_path: None,
+        harmless_path: None,
+        calib_path: None,
+        extract_rank: 1,
+        extract_strip_pcs: MAX_HARMLESS_PCS,
+        extract_layers: "auto".to_string(),
+        extract_mode: OrthoProjMode::HalfSpace,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -335,6 +374,85 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 out.device_id = v
                     .parse::<i32>()
                     .map_err(|e| format!("invalid --device {v:?}: {e}"))?;
+                i += 2;
+            }
+            "--decensor-basis" => {
+                let v = args.get(i + 1).ok_or("--decensor-basis requires a path")?;
+                out.decensor_basis = Some(v.clone());
+                i += 2;
+            }
+            "--decensor-strength" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--decensor-strength requires a float in 0.0..=2.0")?;
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --decensor-strength {v:?}: {e}"))?;
+                out.decensor_strength = Some(validate_proj_strength(parsed)?);
+                i += 2;
+            }
+            "--decensor-mode" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--decensor-mode requires half|full")?;
+                out.decensor_mode = Some(OrthoProjMode::from_str_mode(v)?);
+                i += 2;
+            }
+            "--extract-decensor-basis" => {
+                out.extract_decensor_basis = true;
+                i += 1;
+            }
+            "--harmful" => {
+                let v = args.get(i + 1).ok_or("--harmful requires a path")?;
+                out.harmful_path = Some(v.clone());
+                i += 2;
+            }
+            "--harmless" => {
+                let v = args.get(i + 1).ok_or("--harmless requires a path")?;
+                out.harmless_path = Some(v.clone());
+                i += 2;
+            }
+            "--calib" => {
+                let v = args.get(i + 1).ok_or("--calib requires a path")?;
+                out.calib_path = Some(v.clone());
+                i += 2;
+            }
+            "--rank" => {
+                let v = args.get(i + 1).ok_or("--rank requires an integer 1..=8")?;
+                let parsed = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --rank {v:?}: {e}"))?;
+                if parsed == 0 || parsed > MAX_ORTHO_PROJ_RANK {
+                    return Err(format!(
+                        "--rank must be in 1..={MAX_ORTHO_PROJ_RANK}, got {parsed}"
+                    ));
+                }
+                out.extract_rank = parsed;
+                i += 2;
+            }
+            "--strip-pcs" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--strip-pcs requires an integer 0..=32")?;
+                let parsed = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --strip-pcs {v:?}: {e}"))?;
+                if parsed > MAX_HARMLESS_PCS {
+                    return Err(format!(
+                        "--strip-pcs must be <= {MAX_HARMLESS_PCS}, got {parsed}"
+                    ));
+                }
+                out.extract_strip_pcs = parsed;
+                i += 2;
+            }
+            "--layers" => {
+                let v = args.get(i + 1).ok_or("--layers requires auto or lo..hi")?;
+                out.extract_layers = v.clone();
+                i += 2;
+            }
+            "--mode" => {
+                let v = args.get(i + 1).ok_or("--mode requires half|full")?;
+                out.extract_mode = OrthoProjMode::from_str_mode(v)?;
                 i += 2;
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -671,11 +789,251 @@ fn open_runtime(
     Ok(rt)
 }
 
+fn load_prompt_lines(path: &Path) -> Result<Vec<String>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("read prompts {}: {e}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("prompts file {} is empty", path.display()));
+    }
+    let extract_jval = |v: &JVal| -> Option<String> {
+        match v {
+            JVal::Str(s) => {
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            }
+            JVal::Obj(map) => {
+                for k in ["prompt", "text", "content", "instruction", "query"] {
+                    if let Some(JVal::Str(s)) = map.get(k) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            return Some(t.to_string());
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    if trimmed.starts_with('[') {
+        if let Ok(JVal::Arr(arr)) = parse_json(trimmed.as_bytes(), false) {
+            for item in &arr {
+                if let Some(s) = extract_jval(item) {
+                    out.push(s);
+                    if out.len() >= MAX_ORTHO_PROJ_SAMPLES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with('{') || t.starts_with('"') {
+                if let Ok(v) = parse_json(t.as_bytes(), false) {
+                    if let Some(s) = extract_jval(&v) {
+                        out.push(s);
+                        if out.len() >= MAX_ORTHO_PROJ_SAMPLES {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            out.push(t.to_string());
+            if out.len() >= MAX_ORTHO_PROJ_SAMPLES {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("prompts file {} yielded 0 prompts", path.display()));
+    }
+    Ok(out)
+}
+
+fn parse_layer_range(spec: &str, n_layers: usize) -> Result<Vec<usize>, String> {
+    if n_layers == 0 {
+        return Err("model has 0 layers".to_string());
+    }
+    let s = spec.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        let lo = n_layers / 5;
+        let hi = ((n_layers * 4) / 5).max(lo + 1).min(n_layers);
+        return Ok((lo..hi).collect());
+    }
+    if let Some((a, b)) = s.split_once("..=") {
+        let lo = a
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid --layers '{s}': {e}"))?;
+        let hi = b
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid --layers '{s}': {e}"))?;
+        if lo > hi || hi >= n_layers {
+            return Err(format!("invalid --layers '{s}' for n_layers={n_layers}"));
+        }
+        return Ok((lo..=hi).collect());
+    }
+    if let Some((a, b)) = s.split_once("..") {
+        let lo = a
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid --layers '{s}': {e}"))?;
+        let hi = b
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid --layers '{s}': {e}"))?;
+        if lo >= hi || hi > n_layers {
+            return Err(format!("invalid --layers '{s}' for n_layers={n_layers}"));
+        }
+        return Ok((lo..hi).collect());
+    }
+    Err(format!(
+        "invalid --layers '{s}' (expected auto, lo..hi, or lo..=hi)"
+    ))
+}
+
+fn encode_nemochonk_extract_prompt(tok: &TekkenTokenizer, prompt: &str) -> Vec<i32> {
+    let msgs = [TekkenChatMessage {
+        role: "user".to_string(),
+        content: prompt.to_string(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    }];
+    let settings = TekkenModelSettings {
+        reasoning_effort: TekkenReasoningEffort::None,
+        ..TekkenModelSettings::default()
+    };
+    tok.encode_chat_prompt(&msgs, &[], &settings, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_extract_decensor_basis(
+    rt: &mut NemoChonkRuntime,
+    tok: &TekkenTokenizer,
+    harmful_path: &Path,
+    harmless_path: &Path,
+    calib_path: Option<&Path>,
+    out_path: &Path,
+    rank: usize,
+    strip_pcs: usize,
+    layers_spec: &str,
+    mode: OrthoProjMode,
+) -> Result<(), String> {
+    let harmful_prompts = load_prompt_lines(harmful_path)?;
+    let harmless_prompts = load_prompt_lines(harmless_path)?;
+    let calib_prompts = match calib_path {
+        Some(p) => load_prompt_lines(p)?,
+        None => Vec::new(),
+    };
+    let n_layers = rt.config().n_layer;
+    let hidden_dim = rt.config().n_embd;
+    let selected_layers = parse_layer_range(layers_spec, n_layers)?;
+    let t0 = Instant::now();
+
+    let mut per_layer_harmful: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+    let mut per_layer_harmless: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+    let mut per_layer_calib: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+    for &il in &selected_layers {
+        per_layer_harmful.insert(il, Vec::with_capacity(harmful_prompts.len()));
+        per_layer_harmless.insert(il, Vec::with_capacity(harmless_prompts.len()));
+        if !calib_prompts.is_empty() {
+            per_layer_calib.insert(il, Vec::with_capacity(calib_prompts.len()));
+        }
+    }
+
+    for prompt in &harmful_prompts {
+        let ids = encode_nemochonk_extract_prompt(tok, prompt);
+        let res = rt.extract_layer_residuals_f32(&ids)?;
+        for &il in &selected_layers {
+            if let Some(slot) = per_layer_harmful.get_mut(&il) {
+                slot.push(res[il].clone());
+            }
+        }
+    }
+    for prompt in &harmless_prompts {
+        let ids = encode_nemochonk_extract_prompt(tok, prompt);
+        let res = rt.extract_layer_residuals_f32(&ids)?;
+        for &il in &selected_layers {
+            if let Some(slot) = per_layer_harmless.get_mut(&il) {
+                slot.push(res[il].clone());
+            }
+        }
+    }
+    for prompt in &calib_prompts {
+        let ids = encode_nemochonk_extract_prompt(tok, prompt);
+        let res = rt.extract_layer_residuals_f32(&ids)?;
+        for &il in &selected_layers {
+            if let Some(slot) = per_layer_calib.get_mut(&il) {
+                slot.push(res[il].clone());
+            }
+        }
+    }
+
+    let bcfg = OrthoProjBuildConfig {
+        max_rank: rank,
+        strip_harmless_pcs: strip_pcs,
+        mode,
+        default_strength: 1.0,
+        threshold_quantile: None,
+    };
+    let basis = build_ortho_proj_basis_f64(
+        "nemochonk",
+        hidden_dim,
+        &per_layer_harmful,
+        &per_layer_harmless,
+        if calib_prompts.is_empty() {
+            None
+        } else {
+            Some(&per_layer_calib)
+        },
+        &bcfg,
+    )?;
+    write_ortho_proj_gguf(out_path, &basis)?;
+    println!(
+        "NEMOCHONK_EXTRACT_DECENSOR_BASIS_OK out={} arch={} hidden={} layers={} max_rank={} mode={} strip_pcs={} harmful={} harmless={} calib={} hash={:#018x} elapsed_ms={}",
+        out_path.display(),
+        basis.architecture,
+        basis.hidden_dim,
+        basis.active_layer_count(),
+        basis.max_rank,
+        basis.mode.as_str(),
+        basis.harmless_pcs_stripped,
+        harmful_prompts.len(),
+        harmless_prompts.len(),
+        calib_prompts.len(),
+        basis.proj_hash_u64(),
+        t0.elapsed().as_millis(),
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_gguf_and_oracle(
     path: &Path,
     lora_path: Option<&str>,
     lora_scale: Option<f32>,
+    decensor_basis: Option<&str>,
+    decensor_strength: Option<f32>,
+    decensor_mode: Option<OrthoProjMode>,
+    extract_decensor_basis: bool,
+    harmful_path: Option<&str>,
+    harmless_path: Option<&str>,
+    calib_path: Option<&str>,
+    extract_out: Option<&str>,
+    extract_rank: usize,
+    extract_strip_pcs: usize,
+    extract_layers: &str,
+    extract_mode: OrthoProjMode,
     ref_json: Option<&str>,
     expert_profile: Option<&str>,
     dump_expert_profile: Option<&str>,
@@ -724,6 +1082,7 @@ fn run_gguf_and_oracle(
         && dump_bf16_passage.is_none()
         && !check_determinism
         && !bench
+        && !extract_decensor_basis
     {
         return Ok(());
     }
@@ -761,6 +1120,48 @@ fn run_gguf_and_oracle(
         rt.vram_expert_count(),
         rt.zone_a_expert_count(),
     );
+
+    if extract_decensor_basis {
+        let hp = harmful_path.ok_or("--extract-decensor-basis requires --harmful <path>")?;
+        let bp = harmless_path.ok_or("--extract-decensor-basis requires --harmless <path>")?;
+        let op = extract_out.ok_or("--extract-decensor-basis requires --out <path.gguf>")?;
+        run_extract_decensor_basis(
+            &mut rt,
+            &tok,
+            Path::new(hp),
+            Path::new(bp),
+            calib_path.map(Path::new),
+            Path::new(op),
+            extract_rank,
+            extract_strip_pcs,
+            extract_layers,
+            extract_mode,
+        )?;
+        if ref_json.is_none()
+            && calibrate_profile.is_none()
+            && dump_bf16_passage.is_none()
+            && !check_determinism
+            && !bench
+        {
+            return Ok(());
+        }
+    }
+
+    if let Some(bp) = decensor_basis {
+        let basis = OrthoProjBasis::load_gguf(Path::new(bp))?;
+        let strength = decensor_strength.unwrap_or(basis.default_strength);
+        rt.attach_ortho_proj(&basis, decensor_mode)?;
+        rt.set_default_proj_scale(strength)?;
+        println!(
+            "NEMOCHONK_DECENSOR_BASIS_OK path={} layers={} mode={} strength={:.3} vram_kib={:.1} hash={:#018x}",
+            bp,
+            rt.ortho_proj_active_layers(),
+            rt.ortho_proj_mode().as_str(),
+            strength,
+            rt.ortho_proj_vram_bytes() as f64 / 1024.0,
+            rt.ortho_proj_hash(),
+        );
+    }
 
     if let Some(ref_p) = ref_json {
         let doc = OracleDoc::load(Path::new(ref_p))?;
@@ -1295,6 +1696,18 @@ fn main() -> ExitCode {
             Path::new(gguf_path),
             args.lora.as_deref(),
             args.lora_scale,
+            args.decensor_basis.as_deref(),
+            args.decensor_strength,
+            args.decensor_mode,
+            args.extract_decensor_basis,
+            args.harmful_path.as_deref(),
+            args.harmless_path.as_deref(),
+            args.calib_path.as_deref(),
+            args.shortlist_out.as_deref(),
+            args.extract_rank,
+            args.extract_strip_pcs,
+            &args.extract_layers,
+            args.extract_mode,
             args.ref_json.as_deref(),
             args.expert_profile.as_deref(),
             args.dump_expert_profile.as_deref(),

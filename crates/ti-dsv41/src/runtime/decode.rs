@@ -4107,7 +4107,7 @@ impl Dsv41Runtime {
         Ok(())
     }
 
-    pub fn launch_layer_ffn_post(&self, sub0: usize, sub_m: usize) -> Result<(), String> {
+    pub fn launch_layer_ffn_post(&self, il: usize, sub0: usize, sub_m: usize) -> Result<(), String> {
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
         let out_ptr = self.dev_moe_out.as_device_ptr() + (sub0 * d * 4) as u64;
@@ -4136,7 +4136,7 @@ impl Dsv41Runtime {
                         &mut nt_i as *mut _ as *mut c_void,
                         &mut d_i as *mut _ as *mut c_void,
                     ],
-                )
+                )?;
             }
         } else {
             let sub_tmp = self.sub_inp_tmp.as_device_ptr();
@@ -4146,8 +4146,23 @@ impl Dsv41Runtime {
                 sub_tmp,
                 sub_m * hc * d * 4,
                 &self.stream,
-            )
+            )?;
         }
+        if let (Some(op), Some(proj)) = (
+            self.ortho_proj_ptx.as_ref(),
+            self.layers.get(il).and_then(|l| l.ortho_proj.as_ref()),
+        ) {
+            op.apply_layer_f32(
+                inp_ptr,
+                proj,
+                self.proj_scales_ptr(sub0),
+                sub_m,
+                hc,
+                self.ortho_proj_mode.is_half_space(),
+                &self.stream,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn launch_head(&self, nt: usize, all_logits: bool) -> Result<(), String> {
@@ -4781,7 +4796,7 @@ impl Dsv41Runtime {
                         &eids_buf[..eids_len],
                         true,
                         0.999,
-                        1.25,
+                        self.runtime_cfg.vcache_hysteresis,
                     )?;
                 }
                 self.stream.synchronize()?;
@@ -4821,7 +4836,7 @@ impl Dsv41Runtime {
                         &eids_buf[..eids_len],
                         true,
                         0.999,
-                        1.25,
+                        self.runtime_cfg.vcache_hysteresis,
                     )?;
                 }
                 self.stream.synchronize()?;
@@ -4909,7 +4924,7 @@ impl Dsv41Runtime {
                         &eids_buf[..eids_len],
                         true,
                         0.999,
-                        1.25,
+                        self.runtime_cfg.vcache_hysteresis,
                     )?;
                 }
                 self.stream.synchronize()?;
@@ -5084,8 +5099,9 @@ impl Dsv41Runtime {
         }
 
         let _ = self.prepare_lora_scales_for_batch(nt)?;
+        let _ = self.prepare_proj_scales_for_batch(nt)?;
         let dg_target = DecodeGraphTarget::SingleSlot(kv_slot_idx);
-        let use_dg = self.can_use_decode_graphs(nt);
+        let use_dg = self.can_use_decode_graphs(nt) && self.extract_last_tok_residuals.is_none();
         let is_graph_capture = use_dg && self.get_decode_graphs(dg_target, nt).is_none();
         let do_gpu_prof = nt == 1 && !is_graph_capture && self.gpu_breakdown.is_some();
         if do_gpu_prof {
@@ -5553,7 +5569,7 @@ impl Dsv41Runtime {
                     &eids_buf[..eids_len],
                     true,
                     0.999,
-                    1.25,
+                    self.runtime_cfg.vcache_hysteresis,
                 )?;
             }
             let t_sync = Instant::now();
@@ -5772,12 +5788,37 @@ impl Dsv41Runtime {
                 pending_promote = Some((il, ebuf, elen));
             } else {
                 let eids = core::mem::take(&mut self.access_eids);
-                let res = self.record_and_promote_vcache(il, &eids, nt <= 64, 0.999, 1.25);
+                let hyst = self.runtime_cfg.vcache_hysteresis;
+                let res = self.record_and_promote_vcache(il, &eids, nt <= 64, 0.999, hyst);
                 self.access_eids = eids;
                 res?;
             }
             if self.profile_phases {
                 self.stats.moe_us += t_moe.elapsed().as_micros() as u64;
+            }
+
+            if self.extract_last_tok_residuals.is_some() {
+                let mut last_hc = vec![0.0f32; hc * d];
+                self.inp_buf.download_at_async(
+                    ((nt - 1) * hc * d) * 4,
+                    &mut last_hc,
+                    &self.stream,
+                )?;
+                self.stream.synchronize()?;
+                let inv_hc = 1.0f32 / (hc as f32);
+                let mut mean = vec![0.0f32; d];
+                for s in 0..hc {
+                    let src = &last_hc[s * d..(s + 1) * d];
+                    for c in 0..d {
+                        mean[c] += src[c];
+                    }
+                }
+                for v in &mut mean {
+                    *v *= inv_hc;
+                }
+                if let Some(ref mut out_res) = self.extract_last_tok_residuals {
+                    out_res.push(mean);
+                }
             }
 
             if debug_stats && (il == 0 || il == 1 || il == 2 || il == 14 || il == 20 || il == 39) {
@@ -5822,7 +5863,7 @@ impl Dsv41Runtime {
                     &eids_buf[..eids_len],
                     true,
                     0.999,
-                    1.25,
+                    self.runtime_cfg.vcache_hysteresis,
                 )?;
             }
             let t_tail = Instant::now();
@@ -6109,6 +6150,7 @@ impl Dsv41Runtime {
         }
 
         let _ = self.prepare_lora_scales_for_batch(nt)?;
+        let _ = self.prepare_proj_scales_for_batch(nt)?;
         let dg_target = DecodeGraphTarget::BatchSlots;
         let use_dg = self.can_use_decode_graphs(nt);
         let is_graph_capture = use_dg && self.get_decode_graphs(dg_target, nt).is_none();
@@ -6530,7 +6572,7 @@ impl Dsv41Runtime {
                     &eids_buf[..eids_len],
                     true,
                     0.999,
-                    1.25,
+                    self.runtime_cfg.vcache_hysteresis,
                 )?;
             }
             let t_sync = Instant::now();
@@ -6736,7 +6778,8 @@ impl Dsv41Runtime {
                 pending_promote = Some((il, ebuf, elen));
             } else {
                 let eids = core::mem::take(&mut self.access_eids);
-                let res = self.record_and_promote_vcache(il, &eids, nt <= 64, 0.999, 1.25);
+                let hyst = self.runtime_cfg.vcache_hysteresis;
+                let res = self.record_and_promote_vcache(il, &eids, nt <= 64, 0.999, hyst);
                 self.access_eids = eids;
                 res?;
             }
@@ -6771,7 +6814,7 @@ impl Dsv41Runtime {
                     &eids_buf[..eids_len],
                     true,
                     0.999,
-                    1.25,
+                    self.runtime_cfg.vcache_hysteresis,
                 )?;
             }
             let t_tail = Instant::now();

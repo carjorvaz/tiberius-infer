@@ -3,8 +3,9 @@ use std::io::{Read, Seek, SeekFrom};
 
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
-use ti_cuda::{CudaBuffer, CudaContext, CudaStream};
+use ti_cuda::{CudaBuffer, CudaContext, CudaStream, DeviceOrthoProjLayer};
 use ti_format::gguf::{GgmlType, GgufModel};
+use ti_format::ortho_proj::{OrthoProjBasis, OrthoProjMode};
 
 use crate::config::{
     DFlash2Config, DFlash2TensorMap, MuseConfig, MuseTensorMap, MuseTensorSpec,
@@ -808,6 +809,97 @@ pub struct MuseGpuWeights {
     pub output_norm: CudaBuffer,
     pub layers: Vec<MuseGpuLayer>,
     pub active_weight_bytes: usize,
+    pub ortho_proj_layers: Vec<Option<DeviceOrthoProjLayer>>,
+    pub ortho_proj_mode: OrthoProjMode,
+    pub ortho_proj_hash: u64,
+    pub ortho_proj_active_layers: usize,
+    pub ortho_proj_vram_bytes: usize,
+}
+
+impl MuseGpuWeights {
+    pub fn attach_ortho_proj(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        basis: &OrthoProjBasis,
+        mode_override: Option<OrthoProjMode>,
+        vram_cap_bytes: usize,
+    ) -> Result<(), String> {
+        let arch = basis.architecture.trim();
+        if !arch.is_empty()
+            && !arch.eq_ignore_ascii_case("muse-glimmer")
+            && !arch.eq_ignore_ascii_case("muse")
+            && !arch.eq_ignore_ascii_case("muse_glimmer")
+        {
+            return Err(format!(
+                "MuseGpuWeights::attach_ortho_proj architecture mismatch: expected 'muse-glimmer', got '{arch}'"
+            ));
+        }
+        let d = self.output.cols;
+        if basis.hidden_dim != d {
+            return Err(format!(
+                "MuseGpuWeights::attach_ortho_proj hidden_dim {} != model hidden_size {d}",
+                basis.hidden_dim
+            ));
+        }
+        let n_layers = self.layers.len();
+        let mut staged: Vec<Option<DeviceOrthoProjLayer>> = (0..n_layers).map(|_| None).collect();
+        let mut added_bytes = 0usize;
+        let base_vram = self.active_weight_bytes.saturating_sub(self.ortho_proj_vram_bytes);
+        let mut active_count = 0usize;
+        for (&il, lb) in &basis.layers {
+            if il >= n_layers {
+                return Err(format!(
+                    "MuseGpuWeights::attach_ortho_proj layer {il} out of range 0..{n_layers}"
+                ));
+            }
+            let dev = DeviceOrthoProjLayer::upload(
+                ctx,
+                stream,
+                &lb.basis,
+                Some(&lb.thresholds),
+                d,
+                lb.rank,
+            )?;
+            let b = dev.vram_bytes();
+            added_bytes = added_bytes
+                .checked_add(b)
+                .ok_or_else(|| "MuseGpuWeights::attach_ortho_proj VRAM overflow".to_string())?;
+            if base_vram.saturating_add(added_bytes) > vram_cap_bytes {
+                return Err(format!(
+                    "MuseGpuWeights::attach_ortho_proj VRAM cap exceeded: need {:.2} MiB > cap {:.2} MiB",
+                    base_vram.saturating_add(added_bytes) as f64 / (1024.0 * 1024.0),
+                    vram_cap_bytes as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            staged[il] = Some(dev);
+            active_count += 1;
+        }
+        if active_count == 0 {
+            return Err("MuseGpuWeights::attach_ortho_proj basis has 0 active layers".to_string());
+        }
+        stream.synchronize()?;
+        self.ortho_proj_layers = staged;
+        self.ortho_proj_mode = basis.effective_mode(mode_override);
+        self.ortho_proj_hash = basis.proj_hash_u64();
+        self.ortho_proj_active_layers = active_count;
+        self.active_weight_bytes = base_vram.saturating_add(added_bytes);
+        self.ortho_proj_vram_bytes = added_bytes;
+        Ok(())
+    }
+
+    pub fn clear_ortho_proj(&mut self) {
+        for slot in &mut self.ortho_proj_layers {
+            *slot = None;
+        }
+        self.active_weight_bytes = self
+            .active_weight_bytes
+            .saturating_sub(self.ortho_proj_vram_bytes);
+        self.ortho_proj_vram_bytes = 0;
+        self.ortho_proj_active_layers = 0;
+        self.ortho_proj_hash = 0;
+        self.ortho_proj_mode = OrthoProjMode::HalfSpace;
+    }
 }
 
 pub struct DFlash2GpuLayer {
@@ -943,12 +1035,18 @@ pub fn load_muse_gpu_weights_from_gguf(
 
     stream.synchronize()?;
     let active_weight_bytes = vram_used.saturating_sub(vram_start);
+    let n_layers = layers.len();
     Ok(MuseGpuWeights {
         token_embd,
         output,
         output_norm,
         layers,
         active_weight_bytes,
+        ortho_proj_layers: (0..n_layers).map(|_| None).collect(),
+        ortho_proj_mode: OrthoProjMode::HalfSpace,
+        ortho_proj_hash: 0,
+        ortho_proj_active_layers: 0,
+        ortho_proj_vram_bytes: 0,
     })
 }
 

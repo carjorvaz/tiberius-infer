@@ -22,6 +22,9 @@ pub const DEFAULT_PMEM0_WEIGHT: f32 = 3.5;
 pub const DEFAULT_PREFILL_SPAN_TOKENS: usize = 16_384;
 pub const MIN_PREFILL_SPAN_TOKENS: usize = 4_096;
 pub const MAX_PREFILL_SPAN_TOKENS: usize = 32_768;
+pub const DEFAULT_VCACHE_HYSTERESIS: f32 = 1.25;
+pub const MIN_VCACHE_HYSTERESIS: f32 = 1.0;
+pub const MAX_VCACHE_HYSTERESIS: f32 = 4.0;
 
 #[derive(Clone, Debug)]
 pub struct Dsv41Config {
@@ -503,6 +506,7 @@ pub struct Dsv41RuntimeConfig {
     pub vcache_floor: usize,
     pub vcache_max_swaps: usize,
     pub vcache_admit_min_score: f32,
+    pub vcache_hysteresis: f32,
     pub vcache_ema_decay_override: Option<f32>,
     pub vcache_pin_dma: bool,
     pub vcache_pin_mib: Option<usize>,
@@ -594,6 +598,7 @@ impl Default for Dsv41RuntimeConfig {
             vcache_floor: DEFAULT_MIN_SLOTS_PER_LAYER,
             vcache_max_swaps: 2,
             vcache_admit_min_score: 1.5,
+            vcache_hysteresis: DEFAULT_VCACHE_HYSTERESIS,
             vcache_ema_decay_override: None,
             vcache_pin_dma: false,
             vcache_pin_mib: None,
@@ -917,6 +922,9 @@ impl Dsv41RuntimeConfig {
                 VcacheMode::Uniform => 0.0,
             },
         };
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_HYSTERESIS") {
+            cfg.vcache_hysteresis = parse_env_f32("TI_DSV41_VCACHE_HYSTERESIS", &v)?;
+        }
         if let Some(v) = get_ne("TI_DSV41_VCACHE_EMA_DECAY") {
             cfg.vcache_ema_decay_override = Some(parse_env_f32("TI_DSV41_VCACHE_EMA_DECAY", &v)?);
         }
@@ -1110,6 +1118,14 @@ impl Dsv41RuntimeConfig {
             return Err(format!(
                 "TI_DSV41_VCACHE_ADMIT_MIN ({}) must be finite and >= 0.0",
                 self.vcache_admit_min_score
+            ));
+        }
+        if !self.vcache_hysteresis.is_finite()
+            || !(MIN_VCACHE_HYSTERESIS..=MAX_VCACHE_HYSTERESIS).contains(&self.vcache_hysteresis)
+        {
+            return Err(format!(
+                "TI_DSV41_VCACHE_HYSTERESIS ({}) must be in {MIN_VCACHE_HYSTERESIS}..={MAX_VCACHE_HYSTERESIS}",
+                self.vcache_hysteresis
             ));
         }
         if let Some(d) = self.vcache_ema_decay_override {

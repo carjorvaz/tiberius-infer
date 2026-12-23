@@ -26,10 +26,13 @@ use std::time::Instant;
 use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::{
     CublasHandle, CudaBuffer, CudaContext, CudaEvent, CudaFunction, CudaModule, CudaPinnedBuffer,
-    CudaStream,
+    CudaStream, DeviceOrthoProjLayer, OrthoProjPtx,
 };
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::{validate_lora_scale, LoraAdapter};
+use ti_format::ortho_proj::{
+    validate_proj_strength, OrthoProjBasis, OrthoProjLayerBasis, OrthoProjMode,
+};
 use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleState};
 use ti_moe::isa::align256;
 use ti_moe::thermal::OptaneThermalPoller;
@@ -272,6 +275,8 @@ pub struct TrunkLayer {
     pub wo_b_lora: Option<Dsv41GpuLoraPair>,
     pub ffn_down_shexp_lora: Option<Dsv41GpuLoraPair>,
     pub engram_kv_lora: Option<Dsv41GpuLoraPair>,
+    pub ortho_proj: Option<DeviceOrthoProjLayer>,
+    pub ortho_proj_host: Option<OrthoProjLayerBasis>,
 }
 
 pub struct Kernels {
@@ -647,6 +652,7 @@ pub struct Dsv41Runtime {
     engram_rows_dev: Vec<CudaBuffer>,
     engram_kv_proj: CudaBuffer,
     pub(super) d_lora_scales: CudaBuffer,
+    pub(super) d_proj_scales: CudaBuffer,
 
     pin_emb: CudaPinnedBuffer,
     pin_engram_rows: Vec<CudaPinnedBuffer>,
@@ -666,6 +672,7 @@ pub struct Dsv41Runtime {
     pin_compact_inv_temps: CudaPinnedBuffer,
     pin_compact_out: CudaPinnedBuffer,
     pin_lora_scales: CudaPinnedBuffer,
+    pin_proj_scales: CudaPinnedBuffer,
     h_pcie_stage: [CudaPinnedBuffer; 4],
 
     pub(super) lora_active: bool,
@@ -675,6 +682,16 @@ pub struct Dsv41Runtime {
     lora_skipped_3d_pairs: usize,
     pending_row_lora_scales: Vec<f32>,
     default_lora_scale: f32,
+
+    pub(super) ortho_proj_ptx: Option<OrthoProjPtx>,
+    pub(super) ortho_proj_active: bool,
+    pub(super) ortho_proj_mode: OrthoProjMode,
+    ortho_proj_hash: u64,
+    ortho_proj_active_layers: usize,
+    ortho_proj_vram_bytes: usize,
+    pending_row_proj_scales: Vec<f32>,
+    default_proj_scale: f32,
+    pub(super) extract_last_tok_residuals: Option<Vec<Vec<f32>>>,
 
     exp_pairs: Vec<Vec<(usize, f32)>>,
     gpu_hits: Vec<(VramExpertLoc, usize)>,
@@ -971,6 +988,203 @@ impl Dsv41Runtime {
     #[inline]
     pub(super) fn lora_scales_ptr(&self, row_off: usize) -> CUdeviceptr {
         self.d_lora_scales.as_device_ptr() + (row_off * 4) as u64
+    }
+
+    #[inline]
+    pub fn has_ortho_proj(&self) -> bool {
+        self.ortho_proj_active_layers > 0
+    }
+
+    #[inline]
+    pub fn ortho_proj_hash(&self) -> u64 {
+        self.ortho_proj_hash
+    }
+
+    #[inline]
+    pub fn ortho_proj_mode(&self) -> OrthoProjMode {
+        self.ortho_proj_mode
+    }
+
+    #[inline]
+    pub fn ortho_proj_active_layers(&self) -> usize {
+        self.ortho_proj_active_layers
+    }
+
+    #[inline]
+    pub fn ortho_proj_vram_bytes(&self) -> usize {
+        self.ortho_proj_vram_bytes
+    }
+
+    pub fn set_default_proj_scale(&mut self, scale: f32) -> Result<(), String> {
+        let s = validate_proj_strength(scale)?;
+        if s != 0.0 && self.ortho_proj_active_layers == 0 {
+            return Err("non-zero decensor_strength requested but no ortho_proj basis is loaded".to_string());
+        }
+        self.default_proj_scale = s;
+        self.pending_row_proj_scales.clear();
+        Ok(())
+    }
+
+    pub fn set_batch_proj_scales(&mut self, row_proj_scales: &[f32]) {
+        self.pending_row_proj_scales.clear();
+        self.pending_row_proj_scales.extend_from_slice(row_proj_scales);
+    }
+
+    pub fn attach_ortho_proj(
+        &mut self,
+        basis: &OrthoProjBasis,
+        mode_override: Option<OrthoProjMode>,
+    ) -> Result<(), String> {
+        let arch = basis.architecture.trim();
+        if !arch.is_empty()
+            && !arch.eq_ignore_ascii_case("deepseek41")
+            && !arch.eq_ignore_ascii_case("dsv41")
+        {
+            return Err(format!(
+                "Dsv41Runtime::attach_ortho_proj architecture mismatch: expected 'deepseek41', got '{arch}'"
+            ));
+        }
+        let d = self.cfg.n_embd;
+        if basis.hidden_dim != d {
+            return Err(format!(
+                "Dsv41Runtime::attach_ortho_proj hidden_dim {} != model n_embd {d}",
+                basis.hidden_dim
+            ));
+        }
+        if self.ortho_proj_ptx.is_none() {
+            self.ortho_proj_ptx = Some(OrthoProjPtx::load(&self.ctx)?);
+        }
+        let n_layers = self.layers.len();
+        let mut staged_dev: Vec<Option<DeviceOrthoProjLayer>> = (0..n_layers).map(|_| None).collect();
+        let mut staged_host: Vec<Option<OrthoProjLayerBasis>> = (0..n_layers).map(|_| None).collect();
+        let mut active_count = 0usize;
+        let mut vram_bytes = 0usize;
+        for (&il, lb) in &basis.layers {
+            if il >= n_layers {
+                return Err(format!(
+                    "Dsv41Runtime::attach_ortho_proj layer {il} out of range 0..{n_layers}"
+                ));
+            }
+            let dev = DeviceOrthoProjLayer::upload(
+                &self.ctx,
+                &self.stream,
+                &lb.basis,
+                Some(&lb.thresholds),
+                d,
+                lb.rank,
+            )?;
+            vram_bytes = vram_bytes.saturating_add(dev.vram_bytes());
+            staged_dev[il] = Some(dev);
+            staged_host[il] = Some(lb.clone());
+            active_count += 1;
+        }
+        if active_count == 0 {
+            return Err("Dsv41Runtime::attach_ortho_proj basis has 0 active layers".to_string());
+        }
+        self.stream.synchronize()?;
+        self.invalidate_decode_graphs();
+        for (il, lyr) in self.layers.iter_mut().enumerate() {
+            lyr.ortho_proj = staged_dev[il].take();
+            lyr.ortho_proj_host = staged_host[il].take();
+        }
+        self.ortho_proj_mode = basis.effective_mode(mode_override);
+        self.ortho_proj_hash = basis.proj_hash_u64();
+        self.ortho_proj_active_layers = active_count;
+        self.ortho_proj_vram_bytes = vram_bytes;
+        self.ortho_proj_active = false;
+        Ok(())
+    }
+
+    pub fn clear_ortho_proj(&mut self) {
+        self.invalidate_decode_graphs();
+        for lyr in self.layers.iter_mut() {
+            lyr.ortho_proj = None;
+            lyr.ortho_proj_host = None;
+        }
+        self.ortho_proj_mode = OrthoProjMode::HalfSpace;
+        self.ortho_proj_hash = 0;
+        self.ortho_proj_active_layers = 0;
+        self.ortho_proj_vram_bytes = 0;
+        self.ortho_proj_active = false;
+        self.default_proj_scale = 0.0;
+        self.pending_row_proj_scales.clear();
+    }
+
+    pub(super) fn prepare_proj_scales_for_batch(&mut self, nt: usize) -> Result<bool, String> {
+        if self.ortho_proj_active_layers == 0 || nt == 0 {
+            self.pending_row_proj_scales.clear();
+            self.ortho_proj_active = false;
+            return Ok(false);
+        }
+        if nt > self.max_chunk {
+            return Err(format!(
+                "prepare_proj_scales_for_batch: nt ({nt}) exceeds max_chunk ({})",
+                self.max_chunk
+            ));
+        }
+        let mut any_nonzero = false;
+        // SAFETY: pin_proj_scales holds max_chunk f32 elements and nt <= max_chunk.
+        let dst = unsafe { pin_mut_slice::<f32>(&mut self.pin_proj_scales, nt) };
+        if self.pending_row_proj_scales.len() == nt {
+            for (slot, &s) in dst.iter_mut().zip(self.pending_row_proj_scales.iter()) {
+                let v = validate_proj_strength(s)?;
+                *slot = v;
+                if v != 0.0 {
+                    any_nonzero = true;
+                }
+            }
+        } else {
+            let v = self.default_proj_scale;
+            dst.fill(v);
+            any_nonzero = v != 0.0;
+        }
+        self.pending_row_proj_scales.clear();
+        self.d_proj_scales.upload_at_async(0, dst, &self.stream)?;
+        self.ortho_proj_active = any_nonzero;
+        Ok(any_nonzero)
+    }
+
+    #[inline]
+    pub(super) fn proj_scales_ptr(&self, row_off: usize) -> CUdeviceptr {
+        self.d_proj_scales.as_device_ptr() + (row_off * 4) as u64
+    }
+
+    pub fn extract_layer_residuals_f32(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>, String> {
+        if tokens.is_empty() {
+            return Err("Dsv41Runtime::extract_layer_residuals_f32 requires non-empty tokens".to_string());
+        }
+        self.reset()?;
+        let prev_default = self.default_proj_scale;
+        self.default_proj_scale = 0.0;
+        self.pending_row_proj_scales.clear();
+        let n = tokens.len();
+        let mut off = 0usize;
+        let res = (|| -> Result<Vec<Vec<f32>>, String> {
+            while off < n {
+                let chunk_len = (n - off).min(self.max_chunk);
+                let is_last = off + chunk_len == n;
+                if is_last {
+                    self.extract_last_tok_residuals = Some(Vec::with_capacity(self.cfg.block_count));
+                }
+                let _ = self.forward_chunk_impl_slot_readout(
+                    0,
+                    &tokens[off..off + chunk_len],
+                    tokens,
+                    off,
+                    false,
+                    false,
+                    false,
+                    Dsv41HeadReadout::Full,
+                )?;
+                off += chunk_len;
+            }
+            self.extract_last_tok_residuals
+                .take()
+                .ok_or_else(|| "extract_layer_residuals_f32 produced no residuals".to_string())
+        })();
+        self.extract_last_tok_residuals = None;
+        self.default_proj_scale = prev_default;
+        res
     }
 
     #[inline]

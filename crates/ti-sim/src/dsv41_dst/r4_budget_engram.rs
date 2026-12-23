@@ -5,19 +5,23 @@ use std::sync::Arc;
 use std::time::Duration;
 use ti_dsv41::config::{
     BackingStoragePolicy, Dsv41CachePriorMode, Dsv41Config, Dsv41RuntimeConfig,
-    DEFAULT_PMEM0_WEIGHT, DSV41_VRAM_HARD_CAP_MAX_MIB, DSV41_VRAM_HARD_CAP_MIN_MIB,
-    HARD_OPTANE_MAX_GB_S,
+    DEFAULT_PMEM0_WEIGHT, DEFAULT_VCACHE_HYSTERESIS, DSV41_VRAM_HARD_CAP_MAX_MIB,
+    DSV41_VRAM_HARD_CAP_MIN_MIB, HARD_OPTANE_MAX_GB_S, MAX_VCACHE_HYSTERESIS,
+    MIN_VCACHE_HYSTERESIS,
 };
 use ti_dsv41::cpu_iq::repack_r4::{
     build_r4_prewarm_vram_mask, choose_thp_slab_cap, compute_post_dspark_r4_budget_plan,
-    compute_post_dspark_r4_budget_plan_for_backing, compute_r4_budget_plan, effective_arena_excl,
-    effective_pre_dspark_zone_a_avail_mib, estimate_dspark_r4_reserve_mib_from_file_bytes,
+    compute_post_dspark_r4_budget_plan_for_backing, compute_r4_budget_plan, dspark_r4_block_bytes,
+    effective_arena_excl, effective_pre_dspark_zone_a_avail_mib,
+    estimate_dspark_r4_reserve_mib_from_file_bytes,
+    estimate_dspark_r4_reserve_mib_from_gguf_path, estimate_dspark_r4_reserve_mib_from_shapes,
     has_idle_repack_work, is_h1_full_r4_coverage, parse_node0_meminfo_bytes,
     parse_proc_meminfo_avail_bytes, run_one_idle_repack_chunk,
     should_recycle_r4_on_vcache_promote, should_use_inclusive_r4_prewarm,
     should_use_inclusive_r4_prewarm_with_excl, OptaneDaxPacer, R4BudgetInput, R4ExpertCache,
-    R4IdlePauseGuard, RawLayerDesc, RawLayerSlices, DEFAULT_DAX_R4_COLD_STEP_CAP,
-    DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB,
+    R4IdlePauseGuard, RawLayerDesc, RawLayerSlices, BLOCK_DSPARK_IQ2_XXS_R4_BYTES,
+    BLOCK_DSPARK_MXFP4_R4_BYTES, BLOCK_DSPARK_Q2_K_R4_BYTES, DEFAULT_DAX_R4_COLD_STEP_CAP,
+    DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_DSPARK_R4_HEADROOM_MIB, DEFAULT_R4_DAX_CAP_MIB,
     DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB, DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB,
     DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_EVICT_COOLDOWN_EPOCHS,
     DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB, DEFAULT_R4_ZONE_A_RESERVE_MIB,
@@ -48,9 +52,9 @@ use ti_moe::dax_throttle::{
 };
 use ti_dsv41::vcache::{
     build_unpinned_profile, compute_dynamic_floor_slots, compute_global_slot_allocation,
-    compute_pinned_hot_allocation, effective_hysteresis, plan_prefill_hot_promotions,
-    recommended_prefill_promote_budget, Dsv41Vcache, VcacheMode, VcachePolicy, VcachePolicyConfig,
-    DSV41_VRAM_HARD_CAP_BYTES,
+    compute_pinned_hot_allocation, effective_hysteresis, effective_r4_pin_cap_bytes,
+    plan_prefill_hot_promotions, recommended_prefill_promote_budget, Dsv41Vcache, VcacheMode,
+    VcachePolicy, VcachePolicyConfig, DSV41_VRAM_HARD_CAP_BYTES, R4_PIN_MEMLOCK_HEADROOM_BYTES,
 };
 use ti_format::gguf::{parse_mountinfo_is_dax, GgmlType, GgufModel, GGUF_MAGIC};
 use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, inward_align_4k_range, MoeRawWeights};
@@ -4801,36 +4805,37 @@ pub(super) fn run_dsv41_wave_d9_stage1_schedule_and_nolut_config_dst(
     let m1_expected: [(usize, Stage1Schedule); 8] = [
         (1, Stage1Schedule::Sub64),
         (2, Stage1Schedule::Sub128),
-        (3, Stage1Schedule::Sub64),
+        (3, Stage1Schedule::Direct256),
         (4, Stage1Schedule::Direct256),
-        (5, Stage1Schedule::Sub64),
-        (6, Stage1Schedule::Sub128),
-        (7, Stage1Schedule::Sub64),
+        (5, Stage1Schedule::Direct256),
+        (6, Stage1Schedule::Direct256),
+        (7, Stage1Schedule::Direct256),
         (8, Stage1Schedule::Direct256),
     ];
     for &(n_cpu, exp) in &m1_expected {
-        let got = choose_stage1_schedule(2304, n_cpu, 1, 1, 12);
+        let got12 = choose_stage1_schedule(2304, n_cpu, 1, 1, 12);
+        let got10 = choose_stage1_schedule(2304, n_cpu, 1, 1, 10);
         check_invariant(
             SUITE,
             scenario,
             seed,
             10 + n_cpu as u64,
-            got == exp,
-            "tiberius ff=2304 12C M=1 schedule selects exact Sub64/Sub128/Direct256 tiers",
-            || format!("n_cpu={n_cpu} got={got:?} exp={exp:?}"),
+            got12 == exp && got10 == exp,
+            "tiberius ff=2304 10C/12C M=1 schedule selects Direct256 for n_cpu>=3, Sub128 for n_cpu==2, Sub64 for n_cpu==1",
+            || format!("n_cpu={n_cpu} got12={got12:?} got10={got10:?} exp={exp:?}"),
         )?;
         checks += 1;
-        mix((n_cpu as u64) << 8 | (got as u64));
+        mix((n_cpu as u64) << 8 | (got12 as u64));
     }
 
     let mt_expected: [(usize, Stage1Schedule); 10] = [
         (1, Stage1Schedule::Sub64),
         (2, Stage1Schedule::Sub128),
-        (3, Stage1Schedule::Sub64),
+        (3, Stage1Schedule::Direct256),
         (4, Stage1Schedule::Direct256),
-        (5, Stage1Schedule::Sub64),
-        (6, Stage1Schedule::Sub128),
-        (7, Stage1Schedule::Sub64),
+        (5, Stage1Schedule::Direct256),
+        (6, Stage1Schedule::Direct256),
+        (7, Stage1Schedule::Direct256),
         (8, Stage1Schedule::Direct256),
         (10, Stage1Schedule::Direct256),
         (16, Stage1Schedule::Direct256),
@@ -4843,7 +4848,7 @@ pub(super) fn run_dsv41_wave_d9_stage1_schedule_and_nolut_config_dst(
             seed,
             30 + n_sb as u64,
             got == exp,
-            "tiberius ff=2304 12C M=4 schedule lifts n_sb>=8 to Direct256 and n_sb=2,6 to Sub128",
+            "tiberius ff=2304 12C M=4 schedule lifts n_sb>=3 to Direct256 and n_sb==2 to Sub128",
             || format!("n_sb={n_sb} got={got:?} exp={exp:?}"),
         )?;
         checks += 1;
@@ -4858,7 +4863,7 @@ pub(super) fn run_dsv41_wave_d9_stage1_schedule_and_nolut_config_dst(
         seed,
         50,
         pf_ok,
-        "prefill nt>8 selects Direct256 once total_blks >= 3 * n_workers",
+        "prefill nt>8 selects Direct256 once total_blks >= 2 * n_workers",
         || "prefill schedule mismatch".to_string(),
     )?;
     checks += 1;
@@ -4872,24 +4877,22 @@ pub(super) fn run_dsv41_wave_d9_stage1_schedule_and_nolut_config_dst(
         let max_m = rng.range_usize(1, 8).min(nt);
         let nw = rng.range_usize(2, 16);
         let s = choose_stage1_schedule(ff, n_sb, max_m, nt, nw);
-        let valid = matches!(
-            s,
-            Stage1Schedule::Direct256 | Stage1Schedule::Sub128 | Stage1Schedule::Sub64
-        );
-        let sub128_balanced = if s == Stage1Schedule::Sub128 {
-            let blks2 = n_sb * nb_ff * 2;
-            blks2 >= 2 * nw && blks2 % nw == 0
+        let total_blks = n_sb * nb_ff;
+        let expected = if total_blks >= nw * 2 {
+            Stage1Schedule::Direct256
+        } else if total_blks >= nw {
+            Stage1Schedule::Sub128
         } else {
-            true
+            Stage1Schedule::Sub64
         };
         check_invariant(
             SUITE,
             scenario,
             seed,
             60 + step,
-            valid && sub128_balanced,
-            "seeded choose_stage1_schedule only selects Sub128 when 2*total_blks divides n_workers cleanly",
-            || format!("ff={ff} n_sb={n_sb} nt={nt} nw={nw} sched={s:?}"),
+            s == expected,
+            "seeded choose_stage1_schedule selects Direct256 (>=2*nw), Sub128 (>=nw), or Sub64 (<nw)",
+            || format!("ff={ff} n_sb={n_sb} nt={nt} nw={nw} sched={s:?} exp={expected:?}"),
         )?;
         checks += 1;
         mix(((step + 1) << 16) ^ (s as u64));
@@ -5800,6 +5803,233 @@ pub(super) fn run_dsv41_wave_a7_arena_excl_thermal_cache_prior_dst(
         err_ok,
         "rerank_dsv41_cache_prior rejects invalid dims, bias len, bonus<10000, and non-finite inputs",
         || format!("err_ok={err_ok}"),
+    )?;
+    checks += 1;
+
+    Ok((checks, trace_hash))
+}
+
+pub(super) fn run_dsv41_wave_a8_speed_squeeze_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_a8_speed_squeeze";
+    let mut rng = SimRng::new(seed ^ 0xA808_1214_59EE);
+    let mut checks = 0u64;
+    let mut trace_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        trace_hash ^= v;
+        trace_hash = trace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    let def_cfg = Dsv41RuntimeConfig::default();
+    let cfg_h15 = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_VCACHE_HYSTERESIS" => Some("1.50".to_string()),
+        "TI_DSV41_R4_ZONE_A_RESERVE_MIB" => Some("2048".to_string()),
+        _ => None,
+    });
+    let cfg_h_lo = Dsv41RuntimeConfig::parse_from(|k| (k == "TI_DSV41_VCACHE_HYSTERESIS").then(|| "1.0".to_string()));
+    let cfg_h_hi = Dsv41RuntimeConfig::parse_from(|k| (k == "TI_DSV41_VCACHE_HYSTERESIS").then(|| "4.0".to_string()));
+    let cfg_bad_lo = Dsv41RuntimeConfig::parse_from(|k| (k == "TI_DSV41_VCACHE_HYSTERESIS").then(|| "0.99".to_string()));
+    let cfg_bad_hi = Dsv41RuntimeConfig::parse_from(|k| (k == "TI_DSV41_VCACHE_HYSTERESIS").then(|| "4.01".to_string()));
+    let cfg_bad_nan = Dsv41RuntimeConfig::parse_from(|k| (k == "TI_DSV41_VCACHE_HYSTERESIS").then(|| "NaN".to_string()));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        (DEFAULT_VCACHE_HYSTERESIS - 1.25).abs() < 1e-6
+            && (MIN_VCACHE_HYSTERESIS - 1.0).abs() < 1e-6
+            && (MAX_VCACHE_HYSTERESIS - 4.0).abs() < 1e-6
+            && (def_cfg.vcache_hysteresis - 1.25).abs() < 1e-6
+            && cfg_h15.as_ref().is_ok_and(|c| (c.vcache_hysteresis - 1.5).abs() < 1e-6 && c.r4_zone_a_reserve_mib == 2_048)
+            && cfg_h_lo.as_ref().is_ok_and(|c| (c.vcache_hysteresis - 1.0).abs() < 1e-6)
+            && cfg_h_hi.as_ref().is_ok_and(|c| (c.vcache_hysteresis - 4.0).abs() < 1e-6)
+            && cfg_bad_lo.is_err()
+            && cfg_bad_hi.is_err()
+            && cfg_bad_nan.is_err(),
+        "TI_DSV41_VCACHE_HYSTERESIS defaults to 1.25, validates 1.0..=4.0, and allows 2048 MiB FSDAX Zone-A reserve",
+        || format!("def={} h15={cfg_h15:?}", def_cfg.vcache_hysteresis),
+    )?;
+    checks += 1;
+
+    let headroom = R4_PIN_MEMLOCK_HEADROOM_BYTES as u64;
+    let gib = 1024usize * 1024 * 1024;
+    let pin_edge_ok = headroom == 512 * 1024 * 1024
+        && effective_r4_pin_cap_bytes(0, Some(64 * gib as u64)) == 0
+        && effective_r4_pin_cap_bytes(64 * gib, None) == 64 * gib
+        && effective_r4_pin_cap_bytes(64 * gib, Some(u64::MAX)) == 64 * gib
+        && effective_r4_pin_cap_bytes(64 * gib, Some(256 * 1024 * 1024)) == 0
+        && effective_r4_pin_cap_bytes(64 * gib, Some(headroom)) == 0
+        && effective_r4_pin_cap_bytes(64 * gib, Some(32 * (gib as u64))) == (32 * gib - headroom as usize)
+        && effective_r4_pin_cap_bytes(16 * gib, Some(32 * (gib as u64))) == 16 * gib;
+    let mut pin_seeded_ok = true;
+    for _ in 0..32 {
+        let req = rng.range_usize(0, 128) * (512 * 1024 * 1024);
+        let lim_opt = match rng.range_usize(0, 4) {
+            0 => None,
+            1 => Some(u64::MAX),
+            2 => Some((rng.range_usize(0, 128) as u64) * (512 * 1024 * 1024)),
+            _ => Some((rng.range_usize(0, 1024) as u64) * (1024 * 1024)),
+        };
+        let got = effective_r4_pin_cap_bytes(req, lim_opt);
+        if got > req {
+            pin_seeded_ok = false;
+        }
+        if let Some(lim) = lim_opt {
+            if lim != u64::MAX && (got as u64) > lim.saturating_sub(headroom) {
+                pin_seeded_ok = false;
+            }
+        }
+        mix(got as u64);
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        pin_edge_ok && pin_seeded_ok,
+        "effective_r4_pin_cap_bytes enforces RLIMIT_MEMLOCK minus 512 MiB headroom with safe fallback to 0",
+        || format!("edge={pin_edge_ok} seeded={pin_seeded_ok}"),
+    )?;
+    checks += 1;
+
+    let blk_ok = DEFAULT_DSPARK_R4_HEADROOM_MIB == 512
+        && BLOCK_DSPARK_IQ2_XXS_R4_BYTES == 296
+        && BLOCK_DSPARK_Q2_K_R4_BYTES == 336
+        && BLOCK_DSPARK_MXFP4_R4_BYTES == 544
+        && dspark_r4_block_bytes(GgmlType::IQ2_XXS) == Some(296)
+        && dspark_r4_block_bytes(GgmlType::Q2_K) == Some(336)
+        && dspark_r4_block_bytes(GgmlType::MXFP4) == Some(544)
+        && dspark_r4_block_bytes(GgmlType::Q8_0).is_none()
+        && dspark_r4_block_bytes(GgmlType::F16).is_none();
+
+    let res_q8_dax = estimate_dspark_r4_reserve_mib_from_shapes(
+        3,
+        384,
+        5_120,
+        2_048,
+        GgmlType::Q8_0,
+        GgmlType::Q8_0,
+        GgmlType::Q8_0,
+        3_200 * 1024 * 1024,
+        64 * 1024 * 1024,
+        true,
+        true,
+    );
+    let res_q8_ram = estimate_dspark_r4_reserve_mib_from_shapes(
+        3,
+        384,
+        5_120,
+        2_048,
+        GgmlType::Q8_0,
+        GgmlType::Q8_0,
+        GgmlType::Q8_0,
+        3_200 * 1024 * 1024,
+        64 * 1024 * 1024,
+        true,
+        false,
+    );
+    let res_iq2 = estimate_dspark_r4_reserve_mib_from_shapes(
+        3,
+        384,
+        5_120,
+        2_048,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XXS,
+        0,
+        64 * 1024 * 1024,
+        true,
+        true,
+    );
+    let res_q2k = estimate_dspark_r4_reserve_mib_from_shapes(
+        3,
+        384,
+        5_120,
+        2_048,
+        GgmlType::Q2_K,
+        GgmlType::Q2_K,
+        GgmlType::Q2_K,
+        0,
+        64 * 1024 * 1024,
+        true,
+        true,
+    );
+    let res_mxfp4 = estimate_dspark_r4_reserve_mib_from_shapes(
+        3,
+        384,
+        5_120,
+        2_048,
+        GgmlType::MXFP4,
+        GgmlType::MXFP4,
+        GgmlType::MXFP4,
+        0,
+        64 * 1024 * 1024,
+        true,
+        true,
+    );
+    let res_nor4_dax = estimate_dspark_r4_reserve_mib_from_shapes(
+        3,
+        384,
+        5_120,
+        2_048,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XXS,
+        3_200 * 1024 * 1024,
+        64 * 1024 * 1024,
+        false,
+        true,
+    );
+    let missing_path_ok = estimate_dspark_r4_reserve_mib_from_gguf_path(
+        Path::new("/nonexistent/wave_a8_dspark_missing.gguf"),
+        true,
+        true,
+    )
+    .is_none();
+
+    let mut formula_ok = true;
+    for &ty in &[GgmlType::IQ2_XXS, GgmlType::Q2_K, GgmlType::MXFP4] {
+        let nl = rng.range_usize(1, 5);
+        let ne = rng.range_usize(4, 32);
+        let d = rng.range_usize(1, 6) * 256;
+        let ff = rng.range_usize(1, 6) * 256;
+        let mk_b = rng.range_usize(0, 40) * (1024 * 1024);
+        let got = estimate_dspark_r4_reserve_mib_from_shapes(
+            nl, ne, d, ff, ty, ty, ty, 0, mk_b, true, true,
+        );
+        let blk = match ty {
+            GgmlType::IQ2_XXS => 296usize,
+            GgmlType::Q2_K => 336usize,
+            GgmlType::MXFP4 => 544usize,
+            _ => 0usize,
+        };
+        let align64 = |v: usize| (v + 63) & !63;
+        let ng_ff = (ff + 3) / 4;
+        let ng_d = (d + 3) / 4;
+        let gate_b = align64(ng_ff * (d / 256) * blk);
+        let down_b = align64(ng_d * (ff / 256) * blk);
+        let total_b = (2 * gate_b + down_b) * (nl * ne) + mk_b;
+        let exp = (total_b + 1024 * 1024 - 1) / (1024 * 1024) + 512;
+        if got != exp {
+            formula_ok = false;
+        }
+        mix((got as u64) ^ ((nl as u64) << 16));
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        blk_ok
+            && res_q8_dax == 576
+            && res_q8_ram == 3_776
+            && res_nor4_dax == 576
+            && res_q8_dax < 1_024
+            && res_iq2 < res_q2k
+            && res_q2k < res_mxfp4
+            && missing_path_ok
+            && formula_ok,
+        "exact dynamic DSpark host reserve frees ~3.5 GiB Zone-A on FSDAX DSpark-Q8_0 and matches exact R4 shape formula for IQ2_XXS/Q2_K/MXFP4",
+        || format!("q8_dax={res_q8_dax} q8_ram={res_q8_ram} iq2={res_iq2} q2k={res_q2k} mxfp4={res_mxfp4} formula={formula_ok}"),
     )?;
     checks += 1;
 

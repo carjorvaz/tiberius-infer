@@ -44,6 +44,7 @@ pub trait ModelRunner {
     }
     fn set_batch_lora_scales(&mut self, _row_lora_scales: &[f32]) {}
     fn set_draft_lora_scales(&mut self, _slot_lora_scales: &[f32]) {}
+    fn set_batch_proj_scales(&mut self, _row_proj_scales: &[f32]) {}
     fn reserve_positions(
         &mut self,
         seq: &mut SeqKvState,
@@ -245,6 +246,7 @@ pub trait ModelRunner {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RequestAdapter {
     pub lora_scale: f32,
+    pub proj_scale: f32,
     pub adapter_key: u64,
 }
 
@@ -252,6 +254,7 @@ impl Default for RequestAdapter {
     fn default() -> Self {
         Self {
             lora_scale: 0.0,
+            proj_scale: 0.0,
             adapter_key: 0,
         }
     }
@@ -260,11 +263,27 @@ impl Default for RequestAdapter {
 impl RequestAdapter {
     #[inline]
     pub fn new(lora_scale: f32, adapter_key: u64) -> Self {
-        if !lora_scale.is_finite() || lora_scale == 0.0 {
+        Self::with_proj(lora_scale, 0.0, adapter_key)
+    }
+
+    #[inline]
+    pub fn with_proj(lora_scale: f32, proj_scale: f32, adapter_key: u64) -> Self {
+        let ls = if lora_scale.is_finite() && lora_scale != 0.0 {
+            lora_scale
+        } else {
+            0.0
+        };
+        let ps = if proj_scale.is_finite() && proj_scale != 0.0 {
+            proj_scale
+        } else {
+            0.0
+        };
+        if ls == 0.0 && ps == 0.0 {
             Self::default()
         } else {
             Self {
-                lora_scale,
+                lora_scale: ls,
+                proj_scale: ps,
                 adapter_key,
             }
         }
@@ -272,7 +291,17 @@ impl RequestAdapter {
 
     #[inline]
     pub fn is_active(&self) -> bool {
+        self.is_lora_active() || self.is_proj_active()
+    }
+
+    #[inline]
+    pub fn is_lora_active(&self) -> bool {
         self.lora_scale.is_finite() && self.lora_scale != 0.0
+    }
+
+    #[inline]
+    pub fn is_proj_active(&self) -> bool {
+        self.proj_scale.is_finite() && self.proj_scale != 0.0
     }
 }
 
@@ -297,6 +326,7 @@ pub struct MockModelRunner {
     pub eos_token: i32,
     pub last_batch_lora_scales: Vec<f32>,
     pub last_draft_lora_scales: Vec<f32>,
+    pub last_batch_proj_scales: Vec<f32>,
 }
 
 impl MockModelRunner {
@@ -311,6 +341,7 @@ impl MockModelRunner {
             eos_token,
             last_batch_lora_scales: Vec::new(),
             last_draft_lora_scales: Vec::new(),
+            last_batch_proj_scales: Vec::new(),
         }
     }
 }
@@ -351,6 +382,11 @@ impl ModelRunner for MockModelRunner {
     fn set_draft_lora_scales(&mut self, slot_lora_scales: &[f32]) {
         self.last_draft_lora_scales.clear();
         self.last_draft_lora_scales.extend_from_slice(slot_lora_scales);
+    }
+
+    fn set_batch_proj_scales(&mut self, row_proj_scales: &[f32]) {
+        self.last_batch_proj_scales.clear();
+        self.last_batch_proj_scales.extend_from_slice(row_proj_scales);
     }
 
     fn reserve_positions(

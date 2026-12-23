@@ -929,34 +929,22 @@ pub unsafe fn matmul_iq2_xs_r4_m1<const GATHER: bool>(
                             _mm512_permutexvar_epi16(sc4_perm_idx_p::<0>(), sc16_z),
                         );
 
-                        let mut lp1 = lp;
-                        let mut sp1 = sp;
-                        let mut qp1 = qp0;
-                        if !GATHER {
-                            core::arch::asm!(
-                                "/* {0} {1} {2} {3} */",
-                                in(zmm_reg) sumi0,
-                                inout(reg) lp1,
-                                inout(reg) sp1,
-                                inout(reg) qp1,
-                                options(nomem, nostack, preserves_flags)
-                            );
-                        }
-                        let w1 = iq2xs_r4_gather8::<GATHER>(lp1.add(8), (hi >> 8) as u8, b256);
-                        let m1 = (sp1.add(8) as *const u64).read_unaligned();
-                        let q1 = _mm512_loadu_si512(qp1.add(64) as *const __m512i);
+                        let w1 = iq2xs_r4_gather8::<GATHER>(lp.add(8), (hi >> 8) as u8, b256);
+                        let m1 = (sp.add(8) as *const u64).read_unaligned();
+                        let q1 = _mm512_loadu_si512(qp0.add(64) as *const __m512i);
                         let mut sumi1 = dpwssd_epi32(
                             zero,
                             _mm512_maddubs_epi16(w1, _mm512_mask_sub_epi8(q1, m1, zero, q1)),
                             _mm512_permutexvar_epi16(sc4_perm_idx_p::<1>(), sc16_z),
                         );
 
-                        let mut lp2 = lp1;
-                        let mut sp2 = sp1;
-                        let mut qp2 = qp1;
+                        let mut lp2 = lp;
+                        let mut sp2 = sp;
+                        let mut qp2 = qp0;
                         if !GATHER {
                             core::arch::asm!(
-                                "/* {0} {1} {2} {3} */",
+                                "/* {0} {1} {2} {3} {4} */",
+                                in(zmm_reg) sumi0,
                                 in(zmm_reg) sumi1,
                                 inout(reg) lp2,
                                 inout(reg) sp2,
@@ -973,22 +961,9 @@ pub unsafe fn matmul_iq2_xs_r4_m1<const GATHER: bool>(
                             _mm512_permutexvar_epi16(sc4_perm_idx_p::<2>(), sc16_z),
                         );
 
-                        let mut lp3 = lp2;
-                        let mut sp3 = sp2;
-                        let mut qp3 = qp2;
-                        if !GATHER {
-                            core::arch::asm!(
-                                "/* {0} {1} {2} {3} */",
-                                in(zmm_reg) sumi0,
-                                inout(reg) lp3,
-                                inout(reg) sp3,
-                                inout(reg) qp3,
-                                options(nomem, nostack, preserves_flags)
-                            );
-                        }
-                        let w3 = iq2xs_r4_gather8::<GATHER>(lp3.add(24), (hi >> 24) as u8, b256);
-                        let m3 = (sp3.add(24) as *const u64).read_unaligned();
-                        let q3 = _mm512_loadu_si512(qp3.add(192) as *const __m512i);
+                        let w3 = iq2xs_r4_gather8::<GATHER>(lp2.add(24), (hi >> 24) as u8, b256);
+                        let m3 = (sp2.add(24) as *const u64).read_unaligned();
+                        let q3 = _mm512_loadu_si512(qp2.add(192) as *const __m512i);
                         sumi1 = dpwssd_epi32(
                             sumi1,
                             _mm512_maddubs_epi16(w3, _mm512_mask_sub_epi8(q3, m3, zero, q3)),
@@ -1136,27 +1111,95 @@ pub unsafe fn matmul_iq2_xs_r4_mt<const M: usize, const GATHER: bool>(
                         );
                         fold512_to_256(_mm512_add_epi32(sumi0, sumi1))
                     };
-
-                    let wd_k = match k {
-                        0 => _mm_shuffle_ps(wd4, wd4, 0x00),
-                        1 => _mm_shuffle_ps(wd4, wd4, 0x55),
-                        2 => _mm_shuffle_ps(wd4, wd4, 0xaa),
-                        _ => _mm_shuffle_ps(wd4, wd4, 0xff),
+                    let eval_pair_yt = |ya: &BlockQ8K, yb_t: &BlockQ8K| -> (__m256i, __m256i) {
+                        let qpa = ya.qs.as_ptr();
+                        let qpb = yb_t.qs.as_ptr();
+                        let qa0 = _mm512_loadu_si512(qpa as *const __m512i);
+                        let qb0 = _mm512_loadu_si512(qpb as *const __m512i);
+                        let pa0 = _mm512_maddubs_epi16(
+                            w0,
+                            _mm512_mask_sub_epi8(qa0, m0, zero, qa0),
+                        );
+                        let pb0 = _mm512_maddubs_epi16(
+                            w0,
+                            _mm512_mask_sub_epi8(qb0, m0, zero, qb0),
+                        );
+                        let mut sa0 = dpwssd_epi32(zero, pa0, sc0);
+                        let mut sb0 = dpwssd_epi32(zero, pb0, sc0);
+                        let qa1 = _mm512_loadu_si512(qpa.add(64) as *const __m512i);
+                        let qb1 = _mm512_loadu_si512(qpb.add(64) as *const __m512i);
+                        let pa1 = _mm512_maddubs_epi16(
+                            w1,
+                            _mm512_mask_sub_epi8(qa1, m1, zero, qa1),
+                        );
+                        let pb1 = _mm512_maddubs_epi16(
+                            w1,
+                            _mm512_mask_sub_epi8(qb1, m1, zero, qb1),
+                        );
+                        let mut sa1 = dpwssd_epi32(zero, pa1, sc1);
+                        let mut sb1 = dpwssd_epi32(zero, pb1, sc1);
+                        let qa2 = _mm512_loadu_si512(qpa.add(128) as *const __m512i);
+                        let qb2 = _mm512_loadu_si512(qpb.add(128) as *const __m512i);
+                        let pa2 = _mm512_maddubs_epi16(
+                            w2,
+                            _mm512_mask_sub_epi8(qa2, m2, zero, qa2),
+                        );
+                        let pb2 = _mm512_maddubs_epi16(
+                            w2,
+                            _mm512_mask_sub_epi8(qb2, m2, zero, qb2),
+                        );
+                        sa0 = dpwssd_epi32(sa0, pa2, sc2);
+                        sb0 = dpwssd_epi32(sb0, pb2, sc2);
+                        let qa3 = _mm512_loadu_si512(qpa.add(192) as *const __m512i);
+                        let qb3 = _mm512_loadu_si512(qpb.add(192) as *const __m512i);
+                        let pa3 = _mm512_maddubs_epi16(
+                            w3,
+                            _mm512_mask_sub_epi8(qa3, m3, zero, qa3),
+                        );
+                        let pb3 = _mm512_maddubs_epi16(
+                            w3,
+                            _mm512_mask_sub_epi8(qb3, m3, zero, qb3),
+                        );
+                        sa1 = dpwssd_epi32(sa1, pa3, sc3);
+                        sb1 = dpwssd_epi32(sb1, pb3, sc3);
+                        (
+                            fold512_to_256(_mm512_add_epi32(sa0, sa1)),
+                            fold512_to_256(_mm512_add_epi32(sb0, sb1)),
+                        )
                     };
-                    let t0 = eval_yt(&*yb_k);
-                    let t1 = eval_yt(&*yb_k.add(1));
-                    let t2 = if M > 2 { eval_yt(&*yb_k.add(2)) } else { zero256 };
-                    let t3 = if M > 3 { eval_yt(&*yb_k.add(3)) } else { zero256 };
+
+                    let (t0, t1) = eval_pair_yt(&*yb_k, &*yb_k.add(1));
+                    let (t2, t3) = if M >= 4 {
+                        eval_pair_yt(&*yb_k.add(2), &*yb_k.add(3))
+                    } else if M == 3 {
+                        (eval_yt(&*yb_k.add(2)), zero256)
+                    } else {
+                        (zero256, zero256)
+                    };
                     let tot_lo = hsum256_4x_epi32(t0, t1, t2, t3);
 
                     if M > 4 {
                         let yb_hi = fence_row_ptr!(_mm256_castsi128_si256(tot_lo), yb_k);
-                        let t4 = eval_yt(&*yb_hi.add(4));
-                        let t5 = if M > 5 { eval_yt(&*yb_hi.add(5)) } else { zero256 };
-                        let t6 = if M > 6 { eval_yt(&*yb_hi.add(6)) } else { zero256 };
-                        let t7 = if M > 7 { eval_yt(&*yb_hi.add(7)) } else { zero256 };
+                        let (t4, t5) = if M >= 6 {
+                            eval_pair_yt(&*yb_hi.add(4), &*yb_hi.add(5))
+                        } else {
+                            (eval_yt(&*yb_hi.add(4)), zero256)
+                        };
+                        let (t6, t7) = if M >= 8 {
+                            eval_pair_yt(&*yb_hi.add(6), &*yb_hi.add(7))
+                        } else if M == 7 {
+                            (eval_yt(&*yb_hi.add(6)), zero256)
+                        } else {
+                            (zero256, zero256)
+                        };
                         let tot_hi = hsum256_4x_epi32(t4, t5, t6, t7);
                         let tot8 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(tot_lo), tot_hi);
+                        let wd_k = match k {
+                            0 => _mm_shuffle_ps(wd4, wd4, 0x00),
+                            1 => _mm_shuffle_ps(wd4, wd4, 0x55),
+                            2 => _mm_shuffle_ps(wd4, wd4, 0xaa),
+                            _ => _mm_shuffle_ps(wd4, wd4, 0xff),
+                        };
                         let wd_k8 = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(wd_k), wd_k);
                         sum8[k] = _mm256_fmadd_ps(
                             _mm256_mul_ps(wd_k8, d8),
@@ -1164,6 +1207,12 @@ pub unsafe fn matmul_iq2_xs_r4_mt<const M: usize, const GATHER: bool>(
                             sum8[k],
                         );
                     } else {
+                        let wd_k = match k {
+                            0 => _mm_shuffle_ps(wd4, wd4, 0x00),
+                            1 => _mm_shuffle_ps(wd4, wd4, 0x55),
+                            2 => _mm_shuffle_ps(wd4, wd4, 0xaa),
+                            _ => _mm_shuffle_ps(wd4, wd4, 0xff),
+                        };
                         let s_lo = _mm_fmadd_ps(
                             _mm_mul_ps(wd_k, _mm256_castps256_ps128(d8)),
                             _mm_cvtepi32_ps(tot_lo),

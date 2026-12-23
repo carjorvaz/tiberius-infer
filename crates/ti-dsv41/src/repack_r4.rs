@@ -11,7 +11,7 @@ use crate::config::{
     HARD_OPTANE_MAX_GB_S,
 };
 use crate::quants::{
-    f16_to_f32, unpack_q3_k_scales, BlockQ8K, BLOCK_Q3_K_BYTES, IQ1M_DELTA,
+    f16_to_f32, unpack_q3_k_scales, BlockQ8K, BLOCK_Q3_K_BYTES, IQ1M_DELTA, QK_K,
 };
 use crate::tables::{
     e8m0_to_fp32_half, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
@@ -37,6 +37,14 @@ pub const DEFAULT_R4_DSPARK_RESERVE_MIB: usize = 7_168;
 pub const DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB: usize = 4_096;
 
 pub const DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB: usize = 4_608;
+
+pub const DEFAULT_DSPARK_R4_HEADROOM_MIB: usize = 512;
+
+pub const BLOCK_DSPARK_IQ2_XXS_R4_BYTES: usize = 296;
+
+pub const BLOCK_DSPARK_Q2_K_R4_BYTES: usize = 336;
+
+pub const BLOCK_DSPARK_MXFP4_R4_BYTES: usize = core::mem::size_of::<BlockMxfp4R4>();
 
 #[inline]
 pub const fn should_recycle_r4_on_vcache_promote(backing_is_dax: bool) -> bool {
@@ -176,6 +184,110 @@ pub const fn estimate_dspark_r4_reserve_mib_from_file_bytes(file_bytes: u64) -> 
     } else {
         DEFAULT_R4_DSPARK_RESERVE_MIB
     }
+}
+
+#[inline]
+pub const fn dspark_r4_block_bytes(ty: GgmlType) -> Option<usize> {
+    match ty {
+        GgmlType::Q2_K => Some(BLOCK_DSPARK_Q2_K_R4_BYTES),
+        GgmlType::MXFP4 => Some(BLOCK_DSPARK_MXFP4_R4_BYTES),
+        GgmlType::IQ2_XXS => Some(BLOCK_DSPARK_IQ2_XXS_R4_BYTES),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub const fn estimate_dspark_r4_reserve_mib_from_shapes(
+    n_layers: usize,
+    n_expert: usize,
+    d: usize,
+    ff: usize,
+    gate_ty: GgmlType,
+    up_ty: GgmlType,
+    down_ty: GgmlType,
+    ram_routed_bytes: usize,
+    ram_markov_embed_bytes: usize,
+    use_r4_cache: bool,
+    backing_is_dax: bool,
+) -> usize {
+    let dims_ok = n_layers > 0
+        && n_expert > 0
+        && d > 0
+        && ff > 0
+        && (d % QK_K) == 0
+        && (ff % QK_K) == 0;
+    let uniform_r4_blk = match (gate_ty, up_ty, down_ty) {
+        (GgmlType::Q2_K, GgmlType::Q2_K, GgmlType::Q2_K) => Some(BLOCK_DSPARK_Q2_K_R4_BYTES),
+        (GgmlType::MXFP4, GgmlType::MXFP4, GgmlType::MXFP4) => Some(BLOCK_DSPARK_MXFP4_R4_BYTES),
+        (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS, GgmlType::IQ2_XXS) => {
+            Some(BLOCK_DSPARK_IQ2_XXS_R4_BYTES)
+        }
+        _ => None,
+    };
+    let host_bytes = if use_r4_cache && dims_ok {
+        if let Some(blk_bytes) = uniform_r4_blk {
+            let nb_d = d / QK_K;
+            let nb_ff = ff / QK_K;
+            let gate_b = align_up(
+                r4_n_groups(ff).saturating_mul(nb_d).saturating_mul(blk_bytes),
+                64,
+            );
+            let down_b = align_up(
+                r4_n_groups(d).saturating_mul(nb_ff).saturating_mul(blk_bytes),
+                64,
+            );
+            let per_exp = gate_b.saturating_mul(2).saturating_add(down_b);
+            let total_exps = n_layers.saturating_mul(n_expert);
+            per_exp
+                .saturating_mul(total_exps)
+                .saturating_add(ram_markov_embed_bytes)
+        } else if backing_is_dax {
+            ram_markov_embed_bytes
+        } else {
+            ram_routed_bytes.saturating_add(ram_markov_embed_bytes)
+        }
+    } else if backing_is_dax {
+        ram_markov_embed_bytes
+    } else {
+        ram_routed_bytes.saturating_add(ram_markov_embed_bytes)
+    };
+    let mib = host_bytes.saturating_add(1024 * 1024 - 1) / (1024 * 1024);
+    mib.saturating_add(DEFAULT_DSPARK_R4_HEADROOM_MIB)
+}
+
+pub fn estimate_dspark_r4_reserve_mib_from_gguf_path(
+    path: &std::path::Path,
+    use_r4_cache: bool,
+    backing_is_dax: bool,
+) -> Option<usize> {
+    let gguf = ti_format::gguf::GgufModel::open_with_mmap_limit(path, 0).ok()?;
+    let cfg = crate::dspark::Dspark1017Config::from_gguf(&gguf).ok()?;
+    let man = crate::dspark::DsparkGgufManifest::from_gguf(&gguf, &cfg).ok()?;
+    let first = man.layers.first()?;
+    let g0 = first.ffn_gate_exps.ggml_type;
+    let u0 = first.ffn_up_exps.ggml_type;
+    let d0 = first.ffn_down_exps.ggml_type;
+    let all_uniform = man.layers.iter().all(|lm| {
+        lm.ffn_gate_exps.ggml_type == g0
+            && lm.ffn_up_exps.ggml_type == u0
+            && lm.ffn_down_exps.ggml_type == d0
+    });
+    let eff_use_r4 = use_r4_cache && all_uniform;
+    let ff = if cfg.n_ff > 0 { cfg.n_ff } else { cfg.n_ff_exp };
+    Some(estimate_dspark_r4_reserve_mib_from_shapes(
+        man.layers.len(),
+        cfg.n_expert,
+        cfg.n_embd,
+        ff,
+        g0,
+        u0,
+        d0,
+        man.ram_routed_bytes,
+        man.ram_markov_embed_bytes,
+        eff_use_r4,
+        backing_is_dax,
+    ))
 }
 
 pub const DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS: u64 = 8_000;

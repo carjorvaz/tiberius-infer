@@ -17,7 +17,8 @@ use super::holdback::{
 };
 use super::parser::{
     begin_sse, extract_text_content, parse_anthropic_role, parse_anthropic_thinking_budget,
-    parse_lora_scale, parse_priority, parse_sampling_checked, send_sse_event, write_json_error,
+    parse_decensor_strength, parse_lora_scale, parse_priority, parse_sampling_checked,
+    send_sse_event, write_json_error,
     write_response, HttpRequest,
 };
 use super::server::DisconnectProbe;
@@ -759,8 +760,16 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
         Ok(s) => s,
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
     };
+    let explicit_decensor_strength = match parse_decensor_strength(&root) {
+        Ok(s) => s,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
     let req_model = root.get("model").and_then(|v| v.as_str().ok());
-    let (model, adapter) = match engine.resolve_request_adapter(req_model, explicit_lora_scale) {
+    let (model, adapter) = match engine.resolve_request_adapters(
+        req_model,
+        explicit_lora_scale,
+        explicit_decensor_strength,
+    ) {
         Ok(pair) => pair,
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
     };
