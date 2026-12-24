@@ -33,6 +33,7 @@ use ti_format::lora::{validate_lora_scale, LoraAdapter};
 use ti_format::ortho_proj::{
     validate_proj_strength, OrthoProjBasis, OrthoProjLayerBasis, OrthoProjMode,
 };
+use ti_format::router_steer::{validate_steer_strength, RouterSteerBias, RouterSteerSpace};
 use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleState};
 use ti_moe::isa::align256;
 use ti_moe::thermal::OptaneThermalPoller;
@@ -277,6 +278,7 @@ pub struct TrunkLayer {
     pub engram_kv_lora: Option<Dsv41GpuLoraPair>,
     pub ortho_proj: Option<DeviceOrthoProjLayer>,
     pub ortho_proj_host: Option<OrthoProjLayerBasis>,
+    pub router_steer: Option<CudaBuffer>,
 }
 
 pub struct Kernels {
@@ -407,6 +409,9 @@ pub struct Kernels {
     pub moe_route: CudaFunction,
     pub moe_route_fast: CudaFunction,
     pub moe_route_warp: CudaFunction,
+    pub moe_route_steer: CudaFunction,
+    pub moe_route_fast_steer: CudaFunction,
+    pub moe_route_warp_steer: CudaFunction,
     pub dsv41_mla_latent_frontend: CudaFunction,
     pub kv_write_raw_f16: CudaFunction,
     pub compress_r2_finish: CudaFunction,
@@ -653,6 +658,7 @@ pub struct Dsv41Runtime {
     engram_kv_proj: CudaBuffer,
     pub(super) d_lora_scales: CudaBuffer,
     pub(super) d_proj_scales: CudaBuffer,
+    pub(super) d_steer_scales: CudaBuffer,
 
     pin_emb: CudaPinnedBuffer,
     pin_engram_rows: Vec<CudaPinnedBuffer>,
@@ -673,6 +679,7 @@ pub struct Dsv41Runtime {
     pin_compact_out: CudaPinnedBuffer,
     pin_lora_scales: CudaPinnedBuffer,
     pin_proj_scales: CudaPinnedBuffer,
+    pin_steer_scales: CudaPinnedBuffer,
     h_pcie_stage: [CudaPinnedBuffer; 4],
 
     pub(super) lora_active: bool,
@@ -691,6 +698,15 @@ pub struct Dsv41Runtime {
     ortho_proj_vram_bytes: usize,
     pending_row_proj_scales: Vec<f32>,
     default_proj_scale: f32,
+
+    pub(super) router_steer_active: bool,
+    pub(super) router_steer_space: RouterSteerSpace,
+    router_steer_hash: u64,
+    router_steer_active_layers: usize,
+    router_steer_vram_bytes: usize,
+    pending_row_steer_scales: Vec<f32>,
+    default_steer_scale: f32,
+
     pub(super) extract_last_tok_residuals: Option<Vec<Vec<f32>>>,
 
     exp_pairs: Vec<Vec<(usize, f32)>>,
@@ -1149,14 +1165,169 @@ impl Dsv41Runtime {
         self.d_proj_scales.as_device_ptr() + (row_off * 4) as u64
     }
 
+    #[inline]
+    pub fn has_router_steer(&self) -> bool {
+        self.router_steer_active_layers > 0
+    }
+
+    #[inline]
+    pub fn router_steer_hash_u64(&self) -> u64 {
+        self.router_steer_hash
+    }
+
+    #[inline]
+    pub fn router_steer_space(&self) -> RouterSteerSpace {
+        self.router_steer_space
+    }
+
+    #[inline]
+    pub fn router_steer_active_layers(&self) -> usize {
+        self.router_steer_active_layers
+    }
+
+    #[inline]
+    pub fn router_steer_vram_bytes(&self) -> usize {
+        self.router_steer_vram_bytes
+    }
+
+    pub fn set_default_steer_scale(&mut self, scale: f32) -> Result<(), String> {
+        let s = validate_steer_strength(scale)?;
+        if s != 0.0 && self.router_steer_active_layers == 0 {
+            return Err(
+                "non-zero router_steer_strength requested but no router_steer bias is loaded"
+                    .to_string(),
+            );
+        }
+        self.default_steer_scale = s;
+        self.pending_row_steer_scales.clear();
+        Ok(())
+    }
+
+    pub fn set_batch_steer_scales(&mut self, row_steer_scales: &[f32]) {
+        self.pending_row_steer_scales.clear();
+        self.pending_row_steer_scales.extend_from_slice(row_steer_scales);
+    }
+
+    pub fn attach_router_steer(&mut self, bias: &RouterSteerBias) -> Result<(), String> {
+        let arch = bias.architecture.trim();
+        if !arch.is_empty()
+            && !arch.eq_ignore_ascii_case("deepseek41")
+            && !arch.eq_ignore_ascii_case("dsv41")
+        {
+            return Err(format!(
+                "Dsv41Runtime::attach_router_steer architecture mismatch: expected 'deepseek41', got '{arch}'"
+            ));
+        }
+        let n_layers = self.layers.len();
+        let n_exp = self.cfg.n_expert;
+        if bias.n_experts != n_exp {
+            return Err(format!(
+                "Dsv41Runtime::attach_router_steer n_experts {} != model n_expert {n_exp}",
+                bias.n_experts
+            ));
+        }
+        if bias.n_layers > n_layers {
+            return Err(format!(
+                "Dsv41Runtime::attach_router_steer n_layers {} > model layers {n_layers}",
+                bias.n_layers
+            ));
+        }
+        let mut staged: Vec<Option<CudaBuffer>> = (0..n_layers).map(|_| None).collect();
+        let mut active_count = 0usize;
+        let mut vram_bytes = 0usize;
+        for il in 0..bias.n_layers {
+            if !bias.has_nonzero_layer(il) {
+                continue;
+            }
+            if let Some(row) = bias.layer_bias(il) {
+                let bytes = n_exp * 4;
+                let buf = self.ctx.alloc_bytes(bytes)?;
+                buf.upload_at_async(0, row, &self.stream)?;
+                vram_bytes = vram_bytes.saturating_add(bytes);
+                staged[il] = Some(buf);
+                active_count += 1;
+            }
+        }
+        if active_count == 0 {
+            return Err("Dsv41Runtime::attach_router_steer bias has 0 non-zero layers".to_string());
+        }
+        self.stream.synchronize()?;
+        self.invalidate_decode_graphs();
+        for (il, lyr) in self.layers.iter_mut().enumerate() {
+            lyr.router_steer = staged[il].take();
+        }
+        self.router_steer_space = bias.space;
+        self.router_steer_hash = bias.steer_hash_u64();
+        self.router_steer_active_layers = active_count;
+        self.router_steer_vram_bytes = vram_bytes;
+        self.router_steer_active = false;
+        Ok(())
+    }
+
+    pub fn clear_router_steer(&mut self) {
+        self.invalidate_decode_graphs();
+        for lyr in self.layers.iter_mut() {
+            lyr.router_steer = None;
+        }
+        self.router_steer_space = RouterSteerSpace::Selection;
+        self.router_steer_hash = 0;
+        self.router_steer_active_layers = 0;
+        self.router_steer_vram_bytes = 0;
+        self.router_steer_active = false;
+        self.default_steer_scale = 0.0;
+        self.pending_row_steer_scales.clear();
+    }
+
+    pub(super) fn prepare_steer_scales_for_batch(&mut self, nt: usize) -> Result<bool, String> {
+        if self.router_steer_active_layers == 0 || nt == 0 {
+            self.pending_row_steer_scales.clear();
+            self.router_steer_active = false;
+            return Ok(false);
+        }
+        if nt > self.max_chunk {
+            return Err(format!(
+                "prepare_steer_scales_for_batch: nt ({nt}) exceeds max_chunk ({})",
+                self.max_chunk
+            ));
+        }
+        let mut any_nonzero = false;
+        // SAFETY: pin_steer_scales holds max_chunk f32 elements and nt <= max_chunk.
+        let dst = unsafe { pin_mut_slice::<f32>(&mut self.pin_steer_scales, nt) };
+        if self.pending_row_steer_scales.len() == nt {
+            for (slot, &s) in dst.iter_mut().zip(self.pending_row_steer_scales.iter()) {
+                let v = validate_steer_strength(s)?;
+                *slot = v;
+                if v != 0.0 {
+                    any_nonzero = true;
+                }
+            }
+        } else {
+            let v = self.default_steer_scale;
+            dst.fill(v);
+            any_nonzero = v != 0.0;
+        }
+        self.pending_row_steer_scales.clear();
+        self.d_steer_scales.upload_at_async(0, dst, &self.stream)?;
+        self.router_steer_active = any_nonzero;
+        Ok(any_nonzero)
+    }
+
+    #[inline]
+    pub(super) fn steer_scales_ptr(&self, row_off: usize) -> CUdeviceptr {
+        self.d_steer_scales.as_device_ptr() + (row_off * 4) as u64
+    }
+
     pub fn extract_layer_residuals_f32(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>, String> {
         if tokens.is_empty() {
             return Err("Dsv41Runtime::extract_layer_residuals_f32 requires non-empty tokens".to_string());
         }
         self.reset()?;
         let prev_default = self.default_proj_scale;
+        let prev_steer = self.default_steer_scale;
         self.default_proj_scale = 0.0;
+        self.default_steer_scale = 0.0;
         self.pending_row_proj_scales.clear();
+        self.pending_row_steer_scales.clear();
         let n = tokens.len();
         let mut off = 0usize;
         let res = (|| -> Result<Vec<Vec<f32>>, String> {
@@ -1184,6 +1355,7 @@ impl Dsv41Runtime {
         })();
         self.extract_last_tok_residuals = None;
         self.default_proj_scale = prev_default;
+        self.default_steer_scale = prev_steer;
         res
     }
 

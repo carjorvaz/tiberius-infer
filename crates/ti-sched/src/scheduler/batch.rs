@@ -573,6 +573,18 @@ impl<R: ModelRunner> Scheduler<R> {
                             .map(|&idx| sched.running[idx].adapter.proj_scale)
                             .collect();
                         sched.runner.set_batch_proj_scales(&row_proj_scales);
+                        let row_engram_alphas: Vec<f32> = batch_req_idx
+                            .iter()
+                            .map(|&idx| sched.running[idx].adapter.engram_alpha)
+                            .collect();
+                        sched.runner.set_batch_engram_alphas(&row_engram_alphas);
+                        let row_steer_strengths: Vec<f32> = batch_req_idx
+                            .iter()
+                            .map(|&idx| sched.running[idx].adapter.steer_strength)
+                            .collect();
+                        sched
+                            .runner
+                            .set_batch_steer_strengths(&row_steer_strengths);
                         if use_compact_with_z {
                             let row_margins: Vec<f32> = emit_for_req
                                 .iter()

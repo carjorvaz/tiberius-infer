@@ -49,8 +49,10 @@ __device__ __forceinline__ void dflash2_gemv_q4_0_soa_impl(
     int n, int N, int K
 ) {
     const int lane = threadIdx.x & 31;
-    const int nb = K >> 5;
-    const size_t total_blks = (size_t)N * (size_t)nb;
+    const int n_u = ti_u32_uniform(n);
+    const int N_u = ti_u32_uniform(N);
+    const int nb = ti_u32_uniform(K >> 5);
+    const size_t total_blks = (size_t)N_u * (size_t)nb;
     const uint4* qs_all = reinterpret_cast<const uint4*>(W);
     const __half* d_all = reinterpret_cast<const __half*>(W + total_blks * 16);
     const block_q8_1_qw* xb = reinterpret_cast<const block_q8_1_qw*>(X_q8);
@@ -58,18 +60,11 @@ __device__ __forceinline__ void dflash2_gemv_q4_0_soa_impl(
     #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
+    #pragma unroll 1
     for (int b = lane; b < nb; b += 32) {
-        const size_t bi = (size_t)n * (size_t)nb + (size_t)b;
+        const size_t bi = (size_t)n_u * (size_t)nb + (size_t)b;
         const uint4 q4 = __ldg(qs_all + bi);
         const float dw = __half2float(__ldg(d_all + bi));
-        const int lo0 = (int)(q4.x & 0x0f0f0f0fu);
-        const int hi0 = (int)((q4.x >> 4) & 0x0f0f0f0fu);
-        const int lo1 = (int)(q4.y & 0x0f0f0f0fu);
-        const int hi1 = (int)((q4.y >> 4) & 0x0f0f0f0fu);
-        const int lo2 = (int)(q4.z & 0x0f0f0f0fu);
-        const int hi2 = (int)((q4.z >> 4) & 0x0f0f0f0fu);
-        const int lo3 = (int)(q4.w & 0x0f0f0f0fu);
-        const int hi3 = (int)((q4.w >> 4) & 0x0f0f0f0fu);
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const block_q8_1_qw* yb = xb + (size_t)m * (size_t)nb + (size_t)b;
@@ -77,23 +72,23 @@ __device__ __forceinline__ void dflash2_gemv_q4_0_soa_impl(
             const int2* qp = reinterpret_cast<const int2*>(yb->qs);
             const int2 x0 = __ldg(qp + 0);
             const int2 x1 = __ldg(qp + 1);
+            int dp = __dp4a((int)(q4.x & 0x0f0f0f0fu), x0.x, 0);
+            dp = __dp4a((int)(q4.y & 0x0f0f0f0fu), x0.y, dp);
+            dp = __dp4a((int)(q4.z & 0x0f0f0f0fu), x1.x, dp);
+            dp = __dp4a((int)(q4.w & 0x0f0f0f0fu), x1.y, dp);
             const int2 x2 = __ldg(qp + 2);
             const int2 x3 = __ldg(qp + 3);
-            int dp = __dp4a(lo0, x0.x, 0);
-            dp = __dp4a(lo1, x0.y, dp);
-            dp = __dp4a(lo2, x1.x, dp);
-            dp = __dp4a(lo3, x1.y, dp);
-            dp = __dp4a(hi0, x2.x, dp);
-            dp = __dp4a(hi1, x2.y, dp);
-            dp = __dp4a(hi2, x3.x, dp);
-            dp = __dp4a(hi3, x3.y, dp);
+            dp = __dp4a((int)((q4.x >> 4) & 0x0f0f0f0fu), x2.x, dp);
+            dp = __dp4a((int)((q4.y >> 4) & 0x0f0f0f0fu), x2.y, dp);
+            dp = __dp4a((int)((q4.z >> 4) & 0x0f0f0f0fu), x3.x, dp);
+            dp = __dp4a((int)((q4.w >> 4) & 0x0f0f0f0fu), x3.y, dp);
             acc[m] = fmaf(dw, fmaf(ds.x, (float)dp, -8.0f * ds.y), acc[m]);
         }
     }
     #pragma unroll
     for (int m = 0; m < MT; ++m) {
         const float v = warp_reduce_sum(acc[m]);
-        if (lane == 0) Y[(size_t)m * N + n] = v;
+        if (lane == 0) Y[(size_t)m * N_u + n_u] = v;
     }
 }
 

@@ -2,14 +2,21 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
 
+use ti_engram::graft::{
+    DEFAULT_ENGRAM_ALPHA, DEFAULT_ENGRAM_CACHE_SLOTS, DEFAULT_ENGRAM_SHUFFLE_SEED,
+    DEFAULT_ENGRAM_STREAM_MASK, DEFAULT_ENGRAM_TAU, DEFAULT_ENGRAM_WINDOW, MAX_ENGRAM_CACHE_SLOTS,
+    MAX_ENGRAM_WINDOW,
+};
 use ti_format::gguf::{GgmlType, GgufArray, GgufModel, GgufValue};
+use ti_format::ortho_proj::{validate_engram_alpha, validate_engram_tau};
+use ti_format::router_steer::{validate_steer_strength, ROUTER_STEER_DEFAULT_STRENGTH};
 use ti_moe::dax_throttle::{
     DaxThrottleConfig, DEFAULT_DAX_MAX_READ_MB_PER_S, DEFAULT_DAX_THROTTLE_TEMP_C,
 };
 use ti_moe::gguf_config::{
     align_2mib, align_up, env_nonempty, opt_bool, opt_f32, opt_u32, opt_usize, parse_env_bool,
-    parse_env_i32, parse_env_u32, parse_env_usize, req_str, req_usize, val_usize_vec, GgufMetaSource,
-    GgufMetaVal, CUDA_SLAB_BYTES,
+    parse_env_f32, parse_env_i32, parse_env_u32, parse_env_u64, parse_env_u8, parse_env_usize,
+    req_str, req_usize, val_usize_vec, GgufMetaSource, GgufMetaVal, CUDA_SLAB_BYTES,
 };
 use ti_moe::vcache_policy::VcacheMode;
 
@@ -1916,6 +1923,122 @@ pub fn parse_nemochonk_shortlist_text(text: &str, vocab_size: usize) -> Result<V
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct NemoChonkEngramConfig {
+    pub graft_dir: Option<PathBuf>,
+    pub engram_file: Option<PathBuf>,
+    pub donor_gguf: Option<PathBuf>,
+    pub alpha: f32,
+    pub tau: f32,
+    pub smooth_temp: f32,
+    pub shuffled_control: bool,
+    pub shuffle_seed: u64,
+    pub stream_mask: [f32; NEMOCHONK_WIDE_STREAMS],
+    pub window: usize,
+    pub think_bridge_mode: u8,
+    pub cache_slots: usize,
+    pub default_on: bool,
+}
+
+impl Default for NemoChonkEngramConfig {
+    fn default() -> Self {
+        Self {
+            graft_dir: None,
+            engram_file: None,
+            donor_gguf: None,
+            alpha: DEFAULT_ENGRAM_ALPHA,
+            tau: DEFAULT_ENGRAM_TAU,
+            smooth_temp: 0.0,
+            shuffled_control: false,
+            shuffle_seed: DEFAULT_ENGRAM_SHUFFLE_SEED,
+            stream_mask: DEFAULT_ENGRAM_STREAM_MASK,
+            window: DEFAULT_ENGRAM_WINDOW,
+            think_bridge_mode: 0,
+            cache_slots: DEFAULT_ENGRAM_CACHE_SLOTS,
+            default_on: false,
+        }
+    }
+}
+
+impl NemoChonkEngramConfig {
+    #[inline]
+    pub fn is_configured(&self) -> bool {
+        self.graft_dir.is_some() && self.engram_file.is_some() && self.donor_gguf.is_some()
+    }
+
+    #[inline]
+    pub fn any_path_set(&self) -> bool {
+        self.graft_dir.is_some() || self.engram_file.is_some() || self.donor_gguf.is_some()
+    }
+
+    pub fn parse_stream_mask(raw: &str) -> Result<[f32; NEMOCHONK_WIDE_STREAMS], String> {
+        let parts: Vec<&str> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() != NEMOCHONK_WIDE_STREAMS {
+            return Err(format!(
+                "invalid engram stream_mask {raw:?}: expected {NEMOCHONK_WIDE_STREAMS} comma-separated floats"
+            ));
+        }
+        let mut out = [0.0f32; NEMOCHONK_WIDE_STREAMS];
+        for (i, p) in parts.iter().enumerate() {
+            let v = p.parse::<f32>().map_err(|e| {
+                format!("invalid engram stream_mask[{i}] {p:?}: {e}")
+            })?;
+            if !v.is_finite() {
+                return Err(format!("non-finite engram stream_mask[{i}]: {v}"));
+            }
+            out[i] = if v == 0.0 { 0.0 } else { v };
+        }
+        Ok(out)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        validate_engram_alpha(self.alpha)?;
+        validate_engram_tau(self.tau)?;
+        if !self.smooth_temp.is_finite() || !(0.0..=1.0).contains(&self.smooth_temp) {
+            return Err(format!(
+                "invalid engram smooth_temp={} (must be finite in 0.0..=1.0)",
+                self.smooth_temp
+            ));
+        }
+        for (i, &m) in self.stream_mask.iter().enumerate() {
+            if !m.is_finite() {
+                return Err(format!("invalid engram stream_mask[{i}]={m}: must be finite"));
+            }
+        }
+        if self.window == 0 || self.window > MAX_ENGRAM_WINDOW {
+            return Err(format!(
+                "invalid engram window={} (must be in 1..={MAX_ENGRAM_WINDOW})",
+                self.window
+            ));
+        }
+        if self.think_bridge_mode > 2 {
+            return Err(format!(
+                "invalid engram think_bridge_mode={} (must be in 0..=2)",
+                self.think_bridge_mode
+            ));
+        }
+        if self.cache_slots != 0
+            && (!self.cache_slots.is_power_of_two() || self.cache_slots > MAX_ENGRAM_CACHE_SLOTS)
+        {
+            return Err(format!(
+                "invalid engram cache_slots={} (must be 0 or power-of-two <= {MAX_ENGRAM_CACHE_SLOTS})",
+                self.cache_slots
+            ));
+        }
+        if self.any_path_set() && !self.is_configured() {
+            return Err(
+                "NemoSand engram requires all three of graft_dir, engram_file, and donor_gguf"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct NemoChonkRuntimeConfig {
     pub deterministic: bool,
     pub cpu_threads: usize,
@@ -1944,6 +2067,10 @@ pub struct NemoChonkRuntimeConfig {
     pub miss_coexec: bool,
     pub expert_profile_path: Option<PathBuf>,
     pub lora_path: Option<PathBuf>,
+    pub engram: NemoChonkEngramConfig,
+    pub hugetlb_1g: bool,
+    pub router_steer_path: Option<PathBuf>,
+    pub router_steer_strength: f32,
 }
 
 impl Default for NemoChonkRuntimeConfig {
@@ -1976,6 +2103,10 @@ impl Default for NemoChonkRuntimeConfig {
             miss_coexec: false,
             expert_profile_path: None,
             lora_path: None,
+            engram: NemoChonkEngramConfig::default(),
+            hugetlb_1g: false,
+            router_steer_path: None,
+            router_steer_strength: ROUTER_STEER_DEFAULT_STRENGTH,
         }
     }
 }
@@ -2075,6 +2206,55 @@ impl NemoChonkRuntimeConfig {
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_LORA")) {
             cfg.lora_path = Some(PathBuf::from(v));
         }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_GRAFT_DIR")) {
+            cfg.engram.graft_dir = Some(PathBuf::from(v));
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_FILE")) {
+            cfg.engram.engram_file = Some(PathBuf::from(v));
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_DONOR_GGUF")) {
+            cfg.engram.donor_gguf = Some(PathBuf::from(v));
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_ALPHA")) {
+            cfg.engram.alpha = parse_env_f32("TI_NEMOCHONK_ENGRAM_ALPHA", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_TAU")) {
+            cfg.engram.tau = parse_env_f32("TI_NEMOCHONK_ENGRAM_TAU", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_SMOOTH_TEMP")) {
+            cfg.engram.smooth_temp = parse_env_f32("TI_NEMOCHONK_ENGRAM_SMOOTH_TEMP", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_SHUFFLED")) {
+            cfg.engram.shuffled_control = parse_env_bool("TI_NEMOCHONK_ENGRAM_SHUFFLED", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_SHUFFLE_SEED")) {
+            cfg.engram.shuffle_seed = parse_env_u64("TI_NEMOCHONK_ENGRAM_SHUFFLE_SEED", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_SMASK")) {
+            cfg.engram.stream_mask = NemoChonkEngramConfig::parse_stream_mask(&v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_WINDOW")) {
+            cfg.engram.window = parse_env_usize("TI_NEMOCHONK_ENGRAM_WINDOW", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_THINK_BRIDGE")) {
+            cfg.engram.think_bridge_mode = parse_env_u8("TI_NEMOCHONK_ENGRAM_THINK_BRIDGE", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_CACHE_SLOTS")) {
+            cfg.engram.cache_slots = parse_env_usize("TI_NEMOCHONK_ENGRAM_CACHE_SLOTS", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ENGRAM_DEFAULT_ON")) {
+            cfg.engram.default_on = parse_env_bool("TI_NEMOCHONK_ENGRAM_DEFAULT_ON", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_HUGETLB_1G")) {
+            cfg.hugetlb_1g = parse_env_bool("TI_HUGETLB_1G", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ROUTER_STEER")) {
+            cfg.router_steer_path = Some(PathBuf::from(v));
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ROUTER_STEER_STRENGTH")) {
+            cfg.router_steer_strength =
+                parse_env_f32("TI_NEMOCHONK_ROUTER_STEER_STRENGTH", &v)?;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -2168,6 +2348,8 @@ impl NemoChonkRuntimeConfig {
                 self.mtp_shortlist_vocab
             ));
         }
+        self.engram.validate()?;
+        validate_steer_strength(self.router_steer_strength)?;
         Ok(())
     }
 

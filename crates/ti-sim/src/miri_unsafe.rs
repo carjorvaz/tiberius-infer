@@ -9,11 +9,12 @@ use ti_cpu::{
     rows_gemm_dispatch, rows_gemm_dispatch_layout, ActRow, ActSb, BlockQ8_1G64, DynActRow,
     ExpertArenaLayout, PinnedWorkerPool, SkCode, SpinBarrier, WorkerPoolConfig, HY4_D, HY4_NB,
 };
-use ti_dsv41::config::Dsv41RuntimeConfig;
+use ti_dsv41::config::{Dsv41RuntimeConfig, NumaNode0Policy};
 use ti_dsv41::cpu_iq::repack_r4::{
     build_r4_prewarm_vram_mask, dspark_r4_block_bytes, effective_arena_excl,
-    estimate_dspark_r4_reserve_mib_from_shapes, should_use_inclusive_r4_prewarm_with_excl,
-    AlignedR4Buf,
+    estimate_dspark_r4_reserve_mib_from_shapes, should_try_hugetlb_1g_slab,
+    should_use_inclusive_r4_prewarm_with_excl, AlignedR4Buf, ThpArena,
+    HUGE_PAGE_1GIB as DSV41_HUGE_PAGE_1GIB,
 };
 use ti_dsv41::cpu_iq::{
     matmul_r4_m1, matmul_r4_m1_ext, matmul_r4_packed, matmul_r4_packed_ext, matmul_r4_scalar,
@@ -38,19 +39,37 @@ use ti_dsv41::runtime::{
     rerank_dsv41_cache_prior_into, split_cpu_moe_waves, DSV41_THERMAL_PACE_ACTIVE_TEMP_C,
     DSV41_THERMAL_PACE_HARD_TEMP_C, DSV41_THERMAL_PACE_MIN_BW_MB_S,
 };
+use ti_engram::donor_bpe::{build_gpt2_byte_tables, DonorBpeTokenizer};
+use ti_engram::graft::{
+    apply_engram_gate_inject_f32, apply_engram_gate_inject_f64, compute_ds41_engram_row_ids,
+    dequant_q8_0_row, dequant_q8_0_row_scalar, engram_signed_sqrt_gate_f32,
+    engram_signed_sqrt_gate_f64, f32_to_f16 as engram_f32_to_f16, matvec_f16_rows_f32,
+    matvec_q8_0_rows_f32, parse_token_map_bytes, quantize_f16_rows_to_q8_0,
+    shuffle_in_bucket_splitmix64, CausalSuffixBridge, Ds41Q8EngramTable, EngramGraftMeta,
+    NemoSandAdapterWeights, DS41_BLK1_MULTIPLIERS, DS41_ENGRAM_N_COLS,
+    DS41_ENGRAM_Q8_0_BLOCK_BYTES,
+};
 use ti_server::http::{
-    is_unrecoverable_step_error, parse_decensor_strength, resolve_adapter_request,
-    ServerLoraConfig, ServerOrthoProjConfig, MAX_CONSECUTIVE_STEP_ERRORS,
+    is_unrecoverable_step_error, parse_decensor_strength, parse_engram_alpha,
+    parse_router_steer_strength, resolve_adapter_request, resolve_adapter_request_v3,
+    ServerEngramConfig, ServerLoraConfig, ServerOrthoProjConfig, ServerRouterSteerConfig,
+    MAX_CONSECUTIVE_STEP_ERRORS,
 };
 use ti_format::gguf::GgmlType;
 use ti_format::json::parse_json;
 use ti_format::lora::{adapter_cache_key, validate_lora_scale, LoraAdapter};
 use ti_format::ortho_proj::{
     apply_ortho_proj_layer_f32, apply_ortho_proj_layer_f64, build_multi_mode_ortho_proj_basis_f64,
-    build_ortho_proj_basis_f64, composite_adapter_cache_key, select_interior_positions,
-    select_middle_band_layers, serialize_ortho_proj_gguf, validate_proj_strength, OrthoProjBasis,
-    OrthoProjBuildConfig, OrthoProjMode, DEFAULT_MAX_ACTIVE_LAYERS,
+    build_ortho_proj_basis_f64, composite_adapter_cache_key, composite_adapter_cache_key_v3,
+    composite_adapter_cache_key_with_engram, select_interior_positions, select_middle_band_layers,
+    serialize_ortho_proj_gguf, validate_engram_alpha, validate_engram_tau, validate_proj_strength,
+    OrthoProjBasis, OrthoProjBuildConfig, OrthoProjMode, DEFAULT_MAX_ACTIVE_LAYERS,
 };
+use ti_format::router_steer::{
+    compute_router_steer_bias_f64, serialize_router_steer_gguf, validate_steer_strength,
+    RouterSteerBias, RouterSteerSpace,
+};
+use ti_sched::{sample_token_compact_with_entropy_and_z, RequestAdapter, SamplingParams};
 use ti_kv::{KvDtype, PagedKvPool, RadixPrefixTree, KV_BLOCK_SIZE};
 use ti_format::safetensors::{
     classify_shard_dax_paths, parse_safetensors_header_bytes, parse_safetensors_index_json,
@@ -116,15 +135,20 @@ use ti_muse::quants::{
     QK4_0 as MUSE_QK4_0, QK8_0 as MUSE_QK8_0, QK8_1 as MUSE_QK8_1, QK_K as MUSE_QK_K,
 };
 use ti_nemochonk::config::{
-    parse_nemochonk_shortlist_text, NemoChonkConfig, NEMOCHONK_DEFAULT_ROUTED_SCALE,
-    NEMOCHONK_RELU2_TANH_CLAMP,
+    parse_nemochonk_shortlist_text, NemoChonkConfig, NemoChonkRuntimeConfig, RouterBiasSpace,
+    NEMOCHONK_DEFAULT_ROUTED_SCALE, NEMOCHONK_RELU2_TANH_CLAMP, NEMOCHONK_ZONE_A_CAP_MIB,
 };
 use ti_nemochonk::cpu_moe::{
     accumulate_span_expert_groups_parallel, eval_cold_dax_expert_batch, eval_cold_dax_expert_m1,
     eval_expert_group_batched, eval_expert_group_batched_with_q8, eval_owned_expert_m1,
-    eval_routed_expert_m1, eval_span_expert_groups_parallel, AsyncCpuMoeRunner, BatchExpertRoute,
-    CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher, SpanExpertGroup,
+    eval_routed_expert_m1, eval_span_expert_groups_parallel, route_nemochonk_topk,
+    AsyncCpuMoeRunner, BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch,
+    NemochonkCpuMoeDispatcher, SpanExpertGroup,
 };
+use ti_nemochonk::forward_cpu::route_nemochonk_topk_steered;
+use ti_nemochonk::ptx::{validate_smem_caps as nc_validate_smem_caps, NcCompactLogitsWire};
+use ti_nemochonk::runtime::hybrid_graph::WholeStepGraphKey;
+use ti_nemochonk::runtime::NemoChonkTelemetry;
 use ti_nemochonk::quants::{
     convert_mxfp4_r4_to_q8_0_r16_strip, convert_mxfp4_r4_to_q8_0_r16_strip_scalar,
     dequantize_row_any, dequantize_row_bf16, dequantize_row_q4_k, dot_mxfp4_f32_scalar,
@@ -142,14 +166,15 @@ use ti_nemochonk::quants::{
     QK8_1 as NC_QK8_1, QK_K as NC_QK_K, QK_MXFP4 as NC_QK_MXFP4,
 };
 use ti_nemochonk::repack_r4::{
-    col_major_mxfp4_bytes, default_dax_throttle_config, r4_block_count,
-    r4_matrix_bytes as nc_r4_matrix_bytes, repack_mxfp4_to_r4_bytes, repack_mxfp4_to_r4_into,
-    repack_mxfp4_wdown_to_col_major_into, sparse_matmul_mxfp4_raw_wdown_batch,
-    sparse_matmul_mxfp4_raw_wdown_into, sparse_matmul_mxfp4_raw_wdown_rows_batch,
-    sparse_matmul_mxfp4_raw_wdown_rows_into, unrepack_col_major_mxfp4_wdown_into,
-    unrepack_col_major_mxfp4_wdown_parallel, unrepack_mxfp4_from_r4_into,
-    unrepack_mxfp4_from_r4_parallel, ColdDaxLayerInit, ColMajorMxfp4WDown, Mxfp4R4Matrix,
-    NemochonkCpuArena, OptaneDaxDirectStore,
+    col_major_mxfp4_bytes, default_dax_throttle_config, plan_nemochonk_hugetlb_1g_bytes,
+    r4_block_count, r4_matrix_bytes as nc_r4_matrix_bytes, repack_mxfp4_to_r4_bytes,
+    repack_mxfp4_to_r4_into, repack_mxfp4_wdown_to_col_major_into,
+    sparse_matmul_mxfp4_raw_wdown_batch, sparse_matmul_mxfp4_raw_wdown_into,
+    sparse_matmul_mxfp4_raw_wdown_rows_batch, sparse_matmul_mxfp4_raw_wdown_rows_into,
+    unrepack_col_major_mxfp4_wdown_into, unrepack_col_major_mxfp4_wdown_parallel,
+    unrepack_mxfp4_from_r4_into, unrepack_mxfp4_from_r4_parallel, ColdDaxLayerInit,
+    ColMajorMxfp4WDown, Mxfp4R4Matrix, NemochonkCpuArena, OptaneDaxDirectStore,
+    HUGE_PAGE_1GIB as NC_HUGE_PAGE_1GIB,
 };
 use ti_nemochonk::runtime::span_prefill::{
     partition_span_misses_for_borrowed_owners, select_span_borrow_candidates, VcacheBorrowState,
@@ -4829,6 +4854,450 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
     Ok((checks, digest))
 }
 
+pub fn run_miri_wave_a9_nemosand_and_steer(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "miri_wave_a9_nemosand_and_steer";
+    let mut rng = SimRng::new(seed ^ 0xA9B1_C2D3_E4F5);
+    let mut checks = 0u64;
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+
+    let (b2c, _) = build_gpt2_byte_tables();
+    let mut toks = Vec::with_capacity(264);
+    let mut ttypes = Vec::with_capacity(264);
+    toks.push("<|bos|>".to_string());
+    ttypes.push(3i32);
+    toks.push("<|eos|>".to_string());
+    ttypes.push(3i32);
+    toks.push("<|pad|>".to_string());
+    ttypes.push(1i32);
+    toks.push("<|unused|>".to_string());
+    ttypes.push(5i32);
+    for b in 0..256usize {
+        toks.push(b2c[b].to_string());
+        ttypes.push(1i32);
+    }
+    toks.push("ab".to_string());
+    ttypes.push(1i32);
+    toks.push("abc".to_string());
+    ttypes.push(1i32);
+    let merges = vec!["a b".to_string(), "ab c".to_string()];
+    let mut donor = DonorBpeTokenizer::from_parts(toks, merges, Some(&ttypes))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "DonorBpeTokenizer", e))?;
+    donor.set_cache_cap(4);
+    let mut enc = Vec::new();
+    donor.encode_bytes(&[0x80, 0xFF, b'a', b'b', b'c'], &mut enc);
+    let dec = donor.decode_bytes(&enc);
+    let mut enc2 = Vec::new();
+    donor.encode_utf8("abc 12345 foo", &mut enc2);
+    donor.clear_cache();
+
+    let raw_tmap: Vec<i32> = (0..264i32).map(|i| if i == 2 { 2 } else if i < 4 { -1 } else { i - 1 }).collect();
+    let tmap_i64: Vec<u8> = raw_tmap.iter().flat_map(|&v| (v as i64).to_le_bytes()).collect();
+    let tmap_i32: Vec<u8> = raw_tmap.iter().flat_map(|&v| v.to_le_bytes()).collect();
+    let pm64 = parse_token_map_bytes(&tmap_i64, Some(raw_tmap.len()))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "parse_token_map i64", e))?;
+    let pm32 = parse_token_map_bytes(&tmap_i32, Some(raw_tmap.len()))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "parse_token_map i32", e))?;
+
+    let primes: [u32; DS41_ENGRAM_N_COLS] = core::array::from_fn(|c| 5u32 + (c as u32 % 4) * 2);
+    let mut offs = [0u32; DS41_ENGRAM_N_COLS];
+    let mut cur_off = 0u32;
+    for c in 0..DS41_ENGRAM_N_COLS {
+        offs[c] = cur_off;
+        cur_off += primes[c];
+    }
+    let num_rows = cur_off as usize;
+    let head_dim = 32usize;
+    let row_dim = DS41_ENGRAM_N_COLS * head_dim;
+    let meta = EngramGraftMeta::new(
+        head_dim,
+        num_rows as u64,
+        2,
+        2,
+        DS41_BLK1_MULTIPLIERS,
+        offs,
+        primes,
+        pm64.clone(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "EngramGraftMeta::new", e))?;
+
+    let bridge = CausalSuffixBridge::new(8, 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "CausalSuffixBridge", e))?;
+    let mut sb = Vec::new();
+    let mut sids = Vec::new();
+    let mut rids_t = [0u32; DS41_ENGRAM_N_COLS];
+    let mut rids_s = [0u32; DS41_ENGRAM_N_COLS];
+    let alive_t = bridge.bridge_split_to_rows(
+        &[1001, 1002],
+        &[1003, 1004],
+        1,
+        |_| false,
+        |t, buf| buf.extend_from_slice(if t % 2 == 0 { b"abc" } else { b"xyz" }),
+        &mut donor,
+        &meta,
+        false,
+        42,
+        0,
+        &mut sb,
+        &mut sids,
+        &mut rids_t,
+    );
+    let alive_s = compute_ds41_engram_row_ids(&meta, &sids, true, 42, 0, &mut rids_s);
+    let shuf0 = shuffle_in_bucket_splitmix64(rids_t[0], offs[0], primes[0], 42, 0, 0);
+
+    let data_off = 32usize;
+    let mut raw_tbl = vec![0u8; data_off + num_rows * DS41_ENGRAM_Q8_0_BLOCK_BYTES];
+    for r in 0..num_rows {
+        let boff = data_off + r * DS41_ENGRAM_Q8_0_BLOCK_BYTES;
+        let d_bits = engram_f32_to_f16(0.02 + 0.001 * ((r % 7) as f32)).to_le_bytes();
+        raw_tbl[boff] = d_bits[0];
+        raw_tbl[boff + 1] = d_bits[1];
+        for i in 0..32 {
+            raw_tbl[boff + 2 + i] = (((r + i) % 17) as i8 - 8) as u8;
+        }
+    }
+    let mut dq_sc = [0.0f32; 32];
+    let mut dq_fn = [0.0f32; 32];
+    dequant_q8_0_row_scalar(
+        &raw_tbl[data_off..data_off + DS41_ENGRAM_Q8_0_BLOCK_BYTES],
+        &mut dq_sc,
+    );
+    dequant_q8_0_row(
+        &raw_tbl[data_off..data_off + DS41_ENGRAM_Q8_0_BLOCK_BYTES],
+        &mut dq_fn,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "dequant_q8_0_row", e))?;
+
+    let mut tbl0 = Ds41Q8EngramTable::from_bytes_with_head_dim(
+        raw_tbl.clone(),
+        data_off,
+        num_rows,
+        head_dim,
+        0,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "tbl0", e))?;
+    let mut tbl16 = Ds41Q8EngramTable::from_bytes_with_head_dim(
+        raw_tbl,
+        data_off,
+        num_rows,
+        head_dim,
+        16,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "tbl16", e))?;
+    let mut erow0 = vec![0.0f32; row_dim];
+    let mut erow16 = vec![0.0f32; row_dim];
+    tbl0.gather_row(&rids_t, &mut erow0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "tbl0 gather", e))?;
+    tbl16
+        .gather_row(&rids_t, &mut erow16)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "tbl16 gather 1", e))?;
+    tbl16
+        .gather_row(&rids_t, &mut erow16)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "tbl16 gather 2", e))?;
+    let mut batch_out = vec![0.0f32; 2 * row_dim];
+    tbl16
+        .gather_batch_rows(&[rids_t, rids_s], &[1.0, 0.0], &mut batch_out)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "gather_batch_rows", e))?;
+
+    let d_m = 4usize;
+    let blk_elems = d_m * row_dim;
+    let mut k_blk = Vec::with_capacity(blk_elems * 2);
+    let mut v_blk = Vec::with_capacity(blk_elems * 2);
+    for _ in 0..blk_elems {
+        k_blk.extend_from_slice(&engram_f32_to_f16(rng.signed_f32(0.15)).to_le_bytes());
+        v_blk.extend_from_slice(&engram_f32_to_f16(rng.signed_f32(0.10)).to_le_bytes());
+    }
+    let mut kv_f16 = Vec::with_capacity(4 * blk_elems * 2);
+    kv_f16.extend_from_slice(&k_blk);
+    kv_f16.extend_from_slice(&k_blk);
+    kv_f16.extend_from_slice(&k_blk);
+    kv_f16.extend_from_slice(&v_blk);
+    let gate_f32: Vec<u8> = (0..3 * d_m)
+        .flat_map(|_| rng.signed_f32(1.0).to_le_bytes())
+        .collect();
+    let ad_pruned = NemoSandAdapterWeights::from_raw_slices(
+        &kv_f16,
+        &gate_f32,
+        d_m,
+        row_dim,
+        3,
+        &[0.0, 0.0, 1.0],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "NemoSandAdapterWeights", e))?;
+    let q8_kv = quantize_f16_rows_to_q8_0(&kv_f16, 4 * d_m, row_dim)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "quantize_f16_rows_to_q8_0", e))?;
+    let mut mv_f16 = vec![0.0f32; 4 * d_m];
+    let mut mv_q8 = vec![0.0f32; 4 * d_m];
+    matvec_f16_rows_f32(&kv_f16, 4 * d_m, row_dim, &erow0, &mut mv_f16)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "matvec_f16_rows_f32", e))?;
+    matvec_q8_0_rows_f32(&q8_kv, 4 * d_m, row_dim, &erow0, &mut mv_q8)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "matvec_q8_0_rows_f32", e))?;
+    let x0: Vec<f32> = (0..3 * d_m).map(|_| rng.signed_f32(1.0)).collect();
+    let mut s_act = x0.clone();
+    let mut s_a0 = x0.clone();
+    ad_pruned
+        .eval_layer1_cpu_f32(&mut s_act, &erow0, &[0.0, 0.0, 1.0], 1.0, 0.80, 1e-5, 0.05, 0.0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "eval_layer1_cpu_f32", e))?;
+    ad_pruned
+        .eval_layer1_cpu_f32(&mut s_a0, &erow0, &[0.0, 0.0, 1.0], 1.0, 0.0, 1e-5, 0.05, 0.0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "eval_layer1_cpu_f32 a0", e))?;
+    let mut s_f32_sm = x0.clone();
+    apply_engram_gate_inject_f32(
+        &mut s_f32_sm,
+        &mv_f16,
+        &ad_pruned.w_gate_f32,
+        &[0.0, 0.0, 1.0],
+        1.0,
+        0.80,
+        d_m,
+        3,
+        false,
+        1e-5,
+        0.05,
+        0.01,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "apply_engram_gate_inject_f32", e))?;
+    let mut s_f64: Vec<f64> = x0.iter().map(|&v| v as f64).collect();
+    let mv_f64: Vec<f64> = mv_q8.iter().map(|&v| v as f64).collect();
+    let wg_f64: Vec<f64> = ad_pruned.w_gate_f32.iter().map(|&v| v as f64).collect();
+    apply_engram_gate_inject_f64(
+        &mut s_f64,
+        &mv_f64,
+        &wg_f64,
+        &[0.0, 0.0, 1.0],
+        1.0,
+        0.80,
+        d_m,
+        3,
+        false,
+        1e-5,
+        0.05,
+        0.0,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "apply_engram_gate_inject_f64", e))?;
+    let gate_ok = (engram_signed_sqrt_gate_f64(1.0, 0.05, 0.0) * 0.80 - 0.544_846_862_904_003_9).abs()
+        <= 1e-14
+        && engram_signed_sqrt_gate_f32(0.0, 0.05, 0.0) > 0.4;
+
+    let h_cnt = [12u64, 2, 1, 0, 0, 0, 0, 0];
+    let b_cnt = [1u64, 10, 10, 10, 5, 5, 5, 5];
+    let steer_vec = compute_router_steer_bias_f64(&h_cnt, &b_cnt, 2, 4, 1, 3.0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "compute_router_steer_bias_f64", e))?;
+    let sb_obj = RouterSteerBias::new(
+        "nemochonk".to_string(),
+        2,
+        4,
+        RouterSteerSpace::Selection,
+        1.0,
+        steer_vec,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "RouterSteerBias::new", e))?;
+    let sb_raw = serialize_router_steer_gguf(&sb_obj)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "serialize_router_steer_gguf", e))?;
+    let sb_rt = RouterSteerBias::from_gguf_bytes(&sb_raw)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "from_gguf_bytes", e))?;
+
+    let mut rt_base = [(0usize, 0.0f32); 2];
+    let mut rt_z0 = [(0usize, 0.0f32); 2];
+    let mut rt_act = [(0usize, 0.0f32); 2];
+    let rl = [1.5f32, 0.4, 0.3, 0.2];
+    let rb = [0.0f32; 4];
+    route_nemochonk_topk(&rl, &rb, RouterBiasSpace::Score, 2, true, 3.16, &mut rt_base)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12, "route base", e))?;
+    route_nemochonk_topk_steered(
+        &rl,
+        &rb,
+        RouterBiasSpace::Score,
+        sb_rt.layer_bias(0),
+        0.0,
+        RouterSteerSpace::Selection,
+        2,
+        true,
+        3.16,
+        &mut rt_z0,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12, "route z0", e))?;
+    route_nemochonk_topk_steered(
+        &rl,
+        &rb,
+        RouterBiasSpace::Score,
+        sb_rt.layer_bias(0),
+        2.0,
+        RouterSteerSpace::Selection,
+        2,
+        true,
+        3.16,
+        &mut rt_act,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12, "route act", e))?;
+
+    let k_v3 = composite_adapter_cache_key_v3(
+        0x11,
+        1.0,
+        0x22,
+        1.0,
+        OrthoProjMode::HalfSpace,
+        ad_pruned.adapter_hash_u64,
+        0.80,
+        0.05,
+        false,
+        sb_rt.steer_hash_u64(),
+        1.5,
+        RouterSteerSpace::Selection,
+    );
+    let k_eng = composite_adapter_cache_key_with_engram(
+        0x11,
+        1.0,
+        0x22,
+        1.0,
+        OrthoProjMode::HalfSpace,
+        ad_pruned.adapter_hash_u64,
+        0.80,
+        0.05,
+        false,
+    );
+    let ra = RequestAdapter::with_all(1.0, 1.0, 0.80, 1.5, k_v3);
+    let j_req = parse_json(br#"{"engram_alpha":0.8,"router_steer_strength":1.5}"#, true)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 13, "parse_json a9", e))?;
+    let (_, res_ad) = resolve_adapter_request_v3(
+        "m",
+        None,
+        None,
+        Some(&ServerEngramConfig {
+            alias: "m-engram".to_string(),
+            engram_hash: ad_pruned.adapter_hash_u64,
+            default_alpha: 0.80,
+            tau: 0.05,
+            shuffled: false,
+            default_on: false,
+        }),
+        Some(&ServerRouterSteerConfig {
+            alias: "m-steered".to_string(),
+            steer_hash: sb_rt.steer_hash_u64(),
+            default_strength: 1.5,
+            space: RouterSteerSpace::Selection,
+            default_on: false,
+        }),
+        Some("m-engram-steered"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 13, "resolve_adapter_request_v3", e))?;
+
+    let dsv_h = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_HUGETLB_1G" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 14, "dsv_h", e))?;
+    let nc_h = NemoChonkRuntimeConfig::parse_from(|k| match k {
+        "TI_HUGETLB_1G" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 14, "nc_h", e))?;
+    let thp_a = ThpArena::with_max_bytes_numa_hugetlb(2048, NumaNode0Policy::Off, true);
+    let thp_ok = thp_a.try_alloc_aligned64(128).is_some() && thp_a.thp_2m_slabs() == 1;
+    let nc_a = NemochonkCpuArena::with_strict_node0_and_hugetlb(2048, false, true)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 14, "nc_a", e))?;
+    let mut nc_wire = NcCompactLogitsWire {
+        max_logit: 4.5,
+        count: 3,
+        sum_exp_all: 1.8,
+        ids: [i32::MAX; 64],
+        vals: [f32::NEG_INFINITY; 64],
+    };
+    nc_wire.ids[0] = 11;
+    nc_wire.vals[0] = 4.5;
+    nc_wire.ids[1] = 22;
+    nc_wire.vals[1] = 3.2;
+    nc_wire.ids[2] = -1;
+    nc_wire.vals[2] = 9.9;
+    let (cw_pairs, cw_z) = nc_wire.to_pairs_and_z(64);
+    let mut cw_rng = seed ^ 0xA9;
+    let (cw_tok, _) = sample_token_compact_with_entropy_and_z(
+        &cw_pairs,
+        &SamplingParams::default(),
+        cw_z,
+        &mut cw_rng,
+    );
+    let gk_off = WholeStepGraphKey {
+        m: 1,
+        slot_tag: 0,
+        kv_bucket: 1,
+        snap_cnt: 0,
+        lora_active: 0,
+        cache_prior_active: 0,
+        engram_active: 0,
+    };
+    let gk_on = WholeStepGraphKey {
+        engram_active: 1,
+        ..gk_off
+    };
+    let nc_tel = NemoChonkTelemetry::default();
+
+    let a9_ok = dec == vec![0x80, 0xFF, b'a', b'b', b'c']
+        && pm64 == raw_tmap
+        && pm32 == raw_tmap
+        && alive_t
+        && alive_s
+        && shuf0 == rids_s[0]
+        && dq_sc.iter().zip(dq_fn.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+        && erow0.iter().zip(erow16.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+        && batch_out[row_dim..].iter().all(|&v| v == 0.0)
+        && ad_pruned.shared_key
+        && ad_pruned.kv_rows == 2 * d_m
+        && s_act[..2 * d_m].iter().zip(x0[..2 * d_m].iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+        && s_a0.iter().zip(x0.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+        && s_f32_sm.iter().all(|v| v.is_finite())
+        && s_f64.iter().all(|v| v.is_finite())
+        && gate_ok
+        && sb_rt == sb_obj
+        && rt_base.iter().zip(rt_z0.iter()).all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits())
+        && !rt_act.iter().any(|&(id, _)| id == 0)
+        && k_v3 != 0
+        && k_eng != 0
+        && k_v3 != k_eng
+        && validate_engram_alpha(0.8).is_ok()
+        && validate_engram_tau(0.05).is_ok()
+        && validate_steer_strength(1.5).is_ok()
+        && ra.is_engram_active()
+        && ra.is_steer_active()
+        && parse_engram_alpha(&j_req) == Ok(Some(0.8))
+        && parse_router_steer_strength(&j_req) == Ok(Some(1.5))
+        && res_ad.is_engram_active()
+        && res_ad.is_steer_active()
+        && dsv_h.hugetlb_1g
+        && nc_h.hugetlb_1g
+        && should_try_hugetlb_1g_slab(DSV41_HUGE_PAGE_1GIB, true)
+        && plan_nemochonk_hugetlb_1g_bytes(
+            NC_HUGE_PAGE_1GIB,
+            NEMOCHONK_ZONE_A_CAP_MIB * 1024 * 1024,
+            true,
+        ) == Some(NC_HUGE_PAGE_1GIB)
+        && thp_ok
+        && !nc_a.is_hugetlb_1g()
+        && core::mem::size_of::<NcCompactLogitsWire>() == 528
+        && nc_validate_smem_caps().is_ok()
+        && cw_pairs == vec![(11, 4.5), (22, 3.2)]
+        && cw_tok == 11
+        && gk_off != gk_on
+        && nc_tel.engram_us == 0;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        15,
+        a9_ok,
+        "Miri Wave A9 NemoSand, DonorBpe, CausalSuffixBridge, Ds41Q8EngramTable, 2x pruning, SteerMoE, V3 keys, HTTP parser, and TI_HUGETLB_1G fallback are UB-free",
+        || format!("a9_ok={a9_ok} k_v3={k_v3:#x}"),
+    )?;
+    fold_digest(&mut digest, k_v3 ^ ad_pruned.adapter_hash_u64 ^ sb_rt.steer_hash_u64());
+    fold_f32_slice(&mut digest, &s_act);
+    checks += 1;
+
+    Ok((checks, digest))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(8) };
@@ -4843,6 +5312,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c6, d6) = run_miri_lora_and_radix(seed)?;
         let (c7, d7) = run_miri_inkling2_q2_0(seed)?;
         let (c8, d8) = run_miri_nemochonk_wave_a4(seed)?;
+        let (c9, d9) = run_miri_wave_a9_nemosand_and_steer(seed)?;
         let mut combined = 0u64;
         fold_digest(&mut combined, d1);
         fold_digest(&mut combined, d2);
@@ -4852,12 +5322,13 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut combined, d6);
         fold_digest(&mut combined, d7);
         fold_digest(&mut combined, d8);
+        fold_digest(&mut combined, d9);
         if first_digest.is_none() {
             first_digest = Some((seed, combined));
         }
         report.seeds_run += 1;
         report.ticks_total += 64;
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9;
     }
 
     if let Some((seed0, exp_digest)) = first_digest {
@@ -4869,6 +5340,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r6) = run_miri_lora_and_radix(seed0)?;
         let (_, r7) = run_miri_inkling2_q2_0(seed0)?;
         let (_, r8) = run_miri_nemochonk_wave_a4(seed0)?;
+        let (_, r9) = run_miri_wave_a9_nemosand_and_steer(seed0)?;
         let mut replay = 0u64;
         fold_digest(&mut replay, r1);
         fold_digest(&mut replay, r2);
@@ -4878,6 +5350,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut replay, r6);
         fold_digest(&mut replay, r7);
         fold_digest(&mut replay, r8);
+        fold_digest(&mut replay, r9);
         check_invariant(
             SUITE,
             "deterministic_replay",

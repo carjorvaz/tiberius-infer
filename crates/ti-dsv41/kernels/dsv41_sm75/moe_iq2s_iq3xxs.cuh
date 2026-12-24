@@ -673,7 +673,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_s_soa16_gate_up_swig
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_s_soa16_down_scatter_add(
+__global__ void __launch_bounds__(256, 3) k_moe_grouped_iq2_s_soa16_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
     float* __restrict__ dst_cur,
@@ -707,6 +707,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_s_soa16_down_scatter
 
         const MoeGroupDesc* dp = descs + di;
         const int m_cnt = dp->m_cnt;
+        const int mb = dp->mid_base;
         const uint8_t* w_tile = reinterpret_cast<const uint8_t*>(dp->down_ptr)
             + (size_t)(t_n * 8 + warp) * tile_bytes;
 
@@ -715,6 +716,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_s_soa16_down_scatter
         float acc2[4] = {0.f, 0.f, 0.f, 0.f};
         float acc3[4] = {0.f, 0.f, 0.f, 0.f};
 
+        #pragma unroll 1
         for (int b = 0; b < nb; ++b) {
             const uint8_t* bp = w_tile + (size_t)b * 1312;
             const uint4 ql4 = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
@@ -724,7 +726,6 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_s_soa16_down_scatter
             const uint2 d4 = __ldg(reinterpret_cast<const uint2*>(bp + 1280) + g);
             const float2 dw01 = __half22float2(*reinterpret_cast<const __half2*>(&d4.x));
             const float2 dw23 = __half22float2(*reinterpret_cast<const __half2*>(&d4.y));
-            const int mb = dp->mid_base;
             const int b_ib = b * 8 + ib;
             iq2s_soa16_v2_grouped_row(0, ql4, sgn4, qh4, sc4, dw01.x, s_grid, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc0);
             iq2s_soa16_v2_grouped_row(1, ql4, sgn4, qh4, sc4, dw01.y, s_grid, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc1);
@@ -1109,7 +1110,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_xxs_soa16_gate_up_sw
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_xxs_soa16_down_scatter_add(
+__global__ void __launch_bounds__(256, 3) k_moe_grouped_iq3_xxs_soa16_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
     float* __restrict__ dst_cur,
@@ -1139,6 +1140,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_xxs_soa16_down_scatt
 
         const MoeGroupDesc* dp = descs + di;
         const int m_cnt = dp->m_cnt;
+        const int mb = dp->mid_base;
         const uint8_t* w_tile = reinterpret_cast<const uint8_t*>(dp->down_ptr)
             + (size_t)(t_n * 8 + warp) * tile_bytes;
 
@@ -1147,6 +1149,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_xxs_soa16_down_scatt
         float acc2[4] = {0.f, 0.f, 0.f, 0.f};
         float acc3[4] = {0.f, 0.f, 0.f, 0.f};
 
+        #pragma unroll 1
         for (int b = 0; b < nb; ++b) {
             const uint8_t* bp = w_tile + (size_t)b * 1568;
             const uint4 ql_lo = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
@@ -1155,7 +1158,6 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_xxs_soa16_down_scatt
             const uint2 d4    = __ldg(reinterpret_cast<const uint2*>(bp + 1536) + g);
             const float2 dw01 = __half22float2(*reinterpret_cast<const __half2*>(&d4.x));
             const float2 dw23 = __half22float2(*reinterpret_cast<const __half2*>(&d4.y));
-            const int mb = dp->mid_base;
             const int b_ib = b * 8 + ib;
             iq3xxs_soa16_v2_grouped_row(0, ql_lo, ql_hi, aux4.x, dw01.x, s_grid, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc0);
             iq3xxs_soa16_v2_grouped_row(1, ql_lo, ql_hi, aux4.y, dw01.y, s_grid, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc1);

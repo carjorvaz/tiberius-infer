@@ -548,7 +548,10 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_topk(
     int top_k,
     int bias_in_logit_space,
     int norm_topk_prob,
-    float routed_scale
+    float routed_scale,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    int steer_in_logit_space
 ) {
     __shared__ float s_probs[512];
     __shared__ float s_wval[8];
@@ -565,6 +568,9 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_topk(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const float* lt = logits + (size_t)t * (size_t)n_expert;
+    const float ss = (steer_bias != nullptr && row_steer_scales != nullptr)
+        ? __ldg(row_steer_scales + t)
+        : 0.0f;
 
     const int e0 = tid;
     const int e1 = tid + 256;
@@ -574,18 +580,24 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_topk(
     float sel1 = -INFINITY;
 
     if (valid0) {
-        const float l = __ldg(lt + e0);
+        const float l_raw = __ldg(lt + e0);
+        const float sb = (ss != 0.0f) ? (ss * __ldg(steer_bias + e0)) : 0.0f;
+        const float l = (ss != 0.0f && steer_in_logit_space != 0) ? (l_raw + sb) : l_raw;
         const float p = nc_sigmoid_f32(l);
         const float b = (bias != nullptr) ? __ldg(bias + e0) : 0.0f;
         s_probs[e0] = p;
-        sel0 = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+        const float base_sel = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+        sel0 = (ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
     }
     if (valid1) {
-        const float l = __ldg(lt + e1);
+        const float l_raw = __ldg(lt + e1);
+        const float sb = (ss != 0.0f) ? (ss * __ldg(steer_bias + e1)) : 0.0f;
+        const float l = (ss != 0.0f && steer_in_logit_space != 0) ? (l_raw + sb) : l_raw;
         const float p = nc_sigmoid_f32(l);
         const float b = (bias != nullptr) ? __ldg(bias + e1) : 0.0f;
         s_probs[e1] = p;
-        sel1 = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+        const float base_sel = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+        sel1 = (ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
     }
     __syncthreads();
 
@@ -677,7 +689,10 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_gemv_topk(
     int top_k,
     int bias_in_logit_space,
     int norm_topk_prob,
-    float routed_scale
+    float routed_scale,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    int steer_in_logit_space
 ) {
     __shared__ float s_probs[512];
     __shared__ float s_sel[512];
@@ -696,6 +711,9 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_gemv_topk(
     const int lane = tid & 31;
     const float* xt = x_routed + (size_t)t * (size_t)D;
     const bool vec4 = ((D & 3) == 0) && ((((uintptr_t)w_gate_inp | (uintptr_t)xt) & 15u) == 0u);
+    const float ss = (steer_bias != nullptr && row_steer_scales != nullptr)
+        ? __ldg(row_steer_scales + t)
+        : 0.0f;
 
     for (int e = wid; e < n_expert; e += 8) {
         const float* wr = w_gate_inp + (size_t)e * (size_t)D;
@@ -711,12 +729,15 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_gemv_topk(
                 acc = fmaf(__ldg(wr + k), __ldg(xt + k), acc);
             }
         }
-        const float l = nc_warp_reduce_sum(acc);
+        const float l_raw = nc_warp_reduce_sum(acc);
         if (lane == 0) {
+            const float sb = (ss != 0.0f) ? (ss * __ldg(steer_bias + e)) : 0.0f;
+            const float l = (ss != 0.0f && steer_in_logit_space != 0) ? (l_raw + sb) : l_raw;
             const float p = nc_sigmoid_f32(l);
             const float b = (bias != nullptr) ? __ldg(bias + e) : 0.0f;
             s_probs[e] = p;
-            s_sel[e] = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+            const float base_sel = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+            s_sel[e] = (ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
         }
     }
     __syncthreads();
@@ -2882,7 +2903,10 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_topk_cache_prior(
     int bonus_bps,
     int bias_in_logit_space,
     int norm_topk_prob,
-    float routed_scale
+    float routed_scale,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    int steer_in_logit_space
 ) {
     __shared__ float s_probs[512];
     __shared__ float s_wval[8];
@@ -2903,6 +2927,9 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_topk_cache_prior(
     const bool use_bonus = (resident_bits != nullptr) && (bonus_bps > 10000) && (prot_k < top_k);
     const float bonus_scale = use_bonus ? ((float)bonus_bps * 1e-4f) : 1.0f;
     const float bonus_log = use_bonus ? logf(bonus_scale) : 0.0f;
+    const float ss = (steer_bias != nullptr && row_steer_scales != nullptr)
+        ? __ldg(row_steer_scales + t)
+        : 0.0f;
 
     const int e0 = tid;
     const int e1 = tid + 256;
@@ -2914,26 +2941,46 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_topk_cache_prior(
     float sel_b1 = -INFINITY;
 
     if (valid0) {
-        const float l = __ldg(lt + e0);
+        const float l_raw = __ldg(lt + e0);
+        const float sb = (ss != 0.0f) ? (ss * __ldg(steer_bias + e0)) : 0.0f;
+        const float l = (ss != 0.0f && steer_in_logit_space != 0) ? (l_raw + sb) : l_raw;
         const float p = nc_sigmoid_f32(l);
         const float b = (bias != nullptr) ? __ldg(bias + e0) : 0.0f;
         s_probs[e0] = p;
-        sel_u0 = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+        const float base_sel = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+        sel_u0 = (ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
         const bool is_res = use_bonus && (((__ldg(resident_bits + (e0 >> 5)) >> (e0 & 31)) & 1u) != 0u);
-        sel_b0 = is_res
-            ? ((bias_in_logit_space != 0) ? (sel_u0 + bonus_log) : fmaf(bonus_scale, p, b))
-            : sel_u0;
+        if (is_res) {
+            if (bias_in_logit_space != 0) {
+                sel_b0 = sel_u0 + bonus_log;
+            } else {
+                const float bp = fmaf(bonus_scale, p, b);
+                sel_b0 = (ss != 0.0f && steer_in_logit_space == 0) ? (bp + sb) : bp;
+            }
+        } else {
+            sel_b0 = sel_u0;
+        }
     }
     if (valid1) {
-        const float l = __ldg(lt + e1);
+        const float l_raw = __ldg(lt + e1);
+        const float sb = (ss != 0.0f) ? (ss * __ldg(steer_bias + e1)) : 0.0f;
+        const float l = (ss != 0.0f && steer_in_logit_space != 0) ? (l_raw + sb) : l_raw;
         const float p = nc_sigmoid_f32(l);
         const float b = (bias != nullptr) ? __ldg(bias + e1) : 0.0f;
         s_probs[e1] = p;
-        sel_u1 = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+        const float base_sel = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+        sel_u1 = (ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
         const bool is_res = use_bonus && (((__ldg(resident_bits + (e1 >> 5)) >> (e1 & 31)) & 1u) != 0u);
-        sel_b1 = is_res
-            ? ((bias_in_logit_space != 0) ? (sel_u1 + bonus_log) : fmaf(bonus_scale, p, b))
-            : sel_u1;
+        if (is_res) {
+            if (bias_in_logit_space != 0) {
+                sel_b1 = sel_u1 + bonus_log;
+            } else {
+                const float bp = fmaf(bonus_scale, p, b);
+                sel_b1 = (ss != 0.0f && steer_in_logit_space == 0) ? (bp + sb) : bp;
+            }
+        } else {
+            sel_b1 = sel_u1;
+        }
     }
     __syncthreads();
 
@@ -3030,7 +3077,10 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_gemv_topk_cache_prior(
     int bonus_bps,
     int bias_in_logit_space,
     int norm_topk_prob,
-    float routed_scale
+    float routed_scale,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    int steer_in_logit_space
 ) {
     __shared__ float s_probs[512];
     __shared__ float s_sel[512];
@@ -3049,6 +3099,9 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_gemv_topk_cache_prior(
     const int lane = tid & 31;
     const float* xt = x_routed + (size_t)t * (size_t)D;
     const bool vec4 = ((D & 3) == 0) && ((((uintptr_t)w_gate_inp | (uintptr_t)xt) & 15u) == 0u);
+    const float ss = (steer_bias != nullptr && row_steer_scales != nullptr)
+        ? __ldg(row_steer_scales + t)
+        : 0.0f;
 
     for (int e = wid; e < n_expert; e += 8) {
         const float* wr = w_gate_inp + (size_t)e * (size_t)D;
@@ -3064,12 +3117,15 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_gemv_topk_cache_prior(
                 acc = fmaf(__ldg(wr + k), __ldg(xt + k), acc);
             }
         }
-        const float l = nc_warp_reduce_sum(acc);
+        const float l_raw = nc_warp_reduce_sum(acc);
         if (lane == 0) {
+            const float sb = (ss != 0.0f) ? (ss * __ldg(steer_bias + e)) : 0.0f;
+            const float l = (ss != 0.0f && steer_in_logit_space != 0) ? (l_raw + sb) : l_raw;
             const float p = nc_sigmoid_f32(l);
             const float b = (bias != nullptr) ? __ldg(bias + e) : 0.0f;
             s_probs[e] = p;
-            s_sel[e] = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+            const float base_sel = (bias_in_logit_space != 0) ? (l + b) : (p + b);
+            s_sel[e] = (ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
         }
     }
     __syncthreads();
@@ -3093,8 +3149,13 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_gemv_topk_cache_prior(
         sel_u0 = s_sel[e0];
         const bool is_res = use_bonus && (((__ldg(resident_bits + (e0 >> 5)) >> (e0 & 31)) & 1u) != 0u);
         if (is_res) {
-            const float b0 = (bias != nullptr) ? __ldg(bias + e0) : 0.0f;
-            sel_b0 = (bias_in_logit_space != 0) ? (sel_u0 + bonus_log) : fmaf(bonus_scale, p0, b0);
+            if (bias_in_logit_space != 0) {
+                sel_b0 = sel_u0 + bonus_log;
+            } else {
+                const float b0 = (bias != nullptr) ? __ldg(bias + e0) : 0.0f;
+                const float bp = fmaf(bonus_scale, p0, b0);
+                sel_b0 = (ss != 0.0f && steer_in_logit_space == 0) ? (bp + ss * __ldg(steer_bias + e0)) : bp;
+            }
         } else {
             sel_b0 = sel_u0;
         }
@@ -3104,8 +3165,13 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_router_gemv_topk_cache_prior(
         sel_u1 = s_sel[e1];
         const bool is_res = use_bonus && (((__ldg(resident_bits + (e1 >> 5)) >> (e1 & 31)) & 1u) != 0u);
         if (is_res) {
-            const float b1 = (bias != nullptr) ? __ldg(bias + e1) : 0.0f;
-            sel_b1 = (bias_in_logit_space != 0) ? (sel_u1 + bonus_log) : fmaf(bonus_scale, p1, b1);
+            if (bias_in_logit_space != 0) {
+                sel_b1 = sel_u1 + bonus_log;
+            } else {
+                const float b1 = (bias != nullptr) ? __ldg(bias + e1) : 0.0f;
+                const float bp = fmaf(bonus_scale, p1, b1);
+                sel_b1 = (ss != 0.0f && steer_in_logit_space == 0) ? (bp + ss * __ldg(steer_bias + e1)) : bp;
+            }
         } else {
             sel_b1 = sel_u1;
         }

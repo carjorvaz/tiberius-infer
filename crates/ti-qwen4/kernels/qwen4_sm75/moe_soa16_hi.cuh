@@ -1,4 +1,16 @@
 
+#ifndef TI_SM75_UNIFORM_HELPERS_DEFINED
+#define TI_SM75_UNIFORM_HELPERS_DEFINED
+__device__ __forceinline__ int ti_u32_uniform(int v) {
+    return __shfl_sync(0xffffffffu, v, 0);
+}
+__device__ __forceinline__ uint64_t ti_u64_uniform(uint64_t v) {
+    const uint32_t lo = __shfl_sync(0xffffffffu, (uint32_t)v, 0);
+    const uint32_t hi = __shfl_sync(0xffffffffu, (uint32_t)(v >> 32), 0);
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+#endif
+
 __device__ __forceinline__ void iq3s_soa16_dp32_row(
     int R,
     const uint4 ql_lo, const uint4 ql_hi, const uint4 sgn4, const uint32_t qh4, const uint32_t sc4, int ib_odd,
@@ -620,7 +632,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_topk_iq3_s_soa16_down_p4(
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_s_soa16_gu_q8(
+__global__ void __launch_bounds__(256, 3) k_moe_grouped_iq3_s_soa16_gu_q8(
     const MoeGroupDesc* __restrict__ descs, const uint8_t* __restrict__ X_q8,
     uint8_t* __restrict__ mid_q8, const uint32_t* __restrict__ iq3s_grid,
     int n_descs, int ff_exp, int K
@@ -654,6 +666,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_s_soa16_gu_q8(
 
         float acc0[4] = {0.f, 0.f, 0.f, 0.f}, acc1[4] = {0.f, 0.f, 0.f, 0.f};
         float acc2[4] = {0.f, 0.f, 0.f, 0.f}, acc3[4] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll 1
         for (int b = 0; b < nb; ++b) {
             const uint8_t* bp = w_tile + (size_t)b * 1760;
             const uint4 ql_lo = __ldg(reinterpret_cast<const uint4*>(bp) + lane);

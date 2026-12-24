@@ -23,7 +23,36 @@ use crate::quants::{
 };
 
 pub const NEMOCHONK_ZONE_A_MAX_BYTES: usize = NEMOCHONK_ZONE_A_CAP_MIB * 1024 * 1024;
+pub const HUGE_PAGE_1GIB: usize = 1024 * 1024 * 1024;
+pub const HUGETLB_1G_MAX_WASTE_BYTES: usize = 256 * 1024 * 1024;
 const ARENA_SLOT_ALIGN: usize = 64;
+
+#[inline]
+pub const fn plan_nemochonk_hugetlb_1g_bytes(
+    capacity: usize,
+    max_zone_a_bytes: usize,
+    enabled: bool,
+) -> Option<usize> {
+    if !enabled || capacity < HUGE_PAGE_1GIB || capacity > max_zone_a_bytes {
+        return None;
+    }
+    let rem = capacity % HUGE_PAGE_1GIB;
+    if rem == 0 {
+        return Some(capacity);
+    }
+    let waste = HUGE_PAGE_1GIB - rem;
+    if waste > HUGETLB_1G_MAX_WASTE_BYTES {
+        return None;
+    }
+    let Some(rounded) = capacity.checked_add(waste) else {
+        return None;
+    };
+    if rounded <= max_zone_a_bytes {
+        Some(rounded)
+    } else {
+        None
+    }
+}
 
 #[inline(always)]
 pub const fn r4_n_groups(rows: usize) -> usize {
@@ -2045,6 +2074,8 @@ mod numa_buf {
 
     const PROT_READ_WRITE: c_int = 0x3;
     const MAP_PRIVATE_ANON: c_int = 0x22;
+    const MAP_HUGETLB: c_int = 0x40000;
+    const MAP_HUGE_1GB: c_int = 30 << 26;
     const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
     const MADV_RANDOM: c_int = 1;
     const MADV_HUGEPAGE: c_int = 14;
@@ -2066,6 +2097,18 @@ mod numa_buf {
         fn syscall(num: isize, ...) -> isize;
     }
 
+    fn node0_has_free_hugetlb_1g_pages(needed_pages: usize) -> bool {
+        if !std::path::Path::new("/sys/devices/system/node/node1").exists() {
+            return true;
+        }
+        std::fs::read_to_string(
+            "/sys/devices/system/node/node0/hugepages/hugepages-1048576kB/free_hugepages",
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|n| n >= needed_pages)
+    }
+
     // SAFETY: Caller guarantees ptr..ptr+len is a valid live mmap region.
     pub unsafe fn advise_random(ptr: *const u8, len: usize) -> bool {
         if ptr.is_null() || len == 0 {
@@ -2082,6 +2125,7 @@ mod numa_buf {
         usable_len: usize,
         node0_bound: bool,
         hugepages_advised: bool,
+        is_hugetlb_1g: bool,
     }
 
     // SAFETY: ZoneABuffer uniquely owns its anonymous mmap region and never aliases it.
@@ -2090,7 +2134,63 @@ mod numa_buf {
     unsafe impl Sync for ZoneABuffer {}
 
     impl ZoneABuffer {
-        pub fn alloc(capacity: usize, strict_node0: bool) -> Result<Self, String> {
+        pub fn alloc_with_hugetlb(
+            capacity: usize,
+            strict_node0: bool,
+            hugetlb_1g: bool,
+        ) -> Result<Self, String> {
+            if let Some(raw_len_1g) = super::plan_nemochonk_hugetlb_1g_bytes(
+                capacity,
+                super::NEMOCHONK_ZONE_A_MAX_BYTES,
+                hugetlb_1g,
+            ) {
+                let needed_pages = raw_len_1g / super::HUGE_PAGE_1GIB;
+                if node0_has_free_hugetlb_1g_pages(needed_pages) {
+                    // SAFETY: Anonymous private 1GiB HugeTLB mmap with exact 1GiB-multiple length.
+                    let raw = unsafe {
+                        mmap(
+                            core::ptr::null_mut(),
+                            raw_len_1g,
+                            PROT_READ_WRITE,
+                            MAP_PRIVATE_ANON | MAP_HUGETLB | MAP_HUGE_1GB,
+                            -1,
+                            0,
+                        )
+                    };
+                    if raw != MAP_FAILED && !raw.is_null() {
+                        let nodemask: u64 = 1u64;
+                        // SAFETY: SYS_mbind(237) binds 1GiB HugeTLB range to NUMA node 0 before first touch.
+                        let bind_rc = unsafe {
+                            syscall(
+                                SYS_MBIND,
+                                raw,
+                                raw_len_1g,
+                                MPOL_BIND,
+                                &nodemask as *const u64,
+                                64usize,
+                                MPOL_MF_STRICT_MOVE,
+                            )
+                        };
+                        let node0_bound = bind_rc == 0;
+                        if !strict_node0 || node0_bound {
+                            return Ok(Self {
+                                raw_ptr: raw as *mut u8,
+                                raw_len: raw_len_1g,
+                                aligned_ptr: raw as *mut u8,
+                                usable_len: raw_len_1g,
+                                node0_bound,
+                                hugepages_advised: false,
+                                is_hugetlb_1g: true,
+                            });
+                        }
+                        // SAFETY: raw was returned by mmap with exact 1GiB-multiple raw_len_1g and is unmapped before 2MiB THP fallback.
+                        unsafe {
+                            let _ = munmap(raw, raw_len_1g);
+                        }
+                    }
+                }
+            }
+
             let align_2m = capacity >= HUGE_PAGE_2MIB;
             let usable_len = if align_2m {
                 capacity
@@ -2163,6 +2263,7 @@ mod numa_buf {
                 usable_len,
                 node0_bound,
                 hugepages_advised: madv_rc == 0,
+                is_hugetlb_1g: false,
             })
         }
 
@@ -2192,6 +2293,11 @@ mod numa_buf {
         pub fn hugepages_advised(&self) -> bool {
             self.hugepages_advised
         }
+
+        #[inline]
+        pub fn is_hugetlb_1g(&self) -> bool {
+            self.is_hugetlb_1g
+        }
     }
 
     impl Drop for ZoneABuffer {
@@ -2213,7 +2319,11 @@ mod numa_buf {
     }
 
     impl ZoneABuffer {
-        pub fn alloc(capacity: usize, strict_node0: bool) -> Result<Self, String> {
+        pub fn alloc_with_hugetlb(
+            capacity: usize,
+            strict_node0: bool,
+            _hugetlb_1g: bool,
+        ) -> Result<Self, String> {
             if strict_node0 {
                 return Err("strict NUMA Node-0 MPOL_BIND requires native Linux x86_64".to_string());
             }
@@ -2243,6 +2353,11 @@ mod numa_buf {
 
         #[inline]
         pub fn hugepages_advised(&self) -> bool {
+            false
+        }
+
+        #[inline]
+        pub fn is_hugetlb_1g(&self) -> bool {
             false
         }
     }
@@ -2398,7 +2513,7 @@ pub struct NemochonkCpuArena {
 
 impl NemochonkCpuArena {
     pub fn new(capacity_bytes: usize) -> Result<Self, String> {
-        Self::with_policy(capacity_bytes, false, None)
+        Self::with_policy(capacity_bytes, false, false, None)
     }
 
     pub fn new_indexed(
@@ -2407,19 +2522,43 @@ impl NemochonkCpuArena {
         n_experts: usize,
         strict_node0: bool,
     ) -> Result<Self, String> {
+        Self::new_indexed_with_hugetlb(capacity_bytes, n_layers, n_experts, strict_node0, false)
+    }
+
+    pub fn new_indexed_with_hugetlb(
+        capacity_bytes: usize,
+        n_layers: usize,
+        n_experts: usize,
+        strict_node0: bool,
+        hugetlb_1g: bool,
+    ) -> Result<Self, String> {
         let total = n_layers
             .checked_mul(n_experts)
             .ok_or_else(|| "NemochonkCpuArena grid size overflow".to_string())?;
-        Self::with_policy(capacity_bytes, strict_node0, Some((n_layers, n_experts, total)))
+        Self::with_policy(
+            capacity_bytes,
+            strict_node0,
+            hugetlb_1g,
+            Some((n_layers, n_experts, total)),
+        )
     }
 
     pub fn with_strict_node0(capacity_bytes: usize, strict_node0: bool) -> Result<Self, String> {
-        Self::with_policy(capacity_bytes, strict_node0, None)
+        Self::with_policy(capacity_bytes, strict_node0, false, None)
+    }
+
+    pub fn with_strict_node0_and_hugetlb(
+        capacity_bytes: usize,
+        strict_node0: bool,
+        hugetlb_1g: bool,
+    ) -> Result<Self, String> {
+        Self::with_policy(capacity_bytes, strict_node0, hugetlb_1g, None)
     }
 
     fn with_policy(
         capacity_bytes: usize,
         strict_node0: bool,
+        hugetlb_1g: bool,
         grid: Option<(usize, usize, usize)>,
     ) -> Result<Self, String> {
         if capacity_bytes == 0 || capacity_bytes > NEMOCHONK_ZONE_A_MAX_BYTES {
@@ -2428,7 +2567,7 @@ impl NemochonkCpuArena {
                 capacity_bytes >> 20
             ));
         }
-        let storage = numa_buf::ZoneABuffer::alloc(capacity_bytes, strict_node0)?;
+        let storage = numa_buf::ZoneABuffer::alloc_with_hugetlb(capacity_bytes, strict_node0, hugetlb_1g)?;
         let dense_grid = grid.map(|(nl, ne, tot)| (nl, ne, vec![u32::MAX; tot]));
         Ok(Self {
             storage,
@@ -2462,6 +2601,11 @@ impl NemochonkCpuArena {
     #[inline]
     pub fn hugepages_advised(&self) -> bool {
         self.storage.hugepages_advised()
+    }
+
+    #[inline]
+    pub fn is_hugetlb_1g(&self) -> bool {
+        self.storage.is_hugetlb_1g()
     }
 
     #[inline]

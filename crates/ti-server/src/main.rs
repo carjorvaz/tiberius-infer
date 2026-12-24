@@ -12,7 +12,11 @@ use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
 use ti_format::gguf::GgufModel;
 use ti_format::lora::validate_lora_scale;
-use ti_format::ortho_proj::{validate_proj_strength, OrthoProjBasis, OrthoProjMode};
+use ti_format::ortho_proj::{
+    validate_engram_alpha, validate_engram_tau, validate_proj_strength, OrthoProjBasis,
+    OrthoProjMode,
+};
+use ti_format::router_steer::{validate_steer_strength, RouterSteerBias, RouterSteerSpace};
 use ti_format::StrataFile;
 use ti_glm53::config::{Glm53KvQuant, Glm53RuntimeConfig, Glm53Track};
 use ti_glm53::gpu_runtime::spec_mtp::GLM53_MAX_MTP_K;
@@ -26,8 +30,8 @@ use ti_muse::config::{
     MuseKvQuant, MuseRuntimeConfig, DFLASH2_DEFAULT_BLOCK_SIZE, MUSE_VRAM_TARGET_CAP_MIB,
 };
 use ti_nemochonk::config::{
-    NemoChonkCachePriorMode, NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkTrunkQuant,
-    NemoChonkVariant, NEMOCHONK_MTP_MAX_DEPTH,
+    NemoChonkCachePriorMode, NemoChonkEngramConfig, NemoChonkKvQuant, NemoChonkRuntimeConfig,
+    NemoChonkTrunkQuant, NemoChonkVariant, NEMOCHONK_MTP_MAX_DEPTH,
 };
 use ti_qwen4::config::{Qwen4KvQuant, Qwen4RuntimeConfig, MAX_DFLASH2_K};
 use ti_qwen4::runtime::{Qwen4Engine, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
@@ -35,7 +39,8 @@ use ti_sched::{MockModelRunner, SchedulerConfig, DEFAULT_THINK_WRAP_FRAC};
 use ti_server::dsv41_runner::Dsv41ModelRunner;
 use ti_server::glm53_runner::Glm53ModelRunner;
 use ti_server::http::{
-    serve, EngineHandle, ServerConfig, ServerLoraConfig, ServerOrthoProjConfig, MAX_ENGINE_QUEUE,
+    serve, EngineHandle, ServerConfig, ServerEngramConfig, ServerLoraConfig, ServerOrthoProjConfig,
+    ServerRouterSteerConfig, MAX_ENGINE_QUEUE,
 };
 use ti_server::inkling2_runner::Inkling2ModelRunner;
 use ti_server::muse_runner::MuseModelRunner;
@@ -115,6 +120,21 @@ fn print_help() {
            --decensor-default-strength <F32>  Default decensor strength for --decensor-alias (default: 1.0, range 0.0..=2.0)\n\
            --decensor-mode <half|full> Override ortho_proj mode (half_space|full_space; default: basis GGUF metadata)\n\
            --combo-alias <NAME>        Served alias enabling LoRA + decensor together (default: <model-id>-uncensored-decensored)\n\
+           --engram-graft-dir <DIR>    Optional NemoSand Layer-1 Engram adapter dir (NemoChonk)\n\
+           --engram-file <PATH>        Donor DSv4.1 Q8_0 Engram GGUF file (required with --engram-graft-dir)\n\
+           --engram-donor-gguf <PATH>  Donor DSv4.1 shard-1 GGUF vocab/metadata file (required with --engram-graft-dir)\n\
+           --engram-alpha <F32>        Default NemoSand injection alpha in 0.0..=2.0 (default: 0.80)\n\
+           --engram-tau <F32>          Post-sigmoid hard gate threshold tau in 0.0..=1.0 (default: 0.05)\n\
+           --engram-shuffled-control   Enable deterministic SplitMix64 within-bucket negative control\n\
+           --engram-shuffle-seed <U64> Seed for --engram-shuffled-control (default: 42)\n\
+           --engram-stream-mask <S>    3-stream post-sigmoid mask s0,s1,s2 (default: 0,0,1)\n\
+           --engram-window <N>         Causal recipient suffix window 1..=64 (default: 8)\n\
+           --engram-alias <NAME>       Served model alias activating NemoSand (default: <model-id>-engram)\n\
+           --engram-default-on         Activate NemoSand on base <model-id> alias by default (default: off)\n\
+           --router-steer <PATH>       Optional zero-FLOP SteerMoE router_steer GGUF (DeepSeek-V4.1 / NemoChonk)\n\
+           --router-steer-strength <F> Default router steer strength in 0.0..=10.0 (default: GGUF metadata / 1.0)\n\
+           --router-steer-alias <NAME> Served model alias activating SteerMoE (default: <model-id>-steered)\n\
+           --router-steer-default-on   Activate SteerMoE on base <model-id> alias by default (default: off)\n\
            --decode-pcie-auto          Auto-balance Qwen4/QFN decode miss PCIe vs CPU split (default: on)\n\
            --no-decode-pcie-auto       Disable Qwen4/QFN decode miss PCIe auto-balancing\n\
            --dsa-kv-host               Keep Hy4 DSA KV in Zone-B host-mapped UVA RAM (saves VRAM at >=256K)\n\
@@ -351,6 +371,21 @@ fn run() -> Result<(), (i32, String)> {
     let mut decensor_default_strength: Option<f32> = None;
     let mut decensor_mode_override: Option<OrthoProjMode> = None;
     let mut combo_alias: Option<String> = None;
+    let mut engram_graft_dir: Option<PathBuf> = None;
+    let mut engram_file: Option<PathBuf> = None;
+    let mut engram_donor_gguf: Option<PathBuf> = None;
+    let mut engram_alpha: Option<f32> = None;
+    let mut engram_tau: Option<f32> = None;
+    let mut engram_shuffled_control = false;
+    let mut engram_shuffle_seed: Option<u64> = None;
+    let mut engram_stream_mask: Option<[f32; 3]> = None;
+    let mut engram_window: Option<usize> = None;
+    let mut engram_alias: Option<String> = None;
+    let mut engram_default_on = false;
+    let mut router_steer_path: Option<PathBuf> = None;
+    let mut router_steer_strength: Option<f32> = None;
+    let mut router_steer_alias: Option<String> = None;
+    let mut router_steer_default_on = false;
     let mut verify_tok: Option<String> = None;
 
     let mut i = 1usize;
@@ -727,6 +762,82 @@ fn run() -> Result<(), (i32, String)> {
                     return Err((2, "--combo-alias must be non-empty".to_string()));
                 }
                 combo_alias = Some(raw.to_string());
+            }
+            "--engram-graft-dir" => {
+                engram_graft_dir = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--engram-graft-dir").map_err(|e| (2, e))?,
+                ));
+            }
+            "--engram-file" => {
+                engram_file = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--engram-file").map_err(|e| (2, e))?,
+                ));
+            }
+            "--engram-donor-gguf" => {
+                engram_donor_gguf = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--engram-donor-gguf").map_err(|e| (2, e))?,
+                ));
+            }
+            "--engram-alpha" => {
+                let raw = parse_finite_f32(&args, &mut i, "--engram-alpha").map_err(|e| (2, e))?;
+                engram_alpha = Some(validate_engram_alpha(raw).map_err(|e| (2, e))?);
+            }
+            "--engram-tau" => {
+                let raw = parse_finite_f32(&args, &mut i, "--engram-tau").map_err(|e| (2, e))?;
+                engram_tau = Some(validate_engram_tau(raw).map_err(|e| (2, e))?);
+            }
+            "--engram-shuffled-control" => {
+                engram_shuffled_control = true;
+            }
+            "--engram-shuffle-seed" => {
+                engram_shuffle_seed = Some(
+                    parse_arg::<u64>(&args, &mut i, "--engram-shuffle-seed")
+                        .map_err(|e| (2, e))?,
+                );
+            }
+            "--engram-stream-mask" => {
+                let raw = req_arg(&args, &mut i, "--engram-stream-mask").map_err(|e| (2, e))?;
+                engram_stream_mask = Some(
+                    NemoChonkEngramConfig::parse_stream_mask(raw)
+                        .map_err(|e| (2, format!("--engram-stream-mask: {e}")))?,
+                );
+            }
+            "--engram-window" => {
+                let w = parse_arg::<usize>(&args, &mut i, "--engram-window").map_err(|e| (2, e))?;
+                if w == 0 || w > 64 {
+                    return Err((2, format!("--engram-window={w} must be in 1..=64")));
+                }
+                engram_window = Some(w);
+            }
+            "--engram-alias" => {
+                let raw = req_arg(&args, &mut i, "--engram-alias").map_err(|e| (2, e))?;
+                if raw.trim().is_empty() {
+                    return Err((2, "--engram-alias must be non-empty".to_string()));
+                }
+                engram_alias = Some(raw.to_string());
+            }
+            "--engram-default-on" => {
+                engram_default_on = true;
+            }
+            "--router-steer" => {
+                router_steer_path = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--router-steer").map_err(|e| (2, e))?,
+                ));
+            }
+            "--router-steer-strength" => {
+                let raw = parse_finite_f32(&args, &mut i, "--router-steer-strength")
+                    .map_err(|e| (2, e))?;
+                router_steer_strength = Some(validate_steer_strength(raw).map_err(|e| (2, e))?);
+            }
+            "--router-steer-alias" => {
+                let raw = req_arg(&args, &mut i, "--router-steer-alias").map_err(|e| (2, e))?;
+                if raw.trim().is_empty() {
+                    return Err((2, "--router-steer-alias must be non-empty".to_string()));
+                }
+                router_steer_alias = Some(raw.to_string());
+            }
+            "--router-steer-default-on" => {
+                router_steer_default_on = true;
             }
             "--mock" => {
                 set_model_target(&mut model_target, ModelTarget::Mock)?;
@@ -1137,6 +1248,47 @@ fn run() -> Result<(), (i32, String)> {
         None => None,
     };
 
+    let any_engram_cli = engram_graft_dir.is_some()
+        || engram_file.is_some()
+        || engram_donor_gguf.is_some()
+        || engram_alpha.is_some()
+        || engram_tau.is_some()
+        || engram_shuffled_control
+        || engram_shuffle_seed.is_some()
+        || engram_stream_mask.is_some()
+        || engram_window.is_some()
+        || engram_alias.is_some()
+        || engram_default_on;
+    if any_engram_cli && !matches!(resolved_target, ResolvedModelTarget::NemoChonkGguf(_)) {
+        return Err((
+            2,
+            "--engram-* flags are supported only for NemoChonk (--nemochonk-gguf)".to_string(),
+        ));
+    }
+
+    let any_steer_cli = router_steer_path.is_some()
+        || router_steer_strength.is_some()
+        || router_steer_alias.is_some()
+        || router_steer_default_on;
+    if any_steer_cli
+        && !matches!(
+            resolved_target,
+            ResolvedModelTarget::Dsv41Gguf(_) | ResolvedModelTarget::NemoChonkGguf(_)
+        )
+    {
+        return Err((
+            2,
+            "--router-steer* flags are supported only for DeepSeek-V4.1 (--gguf) and NemoChonk (--nemochonk-gguf)".to_string(),
+        ));
+    }
+    let loaded_router_steer = match &router_steer_path {
+        Some(sp) => Some(
+            RouterSteerBias::load_gguf(sp)
+                .map_err(|e| (1, format!("load --router-steer {}: {e}", sp.display())))?,
+        ),
+        None => None,
+    };
+
     let addr = format!("{host}:{port}");
     let listener =
         TcpListener::bind(&addr).map_err(|e| (1, format!("failed binding {addr}: {e}")))?;
@@ -1368,6 +1520,20 @@ fn run() -> Result<(), (i32, String)> {
                 rt.attach_ortho_proj(basis, decensor_mode_override)
                     .map_err(|e| (1, format!("Dsv41Runtime::attach_ortho_proj failed: {e}")))?;
             }
+            if let Some(ref steer) = loaded_router_steer {
+                rt.attach_router_steer(steer)
+                    .map_err(|e| (1, format!("Dsv41Runtime::attach_router_steer failed: {e}")))?;
+            }
+            if !rt.has_router_steer()
+                && (router_steer_alias.is_some()
+                    || router_steer_strength.is_some()
+                    || router_steer_default_on)
+            {
+                return Err((
+                    2,
+                    "--router-steer-alias/--router-steer-strength/--router-steer-default-on requires --router-steer <PATH> or TI_DSV41_ROUTER_STEER".to_string(),
+                ));
+            }
             let tok = Hy4Tokenizer::from_gguf(&rt.model)
                 .map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
             let total_vram_bytes = rt.total_vram_bytes();
@@ -1419,6 +1585,27 @@ fn run() -> Result<(), (i32, String)> {
             } else {
                 None
             };
+            let steer_cfg = if rt.has_router_steer() {
+                let def_strength = router_steer_strength.unwrap_or_else(|| {
+                    loaded_router_steer
+                        .as_ref()
+                        .map(|b| b.default_strength)
+                        .unwrap_or(rt.runtime_cfg.router_steer_strength)
+                });
+                Some(build_server_steer_config(
+                    &model_id,
+                    lora_cfg.as_ref(),
+                    proj_cfg.as_ref(),
+                    None,
+                    rt.router_steer_hash_u64(),
+                    rt.router_steer_space(),
+                    router_steer_alias,
+                    def_strength,
+                    router_steer_default_on,
+                )?)
+            } else {
+                None
+            };
             let lora_label = lora_cfg
                 .as_ref()
                 .map(|c| {
@@ -1444,12 +1631,27 @@ fn run() -> Result<(), (i32, String)> {
                     )
                 })
                 .unwrap_or_else(|| "off".to_string());
+            let steer_label = steer_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (layers={}, space={}, strength={:.2}, default_on={}, vram={:.1}KiB)",
+                        c.alias,
+                        rt.router_steer_active_layers(),
+                        c.space.as_str(),
+                        c.default_strength,
+                        c.default_on,
+                        rt.router_steer_vram_bytes() as f64 / 1024.0
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
             eprintln!(
-                "[ti-server] loaded GGUF {} | model={} | lora={} | decensor={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | layer_major={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded GGUF {} | model={} | lora={} | decensor={} | steer={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | layer_major={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 lora_label,
                 decensor_label,
+                steer_label,
                 total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 vram_experts_loaded,
                 gguf_slots,
@@ -1472,7 +1674,7 @@ fn run() -> Result<(), (i32, String)> {
             };
             let dsv41_max_ctx = rt.max_ctx;
             let runner = Dsv41ModelRunner::new(rt);
-            let engine = EngineHandle::try_spawn_with_adapters(
+            let engine = EngineHandle::try_spawn_with_all_adapters(
                 runner,
                 sched_cfg,
                 tok,
@@ -1485,6 +1687,8 @@ fn run() -> Result<(), (i32, String)> {
                 think_wrap_frac,
                 lora_cfg,
                 proj_cfg,
+                None,
+                steer_cfg,
             )
             .map_err(|e| (1, e))?;
             let res = serve(listener, engine, Arc::clone(&stop));
@@ -1705,6 +1909,42 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(lp) = lora_path.clone() {
                 rt_cfg.lora_path = Some(lp);
             }
+            if let Some(d) = engram_graft_dir.clone() {
+                rt_cfg.engram.graft_dir = Some(d);
+            }
+            if let Some(f) = engram_file.clone() {
+                rt_cfg.engram.engram_file = Some(f);
+            }
+            if let Some(dg) = engram_donor_gguf.clone() {
+                rt_cfg.engram.donor_gguf = Some(dg);
+            }
+            if let Some(a) = engram_alpha {
+                rt_cfg.engram.alpha = a;
+            }
+            if let Some(t) = engram_tau {
+                rt_cfg.engram.tau = t;
+            }
+            if engram_shuffled_control {
+                rt_cfg.engram.shuffled_control = true;
+            }
+            if let Some(seed) = engram_shuffle_seed {
+                rt_cfg.engram.shuffle_seed = seed;
+            }
+            if let Some(sm) = engram_stream_mask {
+                rt_cfg.engram.stream_mask = sm;
+            }
+            if let Some(w) = engram_window {
+                rt_cfg.engram.window = w;
+            }
+            if engram_default_on {
+                rt_cfg.engram.default_on = true;
+            }
+            if let Some(sp) = router_steer_path.clone() {
+                rt_cfg.router_steer_path = Some(sp);
+            }
+            if let Some(ss) = router_steer_strength {
+                rt_cfg.router_steer_strength = ss;
+            }
             rt_cfg.validate().map_err(|e| (2, e))?;
 
             let gm = GgufModel::open_with_mmap_limit(&gp, 0)
@@ -1729,6 +1969,22 @@ fn run() -> Result<(), (i32, String)> {
                     .rt
                     .attach_ortho_proj(basis, decensor_mode_override)
                     .map_err(|e| (1, format!("NemoChonkRuntime::attach_ortho_proj failed: {e}")))?;
+            }
+            if !runner.rt.has_engram_graft() && (engram_alias.is_some() || engram_default_on) {
+                return Err((
+                    2,
+                    "--engram-alias/--engram-default-on requires --engram-graft-dir, --engram-file, and --engram-donor-gguf".to_string(),
+                ));
+            }
+            if !runner.rt.has_router_steer()
+                && (router_steer_alias.is_some()
+                    || router_steer_strength.is_some()
+                    || router_steer_default_on)
+            {
+                return Err((
+                    2,
+                    "--router-steer-alias/--router-steer-strength/--router-steer-default-on requires --router-steer <PATH> or TI_NEMOCHONK_ROUTER_STEER".to_string(),
+                ));
             }
 
             let total_vram_bytes = runner.vram_used_bytes();
@@ -1781,6 +2037,42 @@ fn run() -> Result<(), (i32, String)> {
             } else {
                 None
             };
+            let engram_cfg = if runner.rt.has_engram_graft() {
+                Some(build_server_engram_config(
+                    &model_id,
+                    lora_cfg.as_ref(),
+                    proj_cfg.as_ref(),
+                    runner.rt.engram_hash(),
+                    runner.rt.runtime_config().engram.alpha,
+                    runner.rt.engram_tau(),
+                    runner.rt.engram_shuffled(),
+                    engram_alias,
+                    runner.rt.runtime_config().engram.default_on,
+                )?)
+            } else {
+                None
+            };
+            let steer_cfg = if runner.rt.has_router_steer() {
+                let def_strength = router_steer_strength.unwrap_or_else(|| {
+                    loaded_router_steer
+                        .as_ref()
+                        .map(|b| b.default_strength)
+                        .unwrap_or(runner.rt.runtime_config().router_steer_strength)
+                });
+                Some(build_server_steer_config(
+                    &model_id,
+                    lora_cfg.as_ref(),
+                    proj_cfg.as_ref(),
+                    engram_cfg.as_ref(),
+                    runner.rt.router_steer_hash(),
+                    runner.rt.router_steer_space(),
+                    router_steer_alias,
+                    def_strength,
+                    router_steer_default_on,
+                )?)
+            } else {
+                None
+            };
             let lora_label = lora_cfg
                 .as_ref()
                 .map(|c| {
@@ -1805,13 +2097,43 @@ fn run() -> Result<(), (i32, String)> {
                     )
                 })
                 .unwrap_or_else(|| "off".to_string());
+            let engram_label = engram_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (alpha={:.2}, tau={:.2}, shuffled={}, default_on={}, vram={:.2}MiB)",
+                        c.alias,
+                        c.default_alpha,
+                        c.tau,
+                        c.shuffled,
+                        c.default_on,
+                        runner.rt.engram_vram_bytes() as f64 / (1024.0 * 1024.0)
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
+            let steer_label = steer_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (layers={}, space={}, strength={:.2}, default_on={}, vram={:.1}KiB)",
+                        c.alias,
+                        runner.rt.router_steer_active_layers(),
+                        c.space.as_str(),
+                        c.default_strength,
+                        c.default_on,
+                        runner.rt.router_steer_vram_bytes() as f64 / 1024.0
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded NemoChonk {} | model={} | lora={} | decensor={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | trunk_quant={} | trunk_q8={} | graphs={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded NemoChonk {} | model={} | lora={} | decensor={} | engram={} | steer={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | trunk_quant={} | trunk_q8={} | graphs={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 lora_label,
                 decensor_label,
+                engram_label,
+                steer_label,
                 runner.rt.config().variant().as_str(),
                 tok.dialect,
                 tel.active_isa,
@@ -1841,7 +2163,7 @@ fn run() -> Result<(), (i32, String)> {
                 max_pending: MAX_ENGINE_QUEUE,
                 ..SchedulerConfig::default()
             };
-            let engine = EngineHandle::try_spawn_with_adapters(
+            let engine = EngineHandle::try_spawn_with_all_adapters(
                 runner,
                 sched_cfg,
                 tok,
@@ -1854,6 +2176,8 @@ fn run() -> Result<(), (i32, String)> {
                 think_wrap_frac,
                 lora_cfg,
                 proj_cfg,
+                engram_cfg,
+                steer_cfg,
             )
             .map_err(|e| (1, e))?;
             let res = serve(listener, engine, Arc::clone(&stop));
@@ -2272,6 +2596,97 @@ fn build_server_proj_config(
         proj_hash,
         default_strength,
         mode: proj_mode,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_server_engram_config(
+    model_id: &str,
+    lora_cfg: Option<&ServerLoraConfig>,
+    proj_cfg: Option<&ServerOrthoProjConfig>,
+    engram_hash: u64,
+    default_alpha: f32,
+    tau: f32,
+    shuffled: bool,
+    engram_alias: Option<String>,
+    default_on: bool,
+) -> Result<ServerEngramConfig, (i32, String)> {
+    let alias = engram_alias.unwrap_or_else(|| format!("{model_id}-engram"));
+    if alias == model_id {
+        return Err((
+            2,
+            format!("--engram-alias '{alias}' must differ from base model id '{model_id}'"),
+        ));
+    }
+    if lora_cfg.is_some_and(|lc| alias == lc.alias) {
+        return Err((
+            2,
+            format!("--engram-alias '{alias}' must differ from --lora-alias"),
+        ));
+    }
+    if proj_cfg
+        .is_some_and(|pc| alias == pc.alias || pc.combo_alias.as_deref() == Some(alias.as_str()))
+    {
+        return Err((
+            2,
+            format!("--engram-alias '{alias}' must differ from --decensor-alias / --combo-alias"),
+        ));
+    }
+    Ok(ServerEngramConfig {
+        alias,
+        engram_hash,
+        default_alpha,
+        tau,
+        shuffled,
+        default_on,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_server_steer_config(
+    model_id: &str,
+    lora_cfg: Option<&ServerLoraConfig>,
+    proj_cfg: Option<&ServerOrthoProjConfig>,
+    engram_cfg: Option<&ServerEngramConfig>,
+    steer_hash: u64,
+    space: RouterSteerSpace,
+    steer_alias: Option<String>,
+    default_strength: f32,
+    default_on: bool,
+) -> Result<ServerRouterSteerConfig, (i32, String)> {
+    let alias = steer_alias.unwrap_or_else(|| format!("{model_id}-steered"));
+    if alias == model_id {
+        return Err((
+            2,
+            format!("--router-steer-alias '{alias}' must differ from base model id '{model_id}'"),
+        ));
+    }
+    if lora_cfg.is_some_and(|lc| alias == lc.alias) {
+        return Err((
+            2,
+            format!("--router-steer-alias '{alias}' must differ from --lora-alias"),
+        ));
+    }
+    if proj_cfg
+        .is_some_and(|pc| alias == pc.alias || pc.combo_alias.as_deref() == Some(alias.as_str()))
+    {
+        return Err((
+            2,
+            format!("--router-steer-alias '{alias}' must differ from --decensor-alias / --combo-alias"),
+        ));
+    }
+    if engram_cfg.is_some_and(|ec| alias == ec.alias) {
+        return Err((
+            2,
+            format!("--router-steer-alias '{alias}' must differ from --engram-alias"),
+        ));
+    }
+    Ok(ServerRouterSteerConfig {
+        alias,
+        steer_hash,
+        default_strength,
+        space,
+        default_on,
     })
 }
 

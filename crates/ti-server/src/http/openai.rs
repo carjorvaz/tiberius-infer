@@ -17,9 +17,9 @@ use super::holdback::{
 };
 use super::parser::{
     begin_sse, count_reasoning_tokens, extract_text_content, format_tool_calls_json,
-    parse_decensor_strength, parse_effort_openai, parse_lora_scale, parse_openai_role,
-    parse_openai_tools, parse_priority,
-    parse_reasoning_budget_openai, parse_sampling_checked, send_sse_comment, send_sse_data,
+    parse_decensor_strength, parse_effort_openai, parse_engram_alpha, parse_lora_scale,
+    parse_openai_role, parse_openai_tools, parse_priority, parse_reasoning_budget_openai,
+    parse_router_steer_strength, parse_sampling_checked, send_sse_comment, send_sse_data,
     unix_secs, write_json_error, write_response, HttpRequest,
 };
 use super::server::DisconnectProbe;
@@ -819,11 +819,21 @@ pub(super) fn handle_openai_chat<W: Write, P: DisconnectProbe>(
         Ok(s) => s,
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
     };
+    let explicit_engram_alpha = match parse_engram_alpha(&root) {
+        Ok(s) => s,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
+    let explicit_steer_strength = match parse_router_steer_strength(&root) {
+        Ok(s) => s,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
     let req_model = root.get("model").and_then(|v| v.as_str().ok());
-    let (model, adapter) = match engine.resolve_request_adapters(
+    let (model, adapter) = match engine.resolve_request_all_adapters(
         req_model,
         explicit_lora_scale,
         explicit_decensor_strength,
+        explicit_engram_alpha,
+        explicit_steer_strength,
     ) {
         Ok(pair) => pair,
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),

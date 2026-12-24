@@ -3,12 +3,16 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use ti_cpu::worker_pool::PinnedWorkerPool;
+use ti_engram::graft::NemoSandAdapterWeights;
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::LoraAdapter;
+use ti_format::ortho_proj::{validate_engram_alpha, validate_engram_tau};
+use ti_format::router_steer::{validate_steer_strength, RouterSteerBias, RouterSteerSpace};
 
 use crate::config::{
     NemoChonkBlockControlTensors, NemoChonkConfig, NemoChonkFfnTensors, NemoChonkMixerTensors,
-    NemoChonkTensorMap, NemoChonkTensorSpec, NEMOCHONK_DEFAULT_L2_EPS,
+    NemoChonkTensorMap, NemoChonkTensorSpec, RouterBiasSpace, NEMOCHONK_DEFAULT_L2_EPS,
+    NEMOCHONK_ROUTER_NORM_EPS,
 };
 use crate::cpu_moe::{
     route_nemochonk_topk, CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher,
@@ -1345,6 +1349,138 @@ pub fn mqa_dsa_step_cpu_with_lora(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CpuEngramStepInput<'a> {
+    pub adapter: &'a NemoSandAdapterWeights,
+    pub engram_row: &'a [f32],
+    pub stream_mask: &'a [f32],
+    pub keep: f32,
+    pub alpha: f32,
+    pub tau: f32,
+    pub smooth_temp: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuForwardAdapters<'a> {
+    pub lora_scale: f32,
+    pub engram: Option<CpuEngramStepInput<'a>>,
+    pub router_steer: Option<&'a RouterSteerBias>,
+    pub router_steer_strength: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn route_nemochonk_topk_steered(
+    logits: &[f32],
+    bias: &[f32],
+    bias_space: RouterBiasSpace,
+    steer_bias: Option<&[f32]>,
+    steer_strength: f32,
+    steer_space: RouterSteerSpace,
+    top_k: usize,
+    norm_topk_prob: bool,
+    routed_scaling_factor: f32,
+    out: &mut [(usize, f32)],
+) -> Result<(), String> {
+    let ss = validate_steer_strength(steer_strength)?;
+    let Some(srow) = steer_bias.filter(|_| ss != 0.0) else {
+        return route_nemochonk_topk(
+            logits,
+            bias,
+            bias_space,
+            top_k,
+            norm_topk_prob,
+            routed_scaling_factor,
+            out,
+        );
+    };
+    let n = logits.len();
+    if n == 0 || top_k == 0 || top_k > n {
+        return Err(format!(
+            "invalid NemoChonk router dims: n_expert={n} top_k={top_k}"
+        ));
+    }
+    if bias.len() != n || srow.len() != n {
+        return Err(format!(
+            "NemoChonk steered router len mismatch: bias={} steer={} n_expert={n}",
+            bias.len(),
+            srow.len()
+        ));
+    }
+    if out.len() != top_k {
+        return Err(format!(
+            "NemoChonk router out len {} != top_k {top_k}",
+            out.len()
+        ));
+    }
+    if !routed_scaling_factor.is_finite() {
+        return Err(format!(
+            "NemoChonk router non-finite routed_scaling_factor {routed_scaling_factor}"
+        ));
+    }
+    let mut best: Vec<(usize, f64, f64)> = vec![(0usize, f64::NEG_INFINITY, 0.0f64); top_k];
+    let mut filled = 0usize;
+    for e in 0..n {
+        let delta = ss * srow[e];
+        let (prob, sel) = match steer_space {
+            RouterSteerSpace::Selection => {
+                let l = logits[e];
+                let p = sigmoid_f32(l) as f64;
+                let base_sel = match bias_space {
+                    RouterBiasSpace::Score => p + (bias[e] as f64),
+                    RouterBiasSpace::Logit => (l as f64) + (bias[e] as f64),
+                };
+                (p, base_sel + (delta as f64))
+            }
+            RouterSteerSpace::Logit => {
+                let l = logits[e] + delta;
+                let p = sigmoid_f32(l) as f64;
+                let sel = match bias_space {
+                    RouterBiasSpace::Score => p + (bias[e] as f64),
+                    RouterBiasSpace::Logit => (l as f64) + (bias[e] as f64),
+                };
+                (p, sel)
+            }
+        };
+        let is_better = |a_sel: f64, a_id: usize, b_sel: f64, b_id: usize| -> bool {
+            match a_sel.total_cmp(&b_sel) {
+                core::cmp::Ordering::Greater => true,
+                core::cmp::Ordering::Less => false,
+                core::cmp::Ordering::Equal => a_id < b_id,
+            }
+        };
+        if filled < top_k {
+            let mut pos = filled;
+            while pos > 0 && is_better(sel, e, best[pos - 1].1, best[pos - 1].0) {
+                best[pos] = best[pos - 1];
+                pos -= 1;
+            }
+            best[pos] = (e, sel, prob);
+            filled += 1;
+        } else if is_better(sel, e, best[top_k - 1].1, best[top_k - 1].0) {
+            let mut pos = top_k - 1;
+            while pos > 0 && is_better(sel, e, best[pos - 1].1, best[pos - 1].0) {
+                best[pos] = best[pos - 1];
+                pos -= 1;
+            }
+            best[pos] = (e, sel, prob);
+        }
+    }
+    let scale = if norm_topk_prob {
+        let mut sum_w = 0.0f64;
+        for item in best.iter() {
+            sum_w += item.2;
+        }
+        let denom = sum_w.max(NEMOCHONK_ROUTER_NORM_EPS as f64);
+        (routed_scaling_factor as f64) / denom
+    } else {
+        routed_scaling_factor as f64
+    };
+    for (i, item) in best.iter().enumerate() {
+        out[i] = (item.0, (item.2 * scale) as f32);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_latent_moe_cpu(
     cfg: &NemoChonkConfig,
@@ -1358,6 +1494,8 @@ fn eval_latent_moe_cpu(
     lora_latent_up: Option<&CpuLoraPair>,
     lora_down_shexp: Option<&CpuLoraPair>,
     lora_scale: f32,
+    router_steer: Option<&RouterSteerBias>,
+    router_steer_strength: f32,
     out: &mut [f32],
 ) -> Result<NemoChonkMoeLayerTrace, String> {
     let d = cfg.n_embd;
@@ -1368,10 +1506,17 @@ fn eval_latent_moe_cpu(
     let mut router_logits = vec![0.0f32; cfg.n_expert];
     moe.ffn_gate_inp.matvec(routed_input, &mut router_logits)?;
     let mut topk = vec![(0usize, 0.0f32); top_k];
-    route_nemochonk_topk(
+    let (steer_row, steer_space) = match router_steer {
+        Some(rs) if router_steer_strength != 0.0 => (rs.layer_bias(moe.layer_idx), rs.space),
+        _ => (None, RouterSteerSpace::Selection),
+    };
+    route_nemochonk_topk_steered(
         &router_logits,
         &moe.exp_probs_b,
         cfg.router_bias_space,
+        steer_row,
+        router_steer_strength,
+        steer_space,
         top_k,
         cfg.norm_topk_prob,
         cfg.routed_scaling_factor,
@@ -1499,10 +1644,63 @@ pub fn forward_token_cpu_with_lora(
     pool: Option<&PinnedWorkerPool>,
     lora_scale: f32,
 ) -> Result<NemoChonkForwardOutput, String> {
+    forward_token_cpu_with_adapters(
+        model,
+        state,
+        token_id,
+        precision,
+        pool,
+        CpuForwardAdapters {
+            lora_scale,
+            ..CpuForwardAdapters::default()
+        },
+    )
+}
+
+pub fn forward_token_cpu_with_adapters(
+    model: &NemoChonkCpuModel,
+    state: &mut NemoChonkState,
+    token_id: u32,
+    precision: CpuMoePrecision,
+    pool: Option<&PinnedWorkerPool>,
+    adapters: CpuForwardAdapters<'_>,
+) -> Result<NemoChonkForwardOutput, String> {
+    let lora_scale = adapters.lora_scale;
     if !lora_scale.is_finite() {
         return Err(format!("forward_token_cpu_with_lora non-finite scale {lora_scale}"));
     }
+    let steer_strength = validate_steer_strength(adapters.router_steer_strength)?;
     let cfg = &model.cfg;
+    if let Some(rs) = adapters.router_steer {
+        if rs.n_experts != cfg.n_expert {
+            return Err(format!(
+                "forward_token_cpu_with_adapters router_steer n_experts {} != model n_expert {}",
+                rs.n_experts, cfg.n_expert
+            ));
+        }
+    }
+    if let Some(eng) = adapters.engram {
+        validate_engram_alpha(eng.alpha)?;
+        validate_engram_tau(eng.tau)?;
+        if !eng.smooth_temp.is_finite() || !(0.0..=1.0).contains(&eng.smooth_temp) {
+            return Err(format!(
+                "forward_token_cpu_with_adapters invalid engram smooth_temp {}",
+                eng.smooth_temp
+            ));
+        }
+        if !eng.keep.is_finite() {
+            return Err(format!(
+                "forward_token_cpu_with_adapters non-finite engram keep {}",
+                eng.keep
+            ));
+        }
+        if eng.adapter.hidden_dim != cfg.n_embd || eng.adapter.n_streams != cfg.wide_stream_count {
+            return Err(format!(
+                "forward_token_cpu_with_adapters engram adapter dims ({}, {}) != model ({}, {})",
+                eng.adapter.hidden_dim, eng.adapter.n_streams, cfg.n_embd, cfg.wide_stream_count
+            ));
+        }
+    }
     let tok = token_id as usize;
     if tok >= cfg.vocab_size {
         return Err(format!(
@@ -1537,6 +1735,22 @@ pub fn forward_token_cpu_with_lora(
 
     for layer in &model.layers {
         let il = layer.layer_idx;
+        if il == 1 {
+            if let Some(eng) = adapters.engram {
+                if eng.alpha != 0.0 && eng.keep != 0.0 {
+                    eng.adapter.eval_layer1_cpu_f32(
+                        &mut state.wide_streams,
+                        eng.engram_row,
+                        eng.stream_mask,
+                        eng.keep,
+                        eng.alpha,
+                        cfg.rms_eps,
+                        eng.tau,
+                        eng.smooth_temp,
+                    )?;
+                }
+            }
+        }
         wide_residual_read(
             &state.wide_streams,
             s_cnt,
@@ -1656,6 +1870,8 @@ pub fn forward_token_cpu_with_lora(
                     layer_lora.and_then(|l| l.ffn_latent_up.as_ref()),
                     layer_lora.and_then(|l| l.ffn_down_shexp.as_ref()),
                     lora_scale,
+                    adapters.router_steer,
+                    steer_strength,
                     &mut ffn_out,
                 )?;
                 total_wdown_stats.total_cols += trace.wdown_stats.total_cols;
@@ -1799,6 +2015,8 @@ pub fn forward_mtp_step_cpu_with_opts(
         pool,
         &mut moe_scratch,
         None,
+        None,
+        0.0,
         None,
         0.0,
         &mut moe_out,

@@ -7,7 +7,7 @@ use ti_moe::roofline::{
 };
 use ti_nemochonk::config::NemoChonkRuntimeConfig;
 use ti_nemochonk::runtime::{NemoChonkRuntime, NemoChonkTelemetry};
-use ti_sched::{DraftCandidate, ModelRunner, RunnerStepMetrics, SamplingParams};
+use ti_sched::{DraftCandidate, LogitRow, ModelRunner, RunnerStepMetrics, SamplingParams};
 
 use crate::telemetry::{
     sanitize_ratio, ComponentDetailData, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData,
@@ -81,6 +81,32 @@ impl NemoChonkModelRunner {
     pub fn set_record_profile_path(&mut self, path: Option<PathBuf>) {
         self.rt.set_record_profile_path(path);
     }
+
+    fn record_step_timing(&mut self, elapsed_us: u64, logit_rows_len: usize) {
+        self.steps_total = self.steps_total.saturating_add(1);
+        if logit_rows_len > 1 {
+            self.spec_verify_us = self.spec_verify_us.saturating_add(elapsed_us);
+            self.last_verify_elapsed_ms = elapsed_us as f32 / 1000.0;
+        }
+        let sm = self.rt.take_step_metrics();
+        let measured = sm
+            .gpu_moe_us
+            .saturating_add(sm.head_us)
+            .saturating_add(sm.cpu_moe_us)
+            .saturating_add(sm.attn_router_us);
+        if measured > 0 {
+            self.gpu_trunk_us = self
+                .gpu_trunk_us
+                .saturating_add(sm.gpu_moe_us.saturating_add(sm.head_us));
+            self.cpu_moe_us = self.cpu_moe_us.saturating_add(sm.cpu_moe_us);
+            self.kv_attn_us = self.kv_attn_us.saturating_add(sm.attn_router_us);
+        } else if self.rt.telemetry().gpu_active {
+            self.gpu_trunk_us = self.gpu_trunk_us.saturating_add(elapsed_us);
+        } else {
+            self.cpu_moe_us = self.cpu_moe_us.saturating_add(elapsed_us);
+        }
+        self.pending_step_metrics = sm;
+    }
 }
 
 impl ModelRunner for NemoChonkModelRunner {
@@ -126,6 +152,14 @@ impl ModelRunner for NemoChonkModelRunner {
 
     fn set_batch_proj_scales(&mut self, row_proj_scales: &[f32]) {
         self.rt.set_batch_proj_scales(row_proj_scales);
+    }
+
+    fn set_batch_engram_alphas(&mut self, row_engram_alphas: &[f32]) {
+        self.rt.set_batch_engram_alphas(row_engram_alphas);
+    }
+
+    fn set_batch_steer_strengths(&mut self, row_steer_strengths: &[f32]) {
+        self.rt.set_batch_steer_strengths(row_steer_strengths);
     }
 
     fn reserve_positions(
@@ -198,11 +232,46 @@ impl ModelRunner for NemoChonkModelRunner {
         self.rt.notify_decode_entropy(batch_m, entropy_nats);
     }
 
+    fn supports_compact_logits_with_z(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch_compact_with_z(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+        _row_margins: &[f32],
+        _row_min_counts: &[usize],
+        row_sampling: &[&SamplingParams],
+    ) -> Result<Vec<LogitRow>, String> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let t0 = Instant::now();
+        let rows = self.rt.step_batch_compact_with_z(
+            tokens,
+            positions,
+            tok_histories,
+            seq_states,
+            phys_slots,
+            logit_rows,
+            row_sampling,
+        )?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.record_step_timing(elapsed_us, logit_rows.len());
+        Ok(rows)
+    }
+
     fn step_batch(
         &mut self,
         tokens: &[i32],
         positions: &[i32],
-        _tok_histories: &[&[i32]],
+        tok_histories: &[&[i32]],
         seq_states: &[&SeqKvState],
         phys_slots: &[(usize, usize)],
         logit_rows: &[usize],
@@ -211,33 +280,16 @@ impl ModelRunner for NemoChonkModelRunner {
             return Ok(Vec::new());
         }
         let t0 = Instant::now();
-        let logits = self
-            .rt
-            .step_batch(tokens, positions, seq_states, phys_slots, logit_rows)?;
+        let logits = self.rt.step_batch_with_histories(
+            tokens,
+            positions,
+            tok_histories,
+            seq_states,
+            phys_slots,
+            logit_rows,
+        )?;
         let elapsed_us = t0.elapsed().as_micros() as u64;
-        self.steps_total = self.steps_total.saturating_add(1);
-        if logit_rows.len() > 1 {
-            self.spec_verify_us = self.spec_verify_us.saturating_add(elapsed_us);
-            self.last_verify_elapsed_ms = elapsed_us as f32 / 1000.0;
-        }
-        let sm = self.rt.take_step_metrics();
-        let measured = sm
-            .gpu_moe_us
-            .saturating_add(sm.head_us)
-            .saturating_add(sm.cpu_moe_us)
-            .saturating_add(sm.attn_router_us);
-        if measured > 0 {
-            self.gpu_trunk_us = self
-                .gpu_trunk_us
-                .saturating_add(sm.gpu_moe_us.saturating_add(sm.head_us));
-            self.cpu_moe_us = self.cpu_moe_us.saturating_add(sm.cpu_moe_us);
-            self.kv_attn_us = self.kv_attn_us.saturating_add(sm.attn_router_us);
-        } else if self.rt.telemetry().gpu_active {
-            self.gpu_trunk_us = self.gpu_trunk_us.saturating_add(elapsed_us);
-        } else {
-            self.cpu_moe_us = self.cpu_moe_us.saturating_add(elapsed_us);
-        }
-        self.pending_step_metrics = sm;
+        self.record_step_timing(elapsed_us, logit_rows.len());
         Ok(logits)
     }
 }
@@ -364,7 +416,7 @@ impl PhaseMetricsSnapshot for NemoChonkModelRunner {
             cpu_moe_us,
             pcie_dma_us: t.vcache_promote_us,
             kv_attn_us,
-            engram_us: 0,
+            engram_us: t.engram_us,
             spec_draft_us,
             spec_verify_us: self.spec_verify_us,
             dfly2_us: 0,

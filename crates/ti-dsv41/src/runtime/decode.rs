@@ -3774,9 +3774,59 @@ impl Dsv41Runtime {
             } else {
                 1.0
             };
-            // SAFETY: moe_logits, exp_probs_b, and topk output buffers match moe_route kernel ABIs.
+            // SAFETY: moe_logits, exp_probs_b, router_steer, and topk output buffers match moe_route kernel ABIs.
             unsafe {
-                if self.opt_trunk && self.cfg.n_expert <= 512 && self.cfg.n_expert_used <= 32 {
+                if let Some(ref sb_buf) = lyr.router_steer {
+                    let mut sb_p = sb_buf.as_device_ptr();
+                    let mut rs_p = self.steer_scales_ptr(sub0);
+                    let mut sl_i = i32::from(self.router_steer_space.is_logit_space());
+                    if self.opt_trunk && self.cfg.n_expert <= 512 && self.cfg.n_expert_used <= 32 {
+                        let (gx, bx) = if sub_m == 1 {
+                            (1u32, 32u32)
+                        } else {
+                            (div_ceil(sub_m, 4), 128u32)
+                        };
+                        self.kernels.moe_route_warp_steer.launch(
+                            (gx, 1, 1),
+                            (bx, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut l_p as *mut _ as *mut c_void,
+                                &mut b_p as *mut _ as *mut c_void,
+                                &mut sb_p as *mut _ as *mut c_void,
+                                &mut rs_p as *mut _ as *mut c_void,
+                                &mut ids_p as *mut _ as *mut c_void,
+                                &mut w_p as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut ne_i as *mut _ as *mut c_void,
+                                &mut tk_i as *mut _ as *mut c_void,
+                                &mut ws as *mut _ as *mut c_void,
+                                &mut sl_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    } else {
+                        self.kernels.moe_route_steer.launch(
+                            (sub_m as u32, 1, 1),
+                            (32, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut l_p as *mut _ as *mut c_void,
+                                &mut b_p as *mut _ as *mut c_void,
+                                &mut sb_p as *mut _ as *mut c_void,
+                                &mut rs_p as *mut _ as *mut c_void,
+                                &mut ids_p as *mut _ as *mut c_void,
+                                &mut w_p as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut ne_i as *mut _ as *mut c_void,
+                                &mut tk_i as *mut _ as *mut c_void,
+                                &mut ws as *mut _ as *mut c_void,
+                                &mut sl_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                } else if self.opt_trunk && self.cfg.n_expert <= 512 && self.cfg.n_expert_used <= 32 {
                     let (gx, bx) = if sub_m == 1 {
                         (1u32, 32u32)
                     } else {
@@ -5101,6 +5151,7 @@ impl Dsv41Runtime {
 
         let _ = self.prepare_lora_scales_for_batch(nt)?;
         let _ = self.prepare_proj_scales_for_batch(nt)?;
+        let _ = self.prepare_steer_scales_for_batch(nt)?;
         let dg_target = DecodeGraphTarget::SingleSlot(kv_slot_idx);
         let use_dg = self.can_use_decode_graphs(nt) && self.extract_last_tok_residuals.is_none();
         let is_graph_capture = use_dg && self.get_decode_graphs(dg_target, nt).is_none();
@@ -6160,6 +6211,7 @@ impl Dsv41Runtime {
 
         let _ = self.prepare_lora_scales_for_batch(nt)?;
         let _ = self.prepare_proj_scales_for_batch(nt)?;
+        let _ = self.prepare_steer_scales_for_batch(nt)?;
         let dg_target = DecodeGraphTarget::BatchSlots;
         let use_dg = self.can_use_decode_graphs(nt);
         let is_graph_capture = use_dg && self.get_decode_graphs(dg_target, nt).is_none();

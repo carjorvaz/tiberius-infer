@@ -19,10 +19,11 @@ use crate::repack_r4::{
 use crate::vcache::NemoChonkVcache;
 
 use super::gpu_exec::{
-    gdp_has_q8_proj, launch_gpu_shared_expert, launch_layer_ffn_prefix_gpu,
-    launch_moe_route_and_z_gpu, maybe_promote_vcache_layer, mqa_has_q8_proj,
-    run_gdp_mixer_batch_gpu, run_mqa_core_attn_gpu, run_mqa_pre_attn_gpu, GpuBatchMode,
-    GpuBatchOutput, GpuScratch, GpuSlotPool, GpuStepTimings, PinnedBuf, VcacheLayerPromoteMode,
+    gdp_has_q8_proj, launch_gpu_shared_expert, launch_layer1_engram_graft_gpu,
+    launch_layer_ffn_prefix_gpu, launch_moe_route_and_z_gpu, maybe_promote_vcache_layer,
+    mqa_has_q8_proj, run_gdp_mixer_batch_gpu, run_mqa_core_attn_gpu, run_mqa_pre_attn_gpu,
+    GpuBatchMode, GpuBatchOutput, GpuScratch, GpuSlotPool, GpuStepTimings, PinnedBuf,
+    VcacheLayerPromoteMode,
 };
 use super::gpu_weights::{alloc_tracked, GpuFfnWeights, GpuMixerWeights, GpuModelWeights};
 use super::span_prefill::{
@@ -56,6 +57,7 @@ pub struct SpanPrefillGpuWorkspace {
     pub h_span_topk_w: PinnedBuf<f32>,
     pub h_span_pos: PinnedBuf<i32>,
     pub h_span_lora_scales: PinnedBuf<f32>,
+    pub h_span_steer_scales: PinnedBuf<f32>,
     pub h_span_h_final: PinnedBuf<f32>,
     pub h_chunk_tok_offsets: PinnedBuf<i32>,
     pub h_chunk_tok_counts: PinnedBuf<i32>,
@@ -191,6 +193,7 @@ impl SpanPrefillGpuWorkspace {
         let h_span_topk_w = PinnedBuf::alloc_zeroed(ctx, assign_cap)?;
         let h_span_pos = PinnedBuf::alloc_zeroed(ctx, cap)?;
         let h_span_lora_scales = PinnedBuf::alloc_zeroed(ctx, cap)?;
+        let h_span_steer_scales = PinnedBuf::alloc_zeroed(ctx, cap)?;
         let h_span_h_final = PinnedBuf::alloc_zeroed(ctx, cap.saturating_mul(d))?;
         let h_chunk_tok_offsets = PinnedBuf::alloc_zeroed(ctx, 1)?;
         let h_chunk_tok_counts = PinnedBuf::alloc_zeroed(ctx, cap)?;
@@ -224,6 +227,7 @@ impl SpanPrefillGpuWorkspace {
             h_span_topk_w,
             h_span_pos,
             h_span_lora_scales,
+            h_span_steer_scales,
             h_span_h_final,
             h_chunk_tok_offsets,
             h_chunk_tok_counts,
@@ -808,12 +812,66 @@ pub fn forward_span_prefill_gpu(
     prefill_swaps_per_span: usize,
     stream: &CudaStream,
 ) -> Result<GpuBatchOutput, String> {
+    forward_span_prefill_gpu_with_adapters(
+        ctx,
+        ptx,
+        cublas,
+        weights,
+        token_embd,
+        arena,
+        dax,
+        vcache,
+        slot_pool,
+        sc,
+        ws,
+        pool,
+        slot,
+        start_pos,
+        tokens,
+        row_lora_scales,
+        &[],
+        None,
+        logit_rows,
+        precision,
+        span_cfg,
+        prefill_swaps_per_span,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_span_prefill_gpu_with_adapters(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    cublas: &CublasHandle,
+    weights: &GpuModelWeights,
+    token_embd: &RawWeightMatrix,
+    arena: Option<&NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    vcache: &mut NemoChonkVcache,
+    slot_pool: &mut GpuSlotPool,
+    sc: &mut GpuScratch,
+    ws: &mut SpanPrefillGpuWorkspace,
+    pool: Option<&PinnedWorkerPool>,
+    slot: usize,
+    start_pos: usize,
+    tokens: &[u32],
+    row_lora_scales: &[f32],
+    row_steer_scales: &[f32],
+    mut engram_chunk_hook: Option<&mut dyn FnMut(usize, usize, &CudaStream) -> Result<bool, String>>,
+    logit_rows: &[usize],
+    precision: CpuMoePrecision,
+    span_cfg: &SpanPrefillConfig,
+    prefill_swaps_per_span: usize,
+    stream: &CudaStream,
+) -> Result<GpuBatchOutput, String> {
     span_cfg.validate()?;
     let span_len = tokens.len();
     if span_len == 0 {
         return Ok(GpuBatchOutput {
             h_finals: Vec::new(),
             logits: Vec::new(),
+            compact_wires: Vec::new(),
             checkpoints: BTreeMap::new(),
             timings: GpuStepTimings::default(),
         });
@@ -843,6 +901,17 @@ pub fn forward_span_prefill_gpu(
             "forward_span_prefill_gpu row_lora_scales len {} != span_len {span_len}",
             row_lora_scales.len()
         ));
+    }
+    if !row_steer_scales.is_empty() && row_steer_scales.len() != span_len {
+        return Err(format!(
+            "forward_span_prefill_gpu row_steer_scales len {} != span_len {span_len}",
+            row_steer_scales.len()
+        ));
+    }
+    for &s in row_steer_scales {
+        if !s.is_finite() {
+            return Err(format!("non-finite row steer_scale {s}"));
+        }
     }
     for &r in logit_rows {
         if r >= span_len {
@@ -909,6 +978,14 @@ pub fn forward_span_prefill_gpu(
     if span_lora_any_active {
         ws.h_span_lora_scales[..span_len].copy_from_slice(row_lora_scales);
     }
+    let has_router_steer = weights.router_steer_active_layers > 0;
+    if has_router_steer {
+        if row_steer_scales.is_empty() {
+            ws.h_span_steer_scales[..span_len].fill(0.0);
+        } else {
+            ws.h_span_steer_scales[..span_len].copy_from_slice(row_steer_scales);
+        }
+    }
     ws.h_chunk_tok_offsets[0] = 0;
     {
         let mut cs = 0usize;
@@ -971,6 +1048,7 @@ pub fn forward_span_prefill_gpu(
             h_span_topk_w,
             h_span_pos,
             h_span_lora_scales,
+            h_span_steer_scales,
             h_span_h_final,
             h_chunk_tok_offsets,
             h_chunk_tok_counts,
@@ -1041,6 +1119,13 @@ pub fn forward_span_prefill_gpu(
                         sc.d_lora_scales.upload_at_async(
                             0,
                             &h_span_lora_scales[c_start..c_start + cm],
+                            stream,
+                        )?;
+                    }
+                    if has_router_steer {
+                        sc.d_steer_scales.upload_at_async(
+                            0,
+                            &h_span_steer_scales[c_start..c_start + cm],
                             stream,
                         )?;
                     }
@@ -1203,6 +1288,18 @@ pub fn forward_span_prefill_gpu(
                     }
 
                     for mid_il in middle_start..middle_end {
+                        if mid_il == 1 {
+                            if let (Some(hook), Some(graft)) = (
+                                engram_chunk_hook.as_deref_mut(),
+                                weights.engram_graft.as_ref(),
+                            ) {
+                                if hook(c_start, cm, stream)? {
+                                    launch_layer1_engram_graft_gpu(
+                                        ptx, &gemm, cfg, graft, cm, sc, stream,
+                                    )?;
+                                }
+                            }
+                        }
                         run_chunk_mixer_and_ffn_prefix(
                             ptx,
                             Some(cublas),
@@ -1220,6 +1317,18 @@ pub fn forward_span_prefill_gpu(
                     }
 
                     if let Some(n_il) = next_moe_il {
+                        if n_il == 1 {
+                            if let (Some(hook), Some(graft)) = (
+                                engram_chunk_hook.as_deref_mut(),
+                                weights.engram_graft.as_ref(),
+                            ) {
+                                if hook(c_start, cm, stream)? {
+                                    launch_layer1_engram_graft_gpu(
+                                        ptx, &gemm, cfg, graft, cm, sc, stream,
+                                    )?;
+                                }
+                            }
+                        }
                         let n_layer = &weights.layers[n_il];
                         let GpuFfnWeights::LatentMoE(next_moe) = &n_layer.ffn else {
                             return Err(format!("span stage expected MoE at blk.{n_il}"));
@@ -1989,6 +2098,7 @@ pub fn forward_span_prefill_gpu(
     Ok(GpuBatchOutput {
         h_finals,
         logits: logits_out,
+        compact_wires: Vec::new(),
         checkpoints: BTreeMap::new(),
         timings,
     })

@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use ti_format::lora::validate_lora_scale;
 use ti_format::ortho_proj::{
-    composite_adapter_cache_key, validate_proj_strength, OrthoProjMode,
+    composite_adapter_cache_key_v3, validate_engram_alpha, validate_proj_strength, OrthoProjMode,
 };
+use ti_format::router_steer::{validate_steer_strength, RouterSteerSpace};
 use ti_sched::{
     AtomicPromptProgressTable, EngineMetrics, FinishReason, ModelRunner, Priority, PromptProgress,
     RequestAdapter, RequestOptions, RequestSubmission, SamplingParams, Scheduler, SchedulerConfig,
@@ -112,6 +113,25 @@ pub struct ServerOrthoProjConfig {
     pub mode: OrthoProjMode,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerEngramConfig {
+    pub alias: String,
+    pub engram_hash: u64,
+    pub default_alpha: f32,
+    pub tau: f32,
+    pub shuffled: bool,
+    pub default_on: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerRouterSteerConfig {
+    pub alias: String,
+    pub steer_hash: u64,
+    pub default_strength: f32,
+    pub space: RouterSteerSpace,
+    pub default_on: bool,
+}
+
 fn effective_combo_alias(base_model_id: &str, pc: &ServerOrthoProjConfig) -> String {
     match pc.combo_alias.as_deref() {
         Some(s) if !s.is_empty() => s.to_string(),
@@ -119,13 +139,160 @@ fn effective_combo_alias(base_model_id: &str, pc: &ServerOrthoProjConfig) -> Str
     }
 }
 
-pub fn resolve_adapter_request(
+fn build_served_adapter_aliases(
     base_model_id: &str,
     lora_cfg: Option<&ServerLoraConfig>,
     proj_cfg: Option<&ServerOrthoProjConfig>,
+    engram_cfg: Option<&ServerEngramConfig>,
+    steer_cfg: Option<&ServerRouterSteerConfig>,
+) -> Vec<(String, bool, bool, bool, bool)> {
+    let active_lora = lora_cfg.filter(|c| c.adapter_hash != 0);
+    let active_proj = proj_cfg.filter(|c| c.proj_hash != 0);
+    let active_engram = engram_cfg.filter(|c| c.engram_hash != 0);
+    let active_steer = steer_cfg.filter(|c| c.steer_hash != 0);
+    let mut entries: Vec<(String, bool, bool, bool, bool)> = Vec::with_capacity(16);
+    let push_unique = |entries: &mut Vec<(String, bool, bool, bool, bool)>,
+                       name: String,
+                       use_l: bool,
+                       use_p: bool,
+                       use_e: bool,
+                       use_s: bool| {
+        if !name.is_empty() && !entries.iter().any(|(n, ..)| n == &name) {
+            entries.push((name, use_l, use_p, use_e, use_s));
+        }
+    };
+    push_unique(&mut entries, base_model_id.to_string(), false, false, false, false);
+    if let Some(lc) = active_lora {
+        push_unique(&mut entries, lc.alias.clone(), true, false, false, false);
+    }
+    if let Some(pc) = active_proj {
+        push_unique(&mut entries, pc.alias.clone(), false, true, false, false);
+        if active_lora.is_some() {
+            let combo = effective_combo_alias(base_model_id, pc);
+            push_unique(&mut entries, combo, true, true, false, false);
+        }
+    }
+    if let Some(ec) = active_engram {
+        push_unique(&mut entries, ec.alias.clone(), false, false, true, false);
+        if active_lora.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-uncensored-engram"),
+                true,
+                false,
+                true,
+                false,
+            );
+        }
+        if active_proj.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-decensored-engram"),
+                false,
+                true,
+                true,
+                false,
+            );
+        }
+        if active_lora.is_some() && active_proj.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-uncensored-decensored-engram"),
+                true,
+                true,
+                true,
+                false,
+            );
+        }
+    }
+    if let Some(sc) = active_steer {
+        push_unique(&mut entries, sc.alias.clone(), false, false, false, true);
+        if active_lora.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-uncensored-steered"),
+                true,
+                false,
+                false,
+                true,
+            );
+        }
+        if active_proj.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-decensored-steered"),
+                false,
+                true,
+                false,
+                true,
+            );
+        }
+        if active_engram.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-engram-steered"),
+                false,
+                false,
+                true,
+                true,
+            );
+        }
+        if active_lora.is_some() && active_proj.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-uncensored-decensored-steered"),
+                true,
+                true,
+                false,
+                true,
+            );
+        }
+        if active_lora.is_some() && active_engram.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-uncensored-engram-steered"),
+                true,
+                false,
+                true,
+                true,
+            );
+        }
+        if active_proj.is_some() && active_engram.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-decensored-engram-steered"),
+                false,
+                true,
+                true,
+                true,
+            );
+        }
+        if active_lora.is_some() && active_proj.is_some() && active_engram.is_some() {
+            push_unique(
+                &mut entries,
+                format!("{base_model_id}-uncensored-decensored-engram-steered"),
+                true,
+                true,
+                true,
+                true,
+            );
+        }
+    }
+    entries
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_adapter_request_v3(
+    base_model_id: &str,
+    lora_cfg: Option<&ServerLoraConfig>,
+    proj_cfg: Option<&ServerOrthoProjConfig>,
+    engram_cfg: Option<&ServerEngramConfig>,
+    steer_cfg: Option<&ServerRouterSteerConfig>,
     req_model: Option<&str>,
     explicit_lora_scale: Option<f32>,
     explicit_decensor_strength: Option<f32>,
+    explicit_engram_alpha: Option<f32>,
+    explicit_steer_strength: Option<f32>,
 ) -> Result<(String, RequestAdapter), String> {
     let echoed_model = req_model
         .filter(|s| !s.is_empty())
@@ -133,23 +300,19 @@ pub fn resolve_adapter_request(
         .to_string();
     let active_lora = lora_cfg.filter(|c| c.adapter_hash != 0);
     let active_proj = proj_cfg.filter(|c| c.proj_hash != 0);
-    let combo_alias = match (active_lora, active_proj) {
-        (Some(_), Some(pc)) => Some(effective_combo_alias(base_model_id, pc)),
-        _ => None,
-    };
-    let is_combo_alias = combo_alias
-        .as_deref()
-        .zip(req_model)
-        .map(|(a, m)| a == m)
-        .unwrap_or(false);
-    let is_lora_alias = active_lora
-        .zip(req_model)
-        .map(|(lc, m)| lc.alias == m)
-        .unwrap_or(false);
-    let is_proj_alias = active_proj
-        .zip(req_model)
-        .map(|(pc, m)| pc.alias == m)
-        .unwrap_or(false);
+    let active_engram = engram_cfg.filter(|c| c.engram_hash != 0);
+    let active_steer = steer_cfg.filter(|c| c.steer_hash != 0);
+    let aliases = build_served_adapter_aliases(
+        base_model_id,
+        active_lora,
+        active_proj,
+        active_engram,
+        active_steer,
+    );
+    let (alias_lora, alias_proj, alias_engram, alias_steer) = req_model
+        .and_then(|m| aliases.iter().find(|(n, ..)| n == m))
+        .map(|&(_, l, p, e, s)| (l, p, e, s))
+        .unwrap_or((false, false, false, false));
 
     let lora_scale = match explicit_lora_scale {
         Some(raw) => {
@@ -163,7 +326,7 @@ pub fn resolve_adapter_request(
             s
         }
         None => {
-            if is_lora_alias || is_combo_alias {
+            if alias_lora {
                 match active_lora {
                     Some(lc) => validate_lora_scale(lc.default_scale)?,
                     None => 0.0,
@@ -186,7 +349,7 @@ pub fn resolve_adapter_request(
             s
         }
         None => {
-            if is_proj_alias || is_combo_alias {
+            if alias_proj {
                 match active_proj {
                     Some(pc) => validate_proj_strength(pc.default_strength)?,
                     None => 0.0,
@@ -197,15 +360,98 @@ pub fn resolve_adapter_request(
         }
     };
 
+    let engram_alpha = match explicit_engram_alpha {
+        Some(raw) => {
+            let a = validate_engram_alpha(raw)?;
+            if a > 0.0 && active_engram.is_none() {
+                return Err(
+                    "engram_alpha > 0 requested but no --engram-graft-dir is loaded on this server"
+                        .to_string(),
+                );
+            }
+            a
+        }
+        None => match active_engram {
+            Some(ec) if alias_engram || ec.default_on => validate_engram_alpha(ec.default_alpha)?,
+            _ => 0.0,
+        },
+    };
+
+    let steer_strength = match explicit_steer_strength {
+        Some(raw) => {
+            let s = validate_steer_strength(raw)?;
+            if s > 0.0 && active_steer.is_none() {
+                return Err(
+                    "router_steer_strength > 0 requested but no --router-steer is loaded on this server"
+                        .to_string(),
+                );
+            }
+            s
+        }
+        None => match active_steer {
+            Some(sc) if alias_steer || sc.default_on => {
+                validate_steer_strength(sc.default_strength)?
+            }
+            _ => 0.0,
+        },
+    };
+
     let lora_hash = active_lora.map(|c| c.adapter_hash).unwrap_or(0);
     let proj_hash = active_proj.map(|c| c.proj_hash).unwrap_or(0);
     let proj_mode = active_proj
         .map(|c| c.mode)
         .unwrap_or(OrthoProjMode::HalfSpace);
-    let adapter_key =
-        composite_adapter_cache_key(lora_hash, lora_scale, proj_hash, proj_scale, proj_mode);
-    let adapter = RequestAdapter::with_proj(lora_scale, proj_scale, adapter_key);
+    let engram_hash = active_engram.map(|c| c.engram_hash).unwrap_or(0);
+    let engram_tau = active_engram.map(|c| c.tau).unwrap_or(0.0);
+    let engram_shuffled = active_engram.is_some_and(|c| c.shuffled);
+    let steer_hash = active_steer.map(|c| c.steer_hash).unwrap_or(0);
+    let steer_space = active_steer
+        .map(|c| c.space)
+        .unwrap_or(RouterSteerSpace::Selection);
+    let adapter_key = composite_adapter_cache_key_v3(
+        lora_hash,
+        lora_scale,
+        proj_hash,
+        proj_scale,
+        proj_mode,
+        engram_hash,
+        engram_alpha,
+        engram_tau,
+        engram_shuffled,
+        steer_hash,
+        steer_strength,
+        steer_space,
+    );
+    let adapter = RequestAdapter::with_all(
+        lora_scale,
+        proj_scale,
+        engram_alpha,
+        steer_strength,
+        adapter_key,
+    );
     Ok((echoed_model, adapter))
+}
+
+pub fn resolve_adapter_request(
+    base_model_id: &str,
+    lora_cfg: Option<&ServerLoraConfig>,
+    proj_cfg: Option<&ServerOrthoProjConfig>,
+    req_model: Option<&str>,
+    explicit_lora_scale: Option<f32>,
+    explicit_decensor_strength: Option<f32>,
+) -> Result<(String, RequestAdapter), String> {
+    resolve_adapter_request_v3(
+        base_model_id,
+        lora_cfg,
+        proj_cfg,
+        None,
+        None,
+        req_model,
+        explicit_lora_scale,
+        explicit_decensor_strength,
+        None,
+        None,
+    )
 }
 
 pub fn resolve_lora_request(
@@ -836,6 +1082,8 @@ pub struct EngineHandle {
     pub cfg: ServerConfig,
     pub lora_cfg: Option<ServerLoraConfig>,
     pub proj_cfg: Option<ServerOrthoProjConfig>,
+    pub engram_cfg: Option<ServerEngramConfig>,
+    pub steer_cfg: Option<ServerRouterSteerConfig>,
     failed_errors: Arc<Mutex<FailedRequestErrors>>,
     pub(super) shutdown_flag: Arc<AtomicBool>,
     worker_thread: thread::Thread,
@@ -946,7 +1194,8 @@ impl EngineHandle {
         )
     }
 
-    pub fn try_spawn_with_adapters<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_spawn_with_all_adapters<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
         runner: R,
         sched_cfg: SchedulerConfig,
         tokenizer: Hy4Tokenizer,
@@ -954,8 +1203,10 @@ impl EngineHandle {
         think_wrap_frac: f32,
         lora_cfg: Option<ServerLoraConfig>,
         proj_cfg: Option<ServerOrthoProjConfig>,
+        engram_cfg: Option<ServerEngramConfig>,
+        steer_cfg: Option<ServerRouterSteerConfig>,
     ) -> Result<Arc<Self>, String> {
-        Self::try_spawn_with_caps_and_adapters(
+        Self::try_spawn_with_caps_and_all_adapters(
             runner,
             sched_cfg,
             Arc::new(tokenizer),
@@ -965,6 +1216,30 @@ impl EngineHandle {
             think_wrap_frac,
             lora_cfg,
             proj_cfg,
+            engram_cfg,
+            steer_cfg,
+        )
+    }
+
+    pub fn try_spawn_with_adapters<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
+        runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Hy4Tokenizer,
+        srv_cfg: ServerConfig,
+        think_wrap_frac: f32,
+        lora_cfg: Option<ServerLoraConfig>,
+        proj_cfg: Option<ServerOrthoProjConfig>,
+    ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_all_adapters(
+            runner,
+            sched_cfg,
+            tokenizer,
+            srv_cfg,
+            think_wrap_frac,
+            lora_cfg,
+            proj_cfg,
+            None,
+            None,
         )
     }
 
@@ -1019,6 +1294,35 @@ impl EngineHandle {
         R: ModelRunner + PhaseMetricsSnapshot + Send + 'static,
     >(
         runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Arc<Hy4Tokenizer>,
+        srv_cfg: ServerConfig,
+        max_queue: usize,
+        max_control_queue: usize,
+        think_wrap_frac: f32,
+        lora_cfg: Option<ServerLoraConfig>,
+        proj_cfg: Option<ServerOrthoProjConfig>,
+    ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_caps_and_all_adapters(
+            runner,
+            sched_cfg,
+            tokenizer,
+            srv_cfg,
+            max_queue,
+            max_control_queue,
+            think_wrap_frac,
+            lora_cfg,
+            proj_cfg,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_spawn_with_caps_and_all_adapters<
+        R: ModelRunner + PhaseMetricsSnapshot + Send + 'static,
+    >(
+        runner: R,
         mut sched_cfg: SchedulerConfig,
         tokenizer: Arc<Hy4Tokenizer>,
         srv_cfg: ServerConfig,
@@ -1027,6 +1331,8 @@ impl EngineHandle {
         think_wrap_frac: f32,
         lora_cfg: Option<ServerLoraConfig>,
         proj_cfg: Option<ServerOrthoProjConfig>,
+        engram_cfg: Option<ServerEngramConfig>,
+        steer_cfg: Option<ServerRouterSteerConfig>,
     ) -> Result<Arc<Self>, String> {
         if max_queue == 0 {
             return Err("max_queue must be >= 1".to_string());
@@ -1404,6 +1710,8 @@ impl EngineHandle {
             cfg: srv_cfg,
             lora_cfg,
             proj_cfg,
+            engram_cfg,
+            steer_cfg,
             failed_errors,
             shutdown_flag,
             worker_thread,
@@ -1447,27 +1755,16 @@ impl EngineHandle {
     }
 
     pub fn served_model_ids(&self) -> Vec<String> {
-        let mut ids = Vec::with_capacity(4);
-        ids.push(self.cfg.model_id.clone());
-        let active_lora = self.lora_cfg.as_ref().filter(|c| c.adapter_hash != 0);
-        let active_proj = self.proj_cfg.as_ref().filter(|c| c.proj_hash != 0);
-        if let Some(lc) = active_lora {
-            if !ids.contains(&lc.alias) {
-                ids.push(lc.alias.clone());
-            }
-        }
-        if let Some(pc) = active_proj {
-            if !ids.contains(&pc.alias) {
-                ids.push(pc.alias.clone());
-            }
-            if active_lora.is_some() {
-                let combo = effective_combo_alias(&self.cfg.model_id, pc);
-                if !ids.contains(&combo) {
-                    ids.push(combo);
-                }
-            }
-        }
-        ids
+        build_served_adapter_aliases(
+            &self.cfg.model_id,
+            self.lora_cfg.as_ref(),
+            self.proj_cfg.as_ref(),
+            self.engram_cfg.as_ref(),
+            self.steer_cfg.as_ref(),
+        )
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect()
     }
 
     pub fn resolve_request_adapter(
@@ -1475,7 +1772,7 @@ impl EngineHandle {
         req_model: Option<&str>,
         explicit_scale: Option<f32>,
     ) -> Result<(String, RequestAdapter), String> {
-        self.resolve_request_adapters(req_model, explicit_scale, None)
+        self.resolve_request_all_adapters(req_model, explicit_scale, None, None, None)
     }
 
     pub fn resolve_request_adapters(
@@ -1484,13 +1781,34 @@ impl EngineHandle {
         explicit_lora_scale: Option<f32>,
         explicit_decensor_strength: Option<f32>,
     ) -> Result<(String, RequestAdapter), String> {
-        resolve_adapter_request(
-            &self.cfg.model_id,
-            self.lora_cfg.as_ref(),
-            self.proj_cfg.as_ref(),
+        self.resolve_request_all_adapters(
             req_model,
             explicit_lora_scale,
             explicit_decensor_strength,
+            None,
+            None,
+        )
+    }
+
+    pub fn resolve_request_all_adapters(
+        &self,
+        req_model: Option<&str>,
+        explicit_lora_scale: Option<f32>,
+        explicit_decensor_strength: Option<f32>,
+        explicit_engram_alpha: Option<f32>,
+        explicit_steer_strength: Option<f32>,
+    ) -> Result<(String, RequestAdapter), String> {
+        resolve_adapter_request_v3(
+            &self.cfg.model_id,
+            self.lora_cfg.as_ref(),
+            self.proj_cfg.as_ref(),
+            self.engram_cfg.as_ref(),
+            self.steer_cfg.as_ref(),
+            req_model,
+            explicit_lora_scale,
+            explicit_decensor_strength,
+            explicit_engram_alpha,
+            explicit_steer_strength,
         )
     }
 

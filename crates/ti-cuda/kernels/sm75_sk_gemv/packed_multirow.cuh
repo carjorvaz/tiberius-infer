@@ -728,9 +728,11 @@ __device__ __forceinline__ void sk_gemv_4row_4w_core_p(
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int n_sb = K >> 8;
-    const int nb = K >> 6;
-    const int k8_stride = K >> 3;
+    const int row0_u = ti_u32_uniform(row0);
+    const int m_u = ti_u32_uniform(M);
+    const int n_sb = ti_u32_uniform(K >> 8);
+    const int nb = ti_u32_uniform(K >> 6);
+    const int k8_stride = ti_u32_uniform(K >> 3);
     const int sb_bytes = (CODE == 3) ? 102
                        : (CODE == 4) ? 134
                        : (CODE == 5) ? 166
@@ -741,11 +743,10 @@ __device__ __forceinline__ void sk_gemv_4row_4w_core_p(
                           : (CODE == 5) ? 15.5f
                           : (CODE == 6) ? 31.5f
                           : 0.0f;
-    const size_t row_bytes = (size_t)n_sb * sb_bytes;
-    const uint8_t* rp0 = W + (size_t)row0 * row_bytes;
-    const uint8_t* rp1 = rp0 + row_bytes;
-    const uint8_t* rp2 = rp1 + row_bytes;
-    const uint8_t* rp3 = rp2 + row_bytes;
+    const size_t row_bytes = (size_t)ti_u64_uniform((uint64_t)((size_t)n_sb * (size_t)sb_bytes));
+    const uint8_t* rp0 = reinterpret_cast<const uint8_t*>(
+        ti_u64_uniform((uint64_t)(W + (size_t)row0_u * row_bytes))
+    );
     const int g = lane >> 3;
     const int l = lane & 7;
 
@@ -764,59 +765,62 @@ __device__ __forceinline__ void sk_gemv_4row_4w_core_p(
     const bool al0 = (CODE == 3)
         || ((reinterpret_cast<uintptr_t>(rp0 + (size_t)warp * sb_bytes + 6) & 2u) == 0u);
     const bool al1 = (CODE == 3)
-        || ((reinterpret_cast<uintptr_t>(rp1 + (size_t)warp * sb_bytes + 6) & 2u) == 0u);
+        || ((reinterpret_cast<uintptr_t>(rp0 + row_bytes + (size_t)warp * sb_bytes + 6) & 2u) == 0u);
     if (al0 && al1) {
+#pragma unroll 1
         for (int s = warp; s < n_sb; s += 4) {
-            const size_t soff = (size_t)s * sb_bytes;
+            const uint8_t* p0 = rp0 + (size_t)s * sb_bytes;
             int w0_lo, w0_hi, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi;
             float eff0, eff1, eff2, eff3;
-            sk_load_row_sb_aligned<CODE, true>(rp0 + soff, g, lane, w0_lo, w0_hi, eff0);
-            sk_load_row_sb_aligned<CODE, true>(rp1 + soff, g, lane, w1_lo, w1_hi, eff1);
-            sk_load_row_sb_aligned<CODE, true>(rp2 + soff, g, lane, w2_lo, w2_hi, eff2);
-            sk_load_row_sb_aligned<CODE, true>(rp3 + soff, g, lane, w3_lo, w3_hi, eff3);
+            sk_load_row_sb_aligned<CODE, true>(p0, g, lane, w0_lo, w0_hi, eff0);
+            sk_load_row_sb_aligned<CODE, true>(p0 + row_bytes, g, lane, w1_lo, w1_hi, eff1);
+            sk_load_row_sb_aligned<CODE, true>(p0 + row_bytes * 2, g, lane, w2_lo, w2_hi, eff2);
+            sk_load_row_sb_aligned<CODE, true>(p0 + row_bytes * 3, g, lane, w3_lo, w3_hi, eff3);
             sk_gemv_accum_4row_p<CODE, M_EXACT, M_CAP, HI>(
                 w0_lo, w0_hi, eff0,
                 w1_lo, w1_hi, eff1,
                 w2_lo, w2_hi, eff2,
                 w3_lo, w3_hi, eff3,
                 q12, ds4, acc0, acc1, acc2, acc3,
-                s, g, l, nb, k8_stride, M, half_bias
+                s, g, l, nb, k8_stride, m_u, half_bias
             );
         }
     } else if (!al0 && !al1) {
+#pragma unroll 1
         for (int s = warp; s < n_sb; s += 4) {
-            const size_t soff = (size_t)s * sb_bytes;
+            const uint8_t* p0 = rp0 + (size_t)s * sb_bytes;
             int w0_lo, w0_hi, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi;
             float eff0, eff1, eff2, eff3;
-            sk_load_row_sb_aligned<CODE, false>(rp0 + soff, g, lane, w0_lo, w0_hi, eff0);
-            sk_load_row_sb_aligned<CODE, false>(rp1 + soff, g, lane, w1_lo, w1_hi, eff1);
-            sk_load_row_sb_aligned<CODE, false>(rp2 + soff, g, lane, w2_lo, w2_hi, eff2);
-            sk_load_row_sb_aligned<CODE, false>(rp3 + soff, g, lane, w3_lo, w3_hi, eff3);
+            sk_load_row_sb_aligned<CODE, false>(p0, g, lane, w0_lo, w0_hi, eff0);
+            sk_load_row_sb_aligned<CODE, false>(p0 + row_bytes, g, lane, w1_lo, w1_hi, eff1);
+            sk_load_row_sb_aligned<CODE, false>(p0 + row_bytes * 2, g, lane, w2_lo, w2_hi, eff2);
+            sk_load_row_sb_aligned<CODE, false>(p0 + row_bytes * 3, g, lane, w3_lo, w3_hi, eff3);
             sk_gemv_accum_4row_p<CODE, M_EXACT, M_CAP, HI>(
                 w0_lo, w0_hi, eff0,
                 w1_lo, w1_hi, eff1,
                 w2_lo, w2_hi, eff2,
                 w3_lo, w3_hi, eff3,
                 q12, ds4, acc0, acc1, acc2, acc3,
-                s, g, l, nb, k8_stride, M, half_bias
+                s, g, l, nb, k8_stride, m_u, half_bias
             );
         }
     } else {
+#pragma unroll 1
         for (int s = warp; s < n_sb; s += 4) {
-            const size_t soff = (size_t)s * sb_bytes;
+            const uint8_t* p0 = rp0 + (size_t)s * sb_bytes;
             int w0_lo, w0_hi, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi;
             float eff0, eff1, eff2, eff3;
-            sk_load_row_sb_dyn<CODE>(rp0 + soff, g, lane, al0, w0_lo, w0_hi, eff0);
-            sk_load_row_sb_dyn<CODE>(rp1 + soff, g, lane, al1, w1_lo, w1_hi, eff1);
-            sk_load_row_sb_dyn<CODE>(rp2 + soff, g, lane, al0, w2_lo, w2_hi, eff2);
-            sk_load_row_sb_dyn<CODE>(rp3 + soff, g, lane, al1, w3_lo, w3_hi, eff3);
+            sk_load_row_sb_dyn<CODE>(p0, g, lane, al0, w0_lo, w0_hi, eff0);
+            sk_load_row_sb_dyn<CODE>(p0 + row_bytes, g, lane, al1, w1_lo, w1_hi, eff1);
+            sk_load_row_sb_dyn<CODE>(p0 + row_bytes * 2, g, lane, al0, w2_lo, w2_hi, eff2);
+            sk_load_row_sb_dyn<CODE>(p0 + row_bytes * 3, g, lane, al1, w3_lo, w3_hi, eff3);
             sk_gemv_accum_4row_p<CODE, M_EXACT, M_CAP, HI>(
                 w0_lo, w0_hi, eff0,
                 w1_lo, w1_hi, eff1,
                 w2_lo, w2_hi, eff2,
                 w3_lo, w3_hi, eff3,
                 q12, ds4, acc0, acc1, acc2, acc3,
-                s, g, l, nb, k8_stride, M, half_bias
+                s, g, l, nb, k8_stride, m_u, half_bias
             );
         }
     }
@@ -905,36 +909,36 @@ __device__ __forceinline__ void sk_gemv_4row_4w_p(
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void k_gemv_s3k_p_4w_r4_dp4a(
-    const uint8_t* W, const int4* q12, const float4* ds4,
-    float* Y, int N, int K, int M, int hi
+    const uint8_t* __restrict__ W, const int4* __restrict__ q12, const float4* __restrict__ ds4,
+    float* __restrict__ Y, int N, int K, int M, int hi
 ) {
     sk_gemv_4row_4w_p<3>(W, q12, ds4, Y, N, K, M, hi);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void k_gemv_s4k_p_4w_r4_dp4a(
-    const uint8_t* W, const int4* q12, const float4* ds4,
-    float* Y, int N, int K, int M, int hi
+    const uint8_t* __restrict__ W, const int4* __restrict__ q12, const float4* __restrict__ ds4,
+    float* __restrict__ Y, int N, int K, int M, int hi
 ) {
     sk_gemv_4row_4w_p<4>(W, q12, ds4, Y, N, K, M, hi);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void k_gemv_s5k_p_4w_r4_dp4a(
-    const uint8_t* W, const int4* q12, const float4* ds4,
-    float* Y, int N, int K, int M, int hi
+    const uint8_t* __restrict__ W, const int4* __restrict__ q12, const float4* __restrict__ ds4,
+    float* __restrict__ Y, int N, int K, int M, int hi
 ) {
     sk_gemv_4row_4w_p<5>(W, q12, ds4, Y, N, K, M, hi);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void k_gemv_s6k_p_4w_r4_dp4a(
-    const uint8_t* W, const int4* q12, const float4* ds4,
-    float* Y, int N, int K, int M, int hi
+    const uint8_t* __restrict__ W, const int4* __restrict__ q12, const float4* __restrict__ ds4,
+    float* __restrict__ Y, int N, int K, int M, int hi
 ) {
     sk_gemv_4row_4w_p<6>(W, q12, ds4, Y, N, K, M, hi);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void k_gemv_s8k_p_4w_r4_dp4a(
-    const uint8_t* W, const int4* q12, const float4* ds4,
-    float* Y, int N, int K, int M, int hi
+    const uint8_t* __restrict__ W, const int4* __restrict__ q12, const float4* __restrict__ ds4,
+    float* __restrict__ Y, int N, int K, int M, int hi
 ) {
     sk_gemv_4row_4w_p<8>(W, q12, ds4, Y, N, K, M, hi);
 }

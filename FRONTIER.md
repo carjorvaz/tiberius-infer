@@ -31,7 +31,8 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `nemochonk-nano-mxfp4` | `cand-wA4-nemochonk-nano-mxfp4` | `@  f560e2e4
 │
 ~` | **59.998** | - | 49.88 | 93.07 | - | 704.0 | 723.3 | 21114 | 62.12 |
-| `nemochonk-nano-mxfp4-mtp` | `cand-wA6-nemochonk-nano-mxfp4-mtp` | `3f508357` | **64.023** | - | 59.20 | 91.40 | - | 687.8 | 712.7 | 21102 | 59.82 |
+| `nemochonk-nano-mxfp4-mtp` | `cand-wA9-nemochonk-nano-mxfp4-mtp` | `7a378b59` | **66.043** | - | 61.16 | 94.72 | - | 690.2 | 719.2 | 21102 | 59.90 |
+| `nemochonk-nano-mxfp4-mtp-nemosand` | `cand-wA9-nemochonk-nano-mxfp4-mtp-nemosand` | `7a378b59` | **66.594** | - | 62.97 | 93.58 | - | 689.7 | 717.3 | 21096 | 60.29 |
 | `nemochonk-flash-mxfp4` | `cand-wA5-nemochonk-flash-mxfp4` | `@  b67dd758
 │
 ~` | **10.209** | - | 10.82 | 11.84 | - | 123.2 | 126.1 | 21158 | 123.48 |
@@ -43,10 +44,11 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 
 | Track | Quant | c=1 | KLD | PPL Delta | Cos | Quality | Eff Quality | IQ x c=1 | Pareto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `nemochonk-nano-mxfp4-mtp` | `MXFP4` | 59.20 | 0.0043 | -0.17% | 0.9989 | 73.5 | 72.9 | 43.14 | FRONTIER |
+| `nemochonk-nano-mxfp4-mtp-nemosand` | `MXFP4` | 62.97 | 0.0043 | -0.17% | 0.9989 | 73.5 | 72.9 | 45.89 | FRONTIER |
 | `dsv41-1214-iq2xxs-off` | `IQ2_XXS` | 31.07 | - | - | - | 73.5 | 73.5 | 22.84 | FRONTIER |
 | `dsv41-1214-ud-iq3xxs-off` | `UD-IQ3_XXS` | 8.07 | - | - | - | 76.5 | 76.5 | 6.17 | FRONTIER |
 | `glm53-exlr8-up1` | `EXLR8-UP1` | 0.70 | - | - | - | 77.0 | 77.0 | 0.54 | FRONTIER |
+| `nemochonk-nano-mxfp4-mtp` | `MXFP4` | 61.16 | 0.0043 | -0.17% | 0.9989 | 73.5 | 72.9 | 44.57 | dominated |
 | `nemochonk-nano-mxfp4` | `MXFP4` | 49.88 | 0.0043 | -0.17% | 0.9989 | 73.5 | 72.9 | 36.35 | dominated |
 | `dsv41-iq2xxs` | `IQ2_XXS` | 42.02 | - | - | - | 72.0 | 72.0 | 30.25 | dominated |
 | `hy4-sq96-dfly2` | `SQ-96` | 36.49 | - | - | - | 66.5 | 66.5 | 24.27 | dominated |
@@ -205,6 +207,7 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | 6 | 2026-12-24 | `rej-wA81-ista-dsv41-1214-off-t12` | `81485697` | `rejected` | 29.593 | -2.762 | 24.96 | 32.34 | - | 721.6 | 760.6 | PASS | Wave A8.1 Stage 3 Official ISTA DSv4.1-1214 + --dsv41-engram Engram-Q8_0.gguf on native nixos-26.11 (LLVM 23.1.6 + CUDA 13.5, numactl --membind=0, reserve=3072, 2-phase vcache warmup=64 + touch_scan, split /metrics pf_trunk=53.94s dc_trunk=27.08s; 3-way toolchain A/B: 26.11 29.164 beat 26.05 28.718 by +1.55% score / +3.5% c1): score=29.593 (c1=24.96 [26.20 cool, rep0=27.73], sust=30.91, c4=32.34, 4K=721.6, 32K=760.6, VRAM=21488 MiB, SysRAM=127.95 GiB, zone_b=0.0, Optane=72C 5/5 ok, 6/6 gates PASS). Honestly rejected vs AtomicChat base-d9b 32.355. Also verified live v2-3mode uncentered PC32 decensor basis (22L, 1.29 MiB, 0.00 ms/tok) & drop-in freeweights controlvector GGUF (direction.8..=32, SMOKE_PASS). |
 | 7 | 2026-12-24 | `rej-wA81-ista-dsv41-1214-c1e-off` | `81485697` | `rejected` | 26.756 | -5.599 | 23.95 | 24.80 | - | 716.2 | 752.0 | PASS | Wave A8.1 bare-metal C1E-only disable challenge (cpu{1..11}/cpuidle/state2/disable=1, interleaved between Ctl A 29.052 & Ctl B 29.593 on Official ISTA 1214 26.11, zb=0.0): DECISIVELY REJECTED score=26.756 (-8.7% vs Ctl mean 29.323), c1=23.95, c4=24.80, hotter Optane 74->75C & DIMM 75C. Restored state2/disable=0 immediately. |
 | 8 | 2026-12-24 | `rej-wA81-ac-dsv41-1214-off-t12` | `81485697` | `rejected` | 28.203 | -4.152 | 23.49 | 30.08 | - | 726.0 | 760.8 | PASS | Wave A8.1 Stage 3 AtomicChat DSv4.1-1214 apples-to-apples native nixos-26.11 run (numactl --membind=0, reserve=3072, pf_trunk=54.37s, dc_trunk=27.92s, promotes=17825): score=28.203 (c1=23.49, sust=30.67, c4=30.08, 4K=726.0, 32K=760.8, VRAM=21490 MiB, SysRAM=127.85 GiB, zone_b=0.0, Optane=73C 5/5 ok, 6/6 gates PASS). Honestly rejected vs base-d9b 32.355 (pre-warmed Optane 73C thermal pacing). |
+| 9 | 2026-12-24 | `rej-wA9-ista-dsv41-1214-off-t12` | `7a378b59` | `rejected` | 29.437 | -2.918 | 25.77 | 30.75 | - | 710.0 | 755.4 | PASS | Wave A9 Stage 3 Official ISTA DSv4.1-1214 IQ2_XXS native nixos-26.11 cool-start 0-spill CUDA 13.5 run (253/253 dsv41_sm75 0 spills, 1110/1110 workspace 0 spills, 0/0 compute-sanitizer, 106/106 ZMM_RSP=0, SteerMoE 60 KiB VRAM verified, 10/10 live 1 GiB HugeTLB slabs verified, t12, reserve=3072, numactl --membind=0): score=29.437 (c1=25.77, sust=31.32, c4=30.75, 4K=710.0, 32K=755.4, ttft=543ms, VRAM=21490 MiB, SysRAM=126.39 GiB, zone_b=0.0, Optane=69C 5/5 ok, 6/6 gates PASS). Honestly rejected vs base-d9b 32.355 / Wave A7 29.858 to preserve strict monotonic non-regression. |
 
 ### `dsv41-1214-iq2xxs-hybrid` — DeepSeek-V4.1-Flash-1214 IQ2_XXS + DSpark-MRE-IQ2_XXS (H1 hybrid)
 
@@ -282,6 +285,13 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | 13 | 2026-12-22 | `rej-wA6-nemochonk-nano-mxfp4-mtp-sl32k-w3` | `3f508357` | `rejected` | 63.395 | +0.595 | 59.62 | 88.70 | - | 681.4 | 713.5 | PASS | Wave A6 Nano-95B ablation (--draft-shortlist /optane-pool/tekken-shortlist-32k.txt [99.626% held-out cov] + default TI_NEMOCHONK_MTP_VRAM_WEIGHT=3.0): REJECTED vs w=1.0 (64.023). Although c1=59.62 (+6.84%, peak 72.99) and sustained_c1=57.56 with d_ms=2.0ms, pinning 229 extra blk.40 slots trimmed trunk c4 91.40 -> 88.70 (score=63.395 < 64.023); VRAM=21094 MiB, SysRAM=59.46 GiB, zone_b=0.0, Optane=74C (5/5 ok), 8/8 HTTP gates PASS. |
 | 14 | 2026-12-22 | `cand-wA6-nemochonk-nano-mxfp4-mtp` | `3f508357` | `accepted` | 64.023 | +1.223 | 59.20 | 91.40 | - | 687.8 | 712.7 | PASS | Wave A6 verified NemoChonk-Nano-95B-A7B MXFP4 + MTP-3 (--draft-shortlist /optane-pool/tekken-shortlist-32k.txt [14.6M-tok clean corpus, 99.626% held-out cov, 0 eval leakage] + TI_NEMOCHONK_MTP_VRAM_WEIGHT=1.0; configs/nemochonk-nano-mxfp4-mtp.json): NEW #1 OVERALL ALL-TIME RECORD score=64.023 (+1.95% vs W-A4 62.800; interleaved A/B vs ctl-a 62.105 / ctl-b 61.493: +6.08% c1, ctl_drift=0.09%, regressions=[]): c1=59.20 (peak 73.81), sustained_c1=56.63, c4=91.40, prefill_4096=687.8, prefill_32000=712.7, d_ms 5.2 -> 2.1ms (2.48x faster draft), v_ms=34.1ms, mtp_acc=45.59%, VRAM=21102 MiB, SysRAM=59.82 GiB, zone_b=0.0, Optane=73C (5/5 ok), 8/8 HTTP gates PASS, 77/77 128-seed DST, 23/23 Miri 0 UB. |
 | 15 | 2026-12-23 | `rej-wA8-nemochonk-nano-mxfp4-mtp` | `a2743680` | `rejected` | 62.937 | -1.086 | 58.27 | 89.17 | - | 693.4 | 716.7 | PASS | Wave A8 Stage 3 NemoChonk-Nano-95B-A7B MXFP4 + MTP-3 0-overhead check (proj=0, k_ortho_proj_f32 wired, 120/120 0-spill sm_75, 79/79 128-seed DST, 24/24 Miri 0 UB): score=62.937 (vs A6 #1 64.023), c1=58.27, sust=58.37 (+3.1%), c4=89.17, 4K=693.4, 32K=716.7, mtp_acc=46.94%, VRAM=21100 MiB, SysRAM=57.71 GiB, Optane=73C (5/5 ok), 8/8 HTTP gates PASS; HONESTLY REJECTED vs A6 64.023 and zb=0.001 GiB (strict 0.0 cap preserved). |
+| 16 | 2026-12-24 | `cand-wA9-nemochonk-nano-mxfp4-mtp` | `7a378b59` | `accepted` | 66.043 | +2.020 | 61.16 | 94.72 | - | 690.2 | 719.2 | PASS | Wave A9 Stage 3 NemoChonk-Nano-95B-A7B MXFP4 + MTP-3 (CompactWithZ 4 MiB -> 2.1 KiB MTP-3 verify D2H + native nixos-26.11 LLVM 23.1.6 + CUDA 13.5 123/123 0-spill after dense_gemv.cuh LICM fix, 0/0 compute-sanitizer, 84/84 128-seed DST, 27/27 Miri 0 UB, numactl --membind=0): NEW #1 ACCEPTED RECORD score=66.043 (+3.06% vs W-A6 64.023; interleaved A/B vs 26.11 A8.1 Ctl A=64.897 / Ctl B=64.234: Cand=65.980 +2.19%, c4=94.56 +3.59%, zb=0.0): c1=61.16, sust=61.16, c4=94.72, 4K=690.2, 32K=719.2, ttft=180.6ms, acc=46.71%, VRAM=21102 MiB, SysRAM=59.90 GiB, zone_b=0.0, Optane=71C (5/5 ok), 8/8 HTTP gates PASS. |
+
+### `nemochonk-nano-mxfp4-mtp-nemosand` — NemoChonk-Nano-95B-A7B MXFP4 (MTP-3 + NemoSand 196.6B Engram)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-24 | `cand-wA9-nemochonk-nano-mxfp4-mtp-nemosand` | `7a378b59` | `accepted` | 66.594 | base | 62.97 | 93.58 | - | 689.7 | 717.3 | PASS | Wave A9 Stage 3 NemoSand live 196.6B DSv4.1 FSDAX Engram -> NemoChonk-Nano-95B Layer-1 M4-Sparse graft (configs/nemochonk-nano-mxfp4-mtp-nemosand.json, alpha=0.80, tau=0.05, 2x lossless pruned Q8_0 W_kv 38.25 MiB, total engram_vram=44.29 MiB, 100 B SMEM k_nc_engram_gate_inject_f32, 0/0 compute-sanitizer, bit_exact alpha=0.0 MAX_DELTA_LOGIT=0.00000000 over 25.17M logits, 8/8 composable aliases w/ Heretic-r3 LoRA + Decensor v2-3mode + MTP-3, radix_kv_isolation_exact=true): ACCEPTED #1 score=66.594, c1=62.97, sust=57.82, c4=93.58, 4K=689.7, 32K=717.3, ttft=183.3ms, engram_s=4.54s, acc=45.39%, VRAM=21096 MiB, SysRAM=60.29 GiB, zone_b=0.0, Optane=69C (5/5 ok), 8/8 HTTP gates + 4K/32K 3/3 needles PASS. |
 
 ### `nemochonk-flash-mxfp4` — NemoChonk-Flash-422B-A24B MXFP4 (draft=off)
 

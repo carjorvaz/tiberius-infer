@@ -6,9 +6,14 @@ use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::{CudaBuffer, CudaContext, CudaStream, DeviceOrthoProjLayer, OrthoProjPtx};
+use ti_engram::graft::{
+    NemoSandAdapterWeights, DS41_ENGRAM_Q8_0_BLOCK_BYTES, DS41_ENGRAM_Q8_0_BLOCK_SIZE,
+    DS41_ENGRAM_ROW_DIM,
+};
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::LoraAdapter;
 use ti_format::ortho_proj::{OrthoProjBasis, OrthoProjMode};
+use ti_format::router_steer::{RouterSteerBias, RouterSteerSpace};
 use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::vcache_policy::PromoteCmd;
 
@@ -20,7 +25,9 @@ use crate::forward_cpu::{
     parse_nemochonk_lora_target, CpuFfnWeights, CpuLoraPair, CpuMixerWeights, LatentMoeCpuWeights,
     NemoChonkCpuModel, NemoChonkLoraTarget, RawWeightMatrix, RoutedExpertsStorage,
 };
-use crate::ptx::{NemoChonkPtx, NC_LORA_MAX_RANK, NEMOCHONK_L2_W_TILE_MAX_ELEMS};
+use crate::ptx::{
+    NemoChonkPtx, NC_BLOCK_Q8_1_BYTES, NC_LORA_MAX_RANK, NEMOCHONK_L2_W_TILE_MAX_ELEMS,
+};
 use crate::quants::{
     dequantize_row_any, quantize_bf16_matrix_to_q8_0_parallel, quantize_matrix_to_q4_k_parallel,
 };
@@ -1008,6 +1015,8 @@ pub struct GpuLatentMoeWeights {
     pub ffn_up_shexp: GpuMatrix,
     pub ffn_down_shexp: GpuMatrix,
     pub ffn_down_shexp_lora: Option<GpuLoraPair>,
+    pub router_steer_bias: Option<CudaBuffer>,
+    pub router_steer_logit_space: bool,
 }
 
 pub enum GpuFfnWeights {
@@ -1496,6 +1505,126 @@ fn unrepack_mxfp4_soa16_to_raw(
     Ok(())
 }
 
+pub struct GpuEngramGraft {
+    pub w_kv: GpuMatrix,
+    pub w_gate: CudaBuffer,
+    pub d_smask: CudaBuffer,
+    pub d_rows: CudaBuffer,
+    pub d_keep: CudaBuffer,
+    pub d_alphas: CudaBuffer,
+    pub d_kv_fallback: Option<CudaBuffer>,
+    pub d_x_q8_fallback: Option<CudaBuffer>,
+    pub shared_key: bool,
+    pub kv_rows: usize,
+    pub row_dim: usize,
+    pub hidden_dim: usize,
+    pub n_streams: usize,
+    pub max_batch: usize,
+    pub tau: f32,
+    pub smooth_temp: f32,
+    pub adapter_hash: u64,
+    pub vram_bytes: usize,
+}
+
+pub fn estimate_engram_vram_bytes(cfg: &NemoChonkConfig, max_batch: usize) -> usize {
+    let d = cfg.n_embd;
+    let s_cnt = cfg.wide_stream_count.max(1);
+    let row_dim = DS41_ENGRAM_ROW_DIM;
+    let kv_rows = 2usize.saturating_mul(d);
+    let q8_bytes = kv_rows
+        .saturating_mul(row_dim / DS41_ENGRAM_Q8_0_BLOCK_SIZE)
+        .saturating_mul(DS41_ENGRAM_Q8_0_BLOCK_BYTES);
+    let gate_bytes = s_cnt.saturating_mul(d).saturating_mul(4);
+    let rows_bytes = max_batch.saturating_mul(row_dim).saturating_mul(4);
+    let aux_bytes = max_batch.saturating_mul(8).saturating_add(s_cnt.saturating_mul(4));
+    let raw = q8_bytes
+        .saturating_add(gate_bytes)
+        .saturating_add(rows_bytes)
+        .saturating_add(aux_bytes);
+    let align_2m = 2 * 1024 * 1024;
+    raw.saturating_add(align_2m - 1) / align_2m * align_2m + align_2m
+}
+
+impl GpuEngramGraft {
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload(
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        adapter: &NemoSandAdapterWeights,
+        smask: &[f32],
+        max_batch: usize,
+        sc_max_ff: usize,
+        sc_max_q8_cols: usize,
+        tau: f32,
+        smooth_temp: f32,
+        vram_used: &mut usize,
+        vram_cap_bytes: usize,
+    ) -> Result<Self, String> {
+        adapter.validate_smask(smask)?;
+        if max_batch == 0 {
+            return Err("GpuEngramGraft::upload max_batch must be > 0".to_string());
+        }
+        let vram_before = *vram_used;
+        let w_kv_buf = alloc_tracked(ctx, adapter.w_kv_q8_0.len(), vram_used, vram_cap_bytes)?;
+        w_kv_buf.upload_at_async(0, &adapter.w_kv_q8_0, stream)?;
+        let w_kv = GpuMatrix {
+            ty: GgmlType::Q8_0,
+            rows: adapter.kv_rows,
+            cols: adapter.row_dim,
+            buf: w_kv_buf,
+        };
+        let w_gate = upload_f32_vec(ctx, stream, &adapter.w_gate_f32, vram_used, vram_cap_bytes)?;
+        let d_smask = upload_f32_vec(ctx, stream, smask, vram_used, vram_cap_bytes)?;
+        let rows_bytes = max_batch
+            .checked_mul(adapter.row_dim)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "GpuEngramGraft d_rows size overflow".to_string())?;
+        let d_rows = alloc_tracked(ctx, rows_bytes, vram_used, vram_cap_bytes)?;
+        let d_keep = alloc_tracked(ctx, max_batch * 4, vram_used, vram_cap_bytes)?;
+        let d_alphas = alloc_tracked(ctx, max_batch * 4, vram_used, vram_cap_bytes)?;
+        let d_kv_fallback = if sc_max_ff < adapter.kv_rows {
+            let b = max_batch
+                .checked_mul(adapter.kv_rows)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| "GpuEngramGraft d_kv_fallback size overflow".to_string())?;
+            Some(alloc_tracked(ctx, b, vram_used, vram_cap_bytes)?)
+        } else {
+            None
+        };
+        let d_x_q8_fallback = if sc_max_q8_cols < adapter.row_dim {
+            let b = max_batch
+                .checked_mul(adapter.row_dim.div_ceil(32))
+                .and_then(|v| v.checked_mul(NC_BLOCK_Q8_1_BYTES))
+                .ok_or_else(|| "GpuEngramGraft d_x_q8_fallback size overflow".to_string())?;
+            Some(alloc_tracked(ctx, b, vram_used, vram_cap_bytes)?)
+        } else {
+            None
+        };
+        stream.synchronize()?;
+        let vram_bytes = vram_used.saturating_sub(vram_before);
+        Ok(Self {
+            w_kv,
+            w_gate,
+            d_smask,
+            d_rows,
+            d_keep,
+            d_alphas,
+            d_kv_fallback,
+            d_x_q8_fallback,
+            shared_key: adapter.shared_key,
+            kv_rows: adapter.kv_rows,
+            row_dim: adapter.row_dim,
+            hidden_dim: adapter.hidden_dim,
+            n_streams: adapter.n_streams,
+            max_batch,
+            tau,
+            smooth_temp,
+            adapter_hash: adapter.adapter_hash_u64,
+            vram_bytes,
+        })
+    }
+}
+
 pub struct GpuModelWeights {
     pub cfg: NemoChonkConfig,
     pub output: GpuMatrix,
@@ -1515,6 +1644,11 @@ pub struct GpuModelWeights {
     pub ortho_proj_hash: u64,
     pub ortho_proj_active_layers: usize,
     pub ortho_proj_vram_bytes: usize,
+    pub router_steer_space: RouterSteerSpace,
+    pub router_steer_hash: u64,
+    pub router_steer_active_layers: usize,
+    pub router_steer_vram_bytes: usize,
+    pub engram_graft: Option<GpuEngramGraft>,
 }
 
 impl GpuModelWeights {
@@ -1728,6 +1862,144 @@ impl GpuModelWeights {
         self.ortho_proj_active_layers = 0;
         self.ortho_proj_hash = 0;
         self.ortho_proj_mode = OrthoProjMode::HalfSpace;
+    }
+
+    pub fn attach_router_steer(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        bias: &RouterSteerBias,
+        vram_cap_bytes: usize,
+    ) -> Result<(), String> {
+        let arch = bias.architecture.trim();
+        if !arch.is_empty() && !arch.eq_ignore_ascii_case("nemochonk") {
+            return Err(format!(
+                "GpuModelWeights::attach_router_steer architecture mismatch: expected 'nemochonk', got '{arch}'"
+            ));
+        }
+        let n_layers = self.layers.len();
+        let n_exp = self.cfg.n_expert;
+        if bias.n_experts != n_exp {
+            return Err(format!(
+                "GpuModelWeights::attach_router_steer n_experts {} != model n_expert {n_exp}",
+                bias.n_experts
+            ));
+        }
+        if bias.n_layers > n_layers {
+            return Err(format!(
+                "GpuModelWeights::attach_router_steer n_layers {} > model layers {n_layers}",
+                bias.n_layers
+            ));
+        }
+        let base_vram = self
+            .vram_weight_bytes
+            .saturating_sub(self.router_steer_vram_bytes);
+        let mut staged: Vec<Option<CudaBuffer>> = (0..n_layers).map(|_| None).collect();
+        let mut added_bytes = 0usize;
+        let mut active_count = 0usize;
+        for il in 0..bias.n_layers {
+            if !matches!(self.layers[il].ffn, GpuFfnWeights::LatentMoE(_)) {
+                continue;
+            }
+            if !bias.has_nonzero_layer(il) {
+                continue;
+            }
+            if let Some(row) = bias.layer_bias(il) {
+                let bytes = n_exp.saturating_mul(4);
+                let mut vram_u = base_vram.saturating_add(added_bytes);
+                let buf = upload_f32_vec(ctx, stream, row, &mut vram_u, vram_cap_bytes)?;
+                added_bytes = added_bytes.saturating_add(bytes);
+                staged[il] = Some(buf);
+                active_count += 1;
+            }
+        }
+        if active_count == 0 {
+            return Err(
+                "GpuModelWeights::attach_router_steer bias has 0 non-zero MoE layers".to_string(),
+            );
+        }
+        stream.synchronize()?;
+        let logit_space = bias.space.is_logit_space();
+        for (il, lyr) in self.layers.iter_mut().enumerate() {
+            if let GpuFfnWeights::LatentMoE(ref mut moe) = lyr.ffn {
+                moe.router_steer_bias = staged[il].take();
+                moe.router_steer_logit_space = logit_space;
+            }
+        }
+        self.router_steer_space = bias.space;
+        self.router_steer_hash = bias.steer_hash_u64();
+        self.router_steer_active_layers = active_count;
+        self.vram_weight_bytes = base_vram.saturating_add(added_bytes);
+        self.router_steer_vram_bytes = added_bytes;
+        Ok(())
+    }
+
+    pub fn clear_router_steer(&mut self) {
+        for lyr in &mut self.layers {
+            if let GpuFfnWeights::LatentMoE(ref mut moe) = lyr.ffn {
+                moe.router_steer_bias = None;
+                moe.router_steer_logit_space = false;
+            }
+        }
+        self.vram_weight_bytes = self
+            .vram_weight_bytes
+            .saturating_sub(self.router_steer_vram_bytes);
+        self.router_steer_vram_bytes = 0;
+        self.router_steer_active_layers = 0;
+        self.router_steer_hash = 0;
+        self.router_steer_space = RouterSteerSpace::Selection;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_engram_graft(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        adapter: &NemoSandAdapterWeights,
+        smask: &[f32],
+        max_batch: usize,
+        sc_max_ff: usize,
+        sc_max_q8_cols: usize,
+        tau: f32,
+        smooth_temp: f32,
+        vram_cap_bytes: usize,
+    ) -> Result<usize, String> {
+        if adapter.hidden_dim != self.cfg.n_embd
+            || adapter.n_streams != self.cfg.wide_stream_count
+        {
+            return Err(format!(
+                "GpuModelWeights::attach_engram_graft adapter dims ({}, {}) != model ({}, {})",
+                adapter.hidden_dim,
+                adapter.n_streams,
+                self.cfg.n_embd,
+                self.cfg.wide_stream_count
+            ));
+        }
+        let prev_b = self.engram_graft.as_ref().map_or(0, |g| g.vram_bytes);
+        let mut vram_u = self.vram_weight_bytes.saturating_sub(prev_b);
+        let graft = GpuEngramGraft::upload(
+            ctx,
+            stream,
+            adapter,
+            smask,
+            max_batch,
+            sc_max_ff,
+            sc_max_q8_cols,
+            tau,
+            smooth_temp,
+            &mut vram_u,
+            vram_cap_bytes,
+        )?;
+        let bytes = graft.vram_bytes;
+        self.engram_graft = Some(graft);
+        self.vram_weight_bytes = vram_u;
+        Ok(bytes)
+    }
+
+    pub fn clear_engram_graft(&mut self) {
+        if let Some(g) = self.engram_graft.take() {
+            self.vram_weight_bytes = self.vram_weight_bytes.saturating_sub(g.vram_bytes);
+        }
     }
 }
 
@@ -2005,6 +2277,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
     trunk_quant: NemoChonkTrunkQuant,
     trunk_q4k_head: bool,
     dax_cfg: DaxThrottleConfig,
+    hugetlb_1g: bool,
     pool: Option<&PinnedWorkerPool>,
 ) -> Result<
     (
@@ -2120,11 +2393,12 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
     }
 
     let mut arena = if arena_need_bytes > 0 {
-        Some(NemochonkCpuArena::new_indexed(
+        Some(NemochonkCpuArena::new_indexed_with_hugetlb(
             arena_need_bytes.saturating_add(4096),
             cfg.block_count(),
             cfg.n_expert,
             strict_node0,
+            hugetlb_1g,
         )?)
     } else {
         None
@@ -2305,6 +2579,8 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                 ffn_up_shexp: upload_gguf_matrix(ctx, stream, m, ffn_up_shexp, d, fe, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
                 ffn_down_shexp: upload_gguf_matrix(ctx, stream, m, ffn_down_shexp, fe, d, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
                 ffn_down_shexp_lora: None,
+                router_steer_bias: None,
+                router_steer_logit_space: false,
             })
         };
 
@@ -2465,6 +2741,11 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
         ortho_proj_hash: 0,
         ortho_proj_active_layers: 0,
         ortho_proj_vram_bytes: 0,
+        router_steer_space: RouterSteerSpace::Selection,
+        router_steer_hash: 0,
+        router_steer_active_layers: 0,
+        router_steer_vram_bytes: 0,
+        engram_graft: None,
     };
 
     Ok((weights, token_embd, arena, dax_store))
@@ -2548,6 +2829,8 @@ fn upload_moe_from_cpu(
         ffn_up_shexp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_up_shexp, vram_used, vram_cap)?,
         ffn_down_shexp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_down_shexp, vram_used, vram_cap)?,
         ffn_down_shexp_lora: upload_opt_lora_from_cpu(ctx, stream, ffn_down_shexp_lora, vram_used, vram_cap)?,
+        router_steer_bias: None,
+        router_steer_logit_space: false,
     })
 }
 
@@ -2882,6 +3165,11 @@ pub fn upload_gpu_from_cpu_model(
         ortho_proj_hash: 0,
         ortho_proj_active_layers: 0,
         ortho_proj_vram_bytes: 0,
+        router_steer_space: RouterSteerSpace::Selection,
+        router_steer_hash: 0,
+        router_steer_active_layers: 0,
+        router_steer_vram_bytes: 0,
+        engram_graft: None,
     };
 
     Ok((weights, cpu_model.token_embd.clone(), arena))

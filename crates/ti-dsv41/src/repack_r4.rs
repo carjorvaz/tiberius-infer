@@ -296,6 +296,13 @@ pub const DEFAULT_DAX_R4_COLD_STEP_CAP: u32 = 1;
 
 pub const LARGE_ARENA_SLAB_THRESHOLD: usize = 32usize << 30;
 
+pub const HUGE_PAGE_1GIB: usize = 1024 * 1024 * 1024;
+
+#[inline]
+pub const fn should_try_hugetlb_1g_slab(cap: usize, enabled: bool) -> bool {
+    enabled && cap == HUGE_PAGE_1GIB
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct R4CacheConfig {
     pub max_bytes: usize,
@@ -1853,6 +1860,8 @@ mod os_slab {
     const PROT_WRITE: i32 = 2;
     const MAP_PRIVATE: i32 = 0x02;
     const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_HUGETLB: i32 = 0x40000;
+    const MAP_HUGE_1GB: i32 = 30 << 26;
     const MADV_HUGEPAGE: i32 = 14;
     pub const THP_SIZE: usize = 2 * 1024 * 1024;
 
@@ -1869,6 +1878,18 @@ mod os_slab {
         fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
     }
 
+    fn node0_has_free_hugetlb_1g(policy: super::NumaNode0Policy) -> bool {
+        if !super::numa_zone_a_available_with_policy(policy) {
+            return true;
+        }
+        std::fs::read_to_string(
+            "/sys/devices/system/node/node0/hugepages/hugepages-1048576kB/free_hugepages",
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|n| n >= 1)
+    }
+
     pub struct Slab {
         raw_ptr: *mut c_void,
         raw_len: usize,
@@ -1876,6 +1897,7 @@ mod os_slab {
         pub cap: usize,
         pub used: usize,
         pub numa_outcome: super::NumaBindOutcome,
+        pub is_hugetlb_1g: bool,
     }
 
     // SAFETY: Slab exclusively owns its anonymous mmap region until Drop.
@@ -1887,8 +1909,49 @@ mod os_slab {
             max_slab_budget: usize,
             arena_max_bytes: usize,
             numa_node0: super::NumaNode0Policy,
+            hugetlb_1g: bool,
         ) -> Self {
             let cap = super::choose_thp_slab_cap(min_bytes, max_slab_budget, arena_max_bytes);
+            let map_failed = (!0usize) as *mut c_void;
+            if cfg!(target_arch = "x86_64")
+                && super::should_try_hugetlb_1g_slab(cap, hugetlb_1g)
+                && node0_has_free_hugetlb_1g(numa_node0)
+            {
+                // SAFETY: anonymous private 1GiB HugeTLB mmap with kernel-chosen address and exact 1GiB length.
+                let huge_ptr = unsafe {
+                    mmap(
+                        core::ptr::null_mut(),
+                        cap,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB,
+                        -1,
+                        0,
+                    )
+                };
+                if !huge_ptr.is_null() && huge_ptr != map_failed {
+                    let base = huge_ptr as *mut u8;
+                    let numa_outcome =
+                        super::mbind_prefer_node0_outcome_with_policy(base, cap, numa_node0);
+                    let strict_bind_failed = numa_node0 == super::NumaNode0Policy::Bind
+                        && super::numa_zone_a_available_with_policy(numa_node0)
+                        && numa_outcome != super::NumaBindOutcome::BindOk;
+                    if !strict_bind_failed {
+                        return Self {
+                            raw_ptr: huge_ptr,
+                            raw_len: cap,
+                            base,
+                            cap,
+                            used: 0,
+                            numa_outcome,
+                            is_hugetlb_1g: true,
+                        };
+                    }
+                    // SAFETY: huge_ptr was returned by mmap with exact 1GiB cap and is unmapped before fallback.
+                    unsafe {
+                        let _ = munmap(huge_ptr, cap);
+                    }
+                }
+            }
             let raw_len = cap + THP_SIZE;
             // SAFETY: anonymous private mmap with kernel-chosen address and non-zero length.
             let raw_ptr = unsafe {
@@ -1901,7 +1964,6 @@ mod os_slab {
                     0,
                 )
             };
-            let map_failed = (!0usize) as *mut c_void;
             assert!(
                 !raw_ptr.is_null() && raw_ptr != map_failed,
                 "ThpArena mmap failed for {raw_len} bytes"
@@ -1916,10 +1978,14 @@ mod os_slab {
                 cap,
                 used: 0,
                 numa_outcome,
+                is_hugetlb_1g: false,
             }
         }
 
         pub fn advise_hugepage(&self) {
+            if self.is_hugetlb_1g {
+                return;
+            }
             // SAFETY: self.base..self.base+self.cap lies within the live anonymous mmap region.
             unsafe {
                 let _ = madvise(self.base as *mut c_void, self.cap, MADV_HUGEPAGE);
@@ -1950,6 +2016,7 @@ mod os_slab {
         pub cap: usize,
         pub used: usize,
         pub numa_outcome: super::NumaBindOutcome,
+        pub is_hugetlb_1g: bool,
     }
 
     // SAFETY: Slab exclusively owns its heap allocation until Drop.
@@ -1961,6 +2028,7 @@ mod os_slab {
             max_slab_budget: usize,
             _arena_max_bytes: usize,
             _numa_node0: super::NumaNode0Policy,
+            _hugetlb_1g: bool,
         ) -> Self {
             let max_cap = align_up(max_slab_budget.min(MAX_SLAB_BYTES).max(min_bytes), 64);
             let target = (min_bytes.saturating_mul(4))
@@ -1979,6 +2047,7 @@ mod os_slab {
                 cap,
                 used: 0,
                 numa_outcome: super::NumaBindOutcome::Unbound,
+                is_hugetlb_1g: false,
             }
         }
 
@@ -2000,8 +2069,11 @@ pub struct ThpArena {
     allocated_bytes: AtomicUsize,
     max_bytes: AtomicUsize,
     numa_node0: NumaNode0Policy,
+    hugetlb_1g: bool,
     numa_bind_ok_slabs: AtomicUsize,
     numa_fallback_slabs: AtomicUsize,
+    hugetlb_1g_slabs: AtomicUsize,
+    thp_2m_slabs: AtomicUsize,
 }
 
 // SAFETY: ThpArena synchronizes slab ownership behind Mutex and atomics.
@@ -2011,24 +2083,33 @@ unsafe impl Sync for ThpArena {}
 
 impl ThpArena {
     pub fn new() -> Self {
-        Self::with_max_bytes_and_numa(
-            usize::MAX,
-            Dsv41RuntimeConfig::from_env_or_default().numa_node0,
-        )
+        let rt = Dsv41RuntimeConfig::from_env_or_default();
+        Self::with_max_bytes_numa_hugetlb(usize::MAX, rt.numa_node0, rt.hugetlb_1g)
     }
 
     pub fn with_max_bytes(max_bytes: usize) -> Self {
-        Self::with_max_bytes_and_numa(max_bytes, NumaNode0Policy::Bind)
+        Self::with_max_bytes_numa_hugetlb(max_bytes, NumaNode0Policy::Bind, false)
     }
 
     pub fn with_max_bytes_and_numa(max_bytes: usize, numa_node0: NumaNode0Policy) -> Self {
+        Self::with_max_bytes_numa_hugetlb(max_bytes, numa_node0, false)
+    }
+
+    pub fn with_max_bytes_numa_hugetlb(
+        max_bytes: usize,
+        numa_node0: NumaNode0Policy,
+        hugetlb_1g: bool,
+    ) -> Self {
         Self {
             slabs: Mutex::new(Vec::new()),
             allocated_bytes: AtomicUsize::new(0),
             max_bytes: AtomicUsize::new(max_bytes),
             numa_node0,
+            hugetlb_1g,
             numa_bind_ok_slabs: AtomicUsize::new(0),
             numa_fallback_slabs: AtomicUsize::new(0),
+            hugetlb_1g_slabs: AtomicUsize::new(0),
+            thp_2m_slabs: AtomicUsize::new(0),
         }
     }
 
@@ -2055,7 +2136,8 @@ impl ThpArena {
             last.advise_hugepage();
         }
         let remaining = max_b - used_total;
-        let mut slab = os_slab::Slab::new_bounded(req, remaining, max_b, self.numa_node0);
+        let mut slab =
+            os_slab::Slab::new_bounded(req, remaining, max_b, self.numa_node0, self.hugetlb_1g);
         match slab.numa_outcome {
             NumaBindOutcome::BindOk => {
                 self.numa_bind_ok_slabs.fetch_add(1, Ordering::Relaxed);
@@ -2065,11 +2147,50 @@ impl ThpArena {
             }
             NumaBindOutcome::Unbound => {}
         }
+        if slab.is_hugetlb_1g {
+            self.hugetlb_1g_slabs.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.thp_2m_slabs.fetch_add(1, Ordering::Relaxed);
+        }
         let ptr = slab.base;
         slab.used = req;
         slabs.push(slab);
         self.allocated_bytes.store(used_total + req, Ordering::Relaxed);
         Some(ptr)
+    }
+
+    #[inline]
+    pub fn hugetlb_1g_enabled(&self) -> bool {
+        self.hugetlb_1g
+    }
+
+    #[inline]
+    pub fn hugetlb_1g_slabs(&self) -> usize {
+        self.hugetlb_1g_slabs.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn thp_2m_slabs(&self) -> usize {
+        self.thp_2m_slabs.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn hugepage_slab_stats(&self) -> (usize, usize) {
+        (self.hugetlb_1g_slabs(), self.thp_2m_slabs())
+    }
+
+    pub fn hugepage_slab_bytes(&self) -> (usize, usize) {
+        let slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h1g = 0usize;
+        let mut thp = 0usize;
+        for slab in slabs.iter() {
+            if slab.is_hugetlb_1g {
+                h1g = h1g.saturating_add(slab.cap);
+            } else {
+                thp = thp.saturating_add(slab.cap);
+            }
+        }
+        (h1g, thp)
     }
 
     #[inline]
@@ -3237,8 +3358,9 @@ impl Drop for R4ExpertCache {
             let cap_mib = (self.arena.max_bytes() as f64) / (1024.0 * 1024.0);
             let evicts = self.table.evictions.load(Ordering::Relaxed);
             let (numa_ok, numa_fb) = self.arena.numa_bind_stats();
+            let (h1g_slabs, thp_slabs) = self.arena.hugepage_slab_stats();
             eprintln!(
-                "[r4] repacked={} arena={used_mib:.1}/{cap_mib:.0} MiB (dax={} min_hits={} max_nt={} async={} iq1m_nolut={}/{}/{} cold_win={} step_cap={} numa0={} bind_ok={numa_ok} bind_fb={numa_fb}) | hits={hits} ({pct:.1}%) cold_raw={cold} cold_bypass={bypass} budget_raw={bud} evicts={evicts}",
+                "[r4] repacked={} arena={used_mib:.1}/{cap_mib:.0} MiB (dax={} min_hits={} max_nt={} async={} iq1m_nolut={}/{}/{} cold_win={} step_cap={} numa0={} bind_ok={numa_ok} bind_fb={numa_fb} hugetlb1g={h1g_slabs} thp2m={thp_slabs}) | hits={hits} ({pct:.1}%) cold_raw={cold} cold_bypass={bypass} budget_raw={bud} evicts={evicts}",
                 self.repacked_experts(),
                 self.backing_is_dax as u8,
                 self.min_hits,
@@ -3257,8 +3379,8 @@ impl Drop for R4ExpertCache {
 
 impl R4ExpertCache {
     pub fn new(n_layers: usize, n_expert: usize, n_embd: usize, n_ff_exp: usize) -> Self {
-        let cfg = R4CacheConfig::from_runtime_config(&Dsv41RuntimeConfig::from_env_or_default());
-        Self::with_config(n_layers, n_expert, n_embd, n_ff_exp, cfg)
+        let rt = Dsv41RuntimeConfig::from_env_or_default();
+        Self::from_runtime_config(n_layers, n_expert, n_embd, n_ff_exp, &rt)
     }
 
     pub fn from_runtime_config(
@@ -3268,12 +3390,13 @@ impl R4ExpertCache {
         n_ff_exp: usize,
         rt_cfg: &Dsv41RuntimeConfig,
     ) -> Self {
-        Self::with_config(
+        Self::with_config_and_hugetlb(
             n_layers,
             n_expert,
             n_embd,
             n_ff_exp,
             R4CacheConfig::from_runtime_config(rt_cfg),
+            rt_cfg.hugetlb_1g,
         )
     }
 
@@ -3283,6 +3406,18 @@ impl R4ExpertCache {
         n_embd: usize,
         n_ff_exp: usize,
         cfg: R4CacheConfig,
+    ) -> Self {
+        let hugetlb_1g = Dsv41RuntimeConfig::from_env_or_default().hugetlb_1g;
+        Self::with_config_and_hugetlb(n_layers, n_expert, n_embd, n_ff_exp, cfg, hugetlb_1g)
+    }
+
+    pub fn with_config_and_hugetlb(
+        n_layers: usize,
+        n_expert: usize,
+        n_embd: usize,
+        n_ff_exp: usize,
+        cfg: R4CacheConfig,
+        hugetlb_1g: bool,
     ) -> Self {
         Self {
             n_embd,
@@ -3308,9 +3443,10 @@ impl R4ExpertCache {
             dax_pacer_start: Instant::now(),
             dax_pacer_throttles: AtomicU64::new(0),
             table: Arc::new(R4SlotTable::new(n_layers, n_expert)),
-            arena: Arc::new(ThpArena::with_max_bytes_and_numa(
+            arena: Arc::new(ThpArena::with_max_bytes_numa_hugetlb(
                 cfg.max_bytes,
                 cfg.numa_node0,
+                hugetlb_1g,
             )),
             staging_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_ASYNC_IN_FLIGHT))),
             async_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -3678,6 +3814,26 @@ impl R4ExpertCache {
     #[inline]
     pub fn arena_bytes(&self) -> usize {
         self.arena.allocated_bytes()
+    }
+
+    #[inline]
+    pub fn hugetlb_1g_slabs(&self) -> usize {
+        self.arena.hugetlb_1g_slabs()
+    }
+
+    #[inline]
+    pub fn thp_2m_slabs(&self) -> usize {
+        self.arena.thp_2m_slabs()
+    }
+
+    #[inline]
+    pub fn hugepage_slab_stats(&self) -> (usize, usize) {
+        self.arena.hugepage_slab_stats()
+    }
+
+    #[inline]
+    pub fn hugepage_slab_bytes(&self) -> (usize, usize) {
+        self.arena.hugepage_slab_bytes()
     }
 
     #[inline]

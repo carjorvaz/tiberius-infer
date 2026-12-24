@@ -17,18 +17,21 @@ use crate::tokenizer::Hy4Tokenizer;
 
 pub use actor::{
     CancelOnDrop, ControlCommand, ControlReceiver, ControlSender, EngineHandle, ServerConfig,
-    ServerLoraConfig, ServerOrthoProjConfig, SubmitError, MAX_CONSECUTIVE_STEP_ERRORS,
-    control_channel, is_fatal_cuda_error, is_unrecoverable_step_error, resolve_adapter_request,
+    ServerEngramConfig, ServerLoraConfig, ServerOrthoProjConfig, ServerRouterSteerConfig,
+    SubmitError, MAX_CONSECUTIVE_STEP_ERRORS, control_channel, is_fatal_cuda_error,
+    is_unrecoverable_step_error, resolve_adapter_request, resolve_adapter_request_v3,
     resolve_lora_request,
 };
 pub use anthropic::{AnthropicSseEncoder, AnthropicSseStream, write_anthropic_sse_response};
 pub use holdback::ToolTagHoldback;
 pub use openai::{OpenAiSseEncoder, OpenAiSseStream, format_openai_timings_ms, write_openai_sse_response};
 pub use parser::{
-    DECENSOR_STRENGTH_MAX, DECENSOR_STRENGTH_MIN, HttpParseError, HttpRequest, LORA_SCALE_MAX,
-    LORA_SCALE_MIN, SamplingPenalties, format_tool_calls_json, parse_anthropic_thinking_budget,
-    parse_decensor_strength, parse_effort_openai, parse_lora_scale, parse_openai_tools,
-    parse_reasoning_budget_openai, parse_sampling, parse_sampling_checked,
+    DECENSOR_STRENGTH_MAX, DECENSOR_STRENGTH_MIN, ENGRAM_ALPHA_MAX, ENGRAM_ALPHA_MIN,
+    HttpParseError, HttpRequest, LORA_SCALE_MAX, LORA_SCALE_MIN, ROUTER_STEER_STRENGTH_MAX,
+    ROUTER_STEER_STRENGTH_MIN, SamplingPenalties, format_tool_calls_json,
+    parse_anthropic_thinking_budget, parse_decensor_strength, parse_effort_openai,
+    parse_engram_alpha, parse_lora_scale, parse_openai_tools, parse_reasoning_budget_openai,
+    parse_router_steer_strength, parse_sampling, parse_sampling_checked,
     parse_sampling_penalties, read_http_request, read_http_request_with_limits,
 };
 pub use server::{

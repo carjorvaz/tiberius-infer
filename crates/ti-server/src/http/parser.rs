@@ -16,6 +16,10 @@ pub const LORA_SCALE_MIN: f32 = 0.0;
 pub const LORA_SCALE_MAX: f32 = 2.0;
 pub const DECENSOR_STRENGTH_MIN: f32 = ti_format::ortho_proj::ORTHO_PROJ_STRENGTH_MIN;
 pub const DECENSOR_STRENGTH_MAX: f32 = ti_format::ortho_proj::ORTHO_PROJ_STRENGTH_MAX;
+pub const ENGRAM_ALPHA_MIN: f32 = ti_format::ortho_proj::ENGRAM_ALPHA_MIN;
+pub const ENGRAM_ALPHA_MAX: f32 = ti_format::ortho_proj::ENGRAM_ALPHA_MAX;
+pub const ROUTER_STEER_STRENGTH_MIN: f32 = ti_format::router_steer::ROUTER_STEER_STRENGTH_MIN;
+pub const ROUTER_STEER_STRENGTH_MAX: f32 = ti_format::router_steer::ROUTER_STEER_STRENGTH_MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpParseError {
@@ -608,6 +612,57 @@ pub fn parse_decensor_strength(root: &JVal) -> Result<Option<f32>, String> {
     if !val.is_finite() || !(DECENSOR_STRENGTH_MIN..=DECENSOR_STRENGTH_MAX).contains(&val) {
         return Err(format!(
             "decensor_strength: must be finite and within {DECENSOR_STRENGTH_MIN}..={DECENSOR_STRENGTH_MAX}"
+        ));
+    }
+    Ok(Some(if val == 0.0 { 0.0 } else { val }))
+}
+
+pub fn parse_engram_alpha(root: &JVal) -> Result<Option<f32>, String> {
+    let Some(v) = root.get("engram_alpha") else {
+        return Ok(None);
+    };
+    if matches!(v, JVal::Null) {
+        return Ok(None);
+    }
+    let raw = v
+        .as_f64()
+        .map_err(|_| "engram_alpha: expected a finite number".to_string())?;
+    if !raw.is_finite() || raw < (ENGRAM_ALPHA_MIN as f64) || raw > (ENGRAM_ALPHA_MAX as f64) {
+        return Err(format!(
+            "engram_alpha: must be finite and within {ENGRAM_ALPHA_MIN}..={ENGRAM_ALPHA_MAX}"
+        ));
+    }
+    let val = raw as f32;
+    if !val.is_finite() || !(ENGRAM_ALPHA_MIN..=ENGRAM_ALPHA_MAX).contains(&val) {
+        return Err(format!(
+            "engram_alpha: must be finite and within {ENGRAM_ALPHA_MIN}..={ENGRAM_ALPHA_MAX}"
+        ));
+    }
+    Ok(Some(if val == 0.0 { 0.0 } else { val }))
+}
+
+pub fn parse_router_steer_strength(root: &JVal) -> Result<Option<f32>, String> {
+    let Some(v) = root.get("router_steer_strength") else {
+        return Ok(None);
+    };
+    if matches!(v, JVal::Null) {
+        return Ok(None);
+    }
+    let raw = v
+        .as_f64()
+        .map_err(|_| "router_steer_strength: expected a finite number".to_string())?;
+    if !raw.is_finite()
+        || raw < (ROUTER_STEER_STRENGTH_MIN as f64)
+        || raw > (ROUTER_STEER_STRENGTH_MAX as f64)
+    {
+        return Err(format!(
+            "router_steer_strength: must be finite and within {ROUTER_STEER_STRENGTH_MIN}..={ROUTER_STEER_STRENGTH_MAX}"
+        ));
+    }
+    let val = raw as f32;
+    if !val.is_finite() || !(ROUTER_STEER_STRENGTH_MIN..=ROUTER_STEER_STRENGTH_MAX).contains(&val) {
+        return Err(format!(
+            "router_steer_strength: must be finite and within {ROUTER_STEER_STRENGTH_MIN}..={ROUTER_STEER_STRENGTH_MAX}"
         ));
     }
     Ok(Some(if val == 0.0 { 0.0 } else { val }))

@@ -39,7 +39,53 @@ pub const NC_MOE_TOPK_MAX: usize = 16;
 pub const NC_MOE_GROUP4_MAX: usize = 4;
 pub const NC_MOE_GROUP8_MAX: usize = 8;
 pub const NC_LOGITS_TOPK_MAX: usize = 64;
+pub const NC_COMPACT_LOGITS_PARTS: usize = 64;
 pub const NC_LORA_MAX_RANK: usize = 8;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub struct NcCompactLogitsWire {
+    pub max_logit: f32,
+    pub count: i32,
+    pub sum_exp_all: f64,
+    pub ids: [i32; 64],
+    pub vals: [f32; 64],
+}
+
+const _: () = assert!(core::mem::size_of::<NcCompactLogitsWire>() == 528);
+const _: () = assert!(core::mem::align_of::<NcCompactLogitsWire>() == 16);
+
+impl Default for NcCompactLogitsWire {
+    fn default() -> Self {
+        Self {
+            max_logit: f32::NEG_INFINITY,
+            count: 0,
+            sum_exp_all: 0.0,
+            ids: [i32::MAX; 64],
+            vals: [f32::NEG_INFINITY; 64],
+        }
+    }
+}
+
+impl NcCompactLogitsWire {
+    pub fn to_pairs_and_z(&self, vocab_size: usize) -> (Vec<(usize, f32)>, f64) {
+        let n = (self.count.max(0) as usize).min(NC_LOGITS_TOPK_MAX);
+        let mut pairs = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = self.ids[i];
+            let v = self.vals[i];
+            if id >= 0 && (id as usize) < vocab_size && v.is_finite() {
+                pairs.push((id as usize, v));
+            }
+        }
+        let z = if self.sum_exp_all.is_finite() && self.sum_exp_all > 0.0 {
+            self.sum_exp_all
+        } else {
+            0.0
+        };
+        (pairs, z)
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -174,6 +220,7 @@ pub const NEMOCHONK_K_GATHER_ROWS_F32: &str = "k_nc_gather_rows_f32";
 pub const NEMOCHONK_K_GATHER_ROWS_F32_TO_F16: &str = "k_nc_gather_rows_f32_to_f16";
 pub const NEMOCHONK_K_GATHER_ROWS_F16: &str = "k_nc_gather_rows_f16";
 pub const NEMOCHONK_K_SCATTER_ADD_WEIGHTED_F32: &str = "k_nc_scatter_add_weighted_f32";
+pub const NEMOCHONK_K_ENGRAM_GATE_INJECT_F32: &str = "k_nc_engram_gate_inject_f32";
 pub const NEMOCHONK_K_GEMV_BF16_F32: &str = "k_nc_gemv_bf16_f32";
 pub const NEMOCHONK_K_GEMV_BF16_RELU2_F32: &str = "k_nc_gemv_bf16_relu2_f32";
 pub const NEMOCHONK_K_GEMV_BF16_SMALL_N_F32: &str = "k_nc_gemv_bf16_small_n_f32";
@@ -298,6 +345,8 @@ pub const NEMOCHONK_K_ARGMAX_S1: &str = "k_nc_argmax_s1";
 pub const NEMOCHONK_K_ARGMAX_S2: &str = "k_nc_argmax_s2";
 pub const NEMOCHONK_K_LOGITS_TOPK_S1: &str = "k_nc_logits_topk_s1";
 pub const NEMOCHONK_K_LOGITS_TOPK_S2: &str = "k_nc_logits_topk_s2";
+pub const NEMOCHONK_K_LOGITS_TOPK64_Z_S1: &str = "k_nc_logits_topk64_z_s1";
+pub const NEMOCHONK_K_LOGITS_TOPK64_Z_S2: &str = "k_nc_logits_topk64_z_s2";
 pub const NEMOCHONK_K_LORA_ADD_R8_F32: &str = "k_lora_add_r8_f32";
 pub const NEMOCHONK_K_LORA_ADD_R8_F16: &str = "k_lora_add_r8_f16";
 pub const NEMOCHONK_K_LORA_ADD_R8_Q8_1: &str = "k_lora_add_r8_q8_1";
@@ -321,6 +370,7 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_GATHER_ROWS_F32_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GATHER_ROWS_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_SCATTER_ADD_WEIGHTED_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_ENGRAM_GATE_INJECT_F32, static_smem_bytes: 100, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_BF16_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_BF16_RELU2_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_BF16_SMALL_N_F32, static_smem_bytes: 32, dynamic_smem_bytes: 0 },
@@ -420,6 +470,8 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_ARGMAX_S2, static_smem_bytes: 64, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LOGITS_TOPK_S1, static_smem_bytes: 3_088, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LOGITS_TOPK_S2, static_smem_bytes: 584, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LOGITS_TOPK64_Z_S1, static_smem_bytes: 644, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LOGITS_TOPK64_Z_S2, static_smem_bytes: 620, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LORA_ADD_R8_F32, static_smem_bytes: 288, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LORA_ADD_R8_F16, static_smem_bytes: 288, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LORA_ADD_R8_Q8_1, static_smem_bytes: 288, dynamic_smem_bytes: 0 },
@@ -545,6 +597,7 @@ pub struct NemoChonkPtx {
     pub gather_rows_f32_to_f16: CudaFunction,
     pub gather_rows_f16: CudaFunction,
     pub scatter_add_weighted_f32: CudaFunction,
+    pub engram_gate_inject_f32: CudaFunction,
     pub gemv_bf16_f32: CudaFunction,
     pub gemv_bf16_relu2_f32: CudaFunction,
     pub gemv_bf16_small_n_f32: CudaFunction,
@@ -644,6 +697,8 @@ pub struct NemoChonkPtx {
     pub argmax_s2: CudaFunction,
     pub logits_topk_s1: CudaFunction,
     pub logits_topk_s2: CudaFunction,
+    pub logits_topk64_z_s1: CudaFunction,
+    pub logits_topk64_z_s2: CudaFunction,
     pub lora_add_r8_f32: CudaFunction,
     pub lora_add_r8_f16: CudaFunction,
     pub lora_add_r8_q8_1: CudaFunction,
@@ -676,6 +731,7 @@ impl NemoChonkPtx {
         let gather_rows_f32_to_f16 = module.function(NEMOCHONK_K_GATHER_ROWS_F32_TO_F16)?;
         let gather_rows_f16 = module.function(NEMOCHONK_K_GATHER_ROWS_F16)?;
         let scatter_add_weighted_f32 = module.function(NEMOCHONK_K_SCATTER_ADD_WEIGHTED_F32)?;
+        let engram_gate_inject_f32 = module.function(NEMOCHONK_K_ENGRAM_GATE_INJECT_F32)?;
         let gemv_bf16_f32 = module.function(NEMOCHONK_K_GEMV_BF16_F32)?;
         let gemv_bf16_relu2_f32 = module.function(NEMOCHONK_K_GEMV_BF16_RELU2_F32)?;
         let gemv_bf16_small_n_f32 = module.function(NEMOCHONK_K_GEMV_BF16_SMALL_N_F32)?;
@@ -815,6 +871,8 @@ impl NemoChonkPtx {
         let argmax_s2 = module.function(NEMOCHONK_K_ARGMAX_S2)?;
         let logits_topk_s1 = module.function(NEMOCHONK_K_LOGITS_TOPK_S1)?;
         let logits_topk_s2 = module.function(NEMOCHONK_K_LOGITS_TOPK_S2)?;
+        let logits_topk64_z_s1 = module.function(NEMOCHONK_K_LOGITS_TOPK64_Z_S1)?;
+        let logits_topk64_z_s2 = module.function(NEMOCHONK_K_LOGITS_TOPK64_Z_S2)?;
         let lora_add_r8_f32 = module.function(NEMOCHONK_K_LORA_ADD_R8_F32)?;
         let lora_add_r8_f16 = module.function(NEMOCHONK_K_LORA_ADD_R8_F16)?;
         let lora_add_r8_q8_1 = module.function(NEMOCHONK_K_LORA_ADD_R8_Q8_1)?;
@@ -839,6 +897,7 @@ impl NemoChonkPtx {
             gather_rows_f32_to_f16,
             gather_rows_f16,
             scatter_add_weighted_f32,
+            engram_gate_inject_f32,
             gemv_bf16_f32,
             gemv_bf16_relu2_f32,
             gemv_bf16_small_n_f32,
@@ -938,6 +997,8 @@ impl NemoChonkPtx {
             argmax_s2,
             logits_topk_s1,
             logits_topk_s2,
+            logits_topk64_z_s1,
+            logits_topk64_z_s2,
             lora_add_r8_f32,
             lora_add_r8_f16,
             lora_add_r8_q8_1,
@@ -5060,6 +5121,50 @@ impl NemoChonkPtx {
                 "moe_router_topk invalid n_expert={n_expert} (1..=512) top_k={top_k} (1..=16)"
             ));
         }
+        self.moe_router_topk_steered(
+            logits,
+            bias,
+            out_ids,
+            out_weights,
+            m,
+            n_expert,
+            top_k,
+            bias_space,
+            norm_topk_prob,
+            routed_scale,
+            0,
+            0,
+            false,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_router_topk_steered(
+        &self,
+        logits: CUdeviceptr,
+        bias: CUdeviceptr,
+        out_ids: CUdeviceptr,
+        out_weights: CUdeviceptr,
+        m: usize,
+        n_expert: usize,
+        top_k: usize,
+        bias_space: RouterBiasSpace,
+        norm_topk_prob: bool,
+        routed_scale: f32,
+        steer_bias: CUdeviceptr,
+        row_steer_scales: CUdeviceptr,
+        steer_in_logit_space: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if n_expert == 0 || n_expert > 512 || top_k == 0 || top_k > NC_MOE_TOPK_MAX || top_k > n_expert {
+            return Err(format!(
+                "moe_router_topk invalid n_expert={n_expert} (1..=512) top_k={top_k} (1..=16)"
+            ));
+        }
         let mut l_p = logits;
         let mut b_p = bias;
         let mut oi_p = out_ids;
@@ -5070,6 +5175,9 @@ impl NemoChonkPtx {
         let mut bs_i = i32::from(matches!(bias_space, RouterBiasSpace::Logit));
         let mut nm_i = i32::from(norm_topk_prob);
         let mut sc_f = routed_scale;
+        let mut sb_p = steer_bias;
+        let mut rs_p = row_steer_scales;
+        let mut sl_i = i32::from(steer_in_logit_space);
         let mut params = [
             &mut l_p as *mut u64 as *mut c_void,
             &mut b_p as *mut u64 as *mut c_void,
@@ -5081,6 +5189,9 @@ impl NemoChonkPtx {
             &mut bs_i as *mut i32 as *mut c_void,
             &mut nm_i as *mut i32 as *mut c_void,
             &mut sc_f as *mut f32 as *mut c_void,
+            &mut sb_p as *mut u64 as *mut c_void,
+            &mut rs_p as *mut u64 as *mut c_void,
+            &mut sl_i as *mut i32 as *mut c_void,
         ];
         // SAFETY: Parameter types match k_nc_moe_router_topk ABI and expert/top_k bounds are verified.
         unsafe {
@@ -5094,6 +5205,7 @@ impl NemoChonkPtx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_router_gemv_topk(
         &self,
         w_gate_inp: CUdeviceptr,
@@ -5108,6 +5220,46 @@ impl NemoChonkPtx {
         bias_space: RouterBiasSpace,
         norm_topk_prob: bool,
         routed_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.moe_router_gemv_topk_steered(
+            w_gate_inp,
+            x_routed,
+            bias,
+            out_ids,
+            out_weights,
+            m,
+            d,
+            n_expert,
+            top_k,
+            bias_space,
+            norm_topk_prob,
+            routed_scale,
+            0,
+            0,
+            false,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_router_gemv_topk_steered(
+        &self,
+        w_gate_inp: CUdeviceptr,
+        x_routed: CUdeviceptr,
+        bias: CUdeviceptr,
+        out_ids: CUdeviceptr,
+        out_weights: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_expert: usize,
+        top_k: usize,
+        bias_space: RouterBiasSpace,
+        norm_topk_prob: bool,
+        routed_scale: f32,
+        steer_bias: CUdeviceptr,
+        row_steer_scales: CUdeviceptr,
+        steer_in_logit_space: bool,
         stream: &CudaStream,
     ) -> Result<(), String> {
         if m == 0 {
@@ -5130,6 +5282,9 @@ impl NemoChonkPtx {
         let mut bs_i = i32::from(matches!(bias_space, RouterBiasSpace::Logit));
         let mut nm_i = i32::from(norm_topk_prob);
         let mut sc_f = routed_scale;
+        let mut sb_p = steer_bias;
+        let mut rs_p = row_steer_scales;
+        let mut sl_i = i32::from(steer_in_logit_space);
         let mut params = [
             &mut w_p as *mut u64 as *mut c_void,
             &mut x_p as *mut u64 as *mut c_void,
@@ -5143,6 +5298,9 @@ impl NemoChonkPtx {
             &mut bs_i as *mut i32 as *mut c_void,
             &mut nm_i as *mut i32 as *mut c_void,
             &mut sc_f as *mut f32 as *mut c_void,
+            &mut sb_p as *mut u64 as *mut c_void,
+            &mut rs_p as *mut u64 as *mut c_void,
+            &mut sl_i as *mut i32 as *mut c_void,
         ];
         // SAFETY: Parameter types match k_nc_moe_router_gemv_topk ABI and bounds are verified.
         unsafe {
@@ -5156,6 +5314,7 @@ impl NemoChonkPtx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_router_topk_cache_prior(
         &self,
         logits: CUdeviceptr,
@@ -5171,6 +5330,48 @@ impl NemoChonkPtx {
         bias_space: RouterBiasSpace,
         norm_topk_prob: bool,
         routed_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.moe_router_topk_cache_prior_steered(
+            logits,
+            bias,
+            resident_bits,
+            out_ids,
+            out_weights,
+            m,
+            n_expert,
+            top_k,
+            protected_k,
+            bonus_bps,
+            bias_space,
+            norm_topk_prob,
+            routed_scale,
+            0,
+            0,
+            false,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_router_topk_cache_prior_steered(
+        &self,
+        logits: CUdeviceptr,
+        bias: CUdeviceptr,
+        resident_bits: CUdeviceptr,
+        out_ids: CUdeviceptr,
+        out_weights: CUdeviceptr,
+        m: usize,
+        n_expert: usize,
+        top_k: usize,
+        protected_k: usize,
+        bonus_bps: u16,
+        bias_space: RouterBiasSpace,
+        norm_topk_prob: bool,
+        routed_scale: f32,
+        steer_bias: CUdeviceptr,
+        row_steer_scales: CUdeviceptr,
+        steer_in_logit_space: bool,
         stream: &CudaStream,
     ) -> Result<(), String> {
         if m == 0 {
@@ -5194,6 +5395,9 @@ impl NemoChonkPtx {
         let mut bs_i = i32::from(matches!(bias_space, RouterBiasSpace::Logit));
         let mut nm_i = i32::from(norm_topk_prob);
         let mut sc_f = routed_scale;
+        let mut sb_p = steer_bias;
+        let mut rs_p = row_steer_scales;
+        let mut sl_i = i32::from(steer_in_logit_space);
         let mut params = [
             &mut l_p as *mut u64 as *mut c_void,
             &mut b_p as *mut u64 as *mut c_void,
@@ -5208,6 +5412,9 @@ impl NemoChonkPtx {
             &mut bs_i as *mut i32 as *mut c_void,
             &mut nm_i as *mut i32 as *mut c_void,
             &mut sc_f as *mut f32 as *mut c_void,
+            &mut sb_p as *mut u64 as *mut c_void,
+            &mut rs_p as *mut u64 as *mut c_void,
+            &mut sl_i as *mut i32 as *mut c_void,
         ];
         // SAFETY: Parameter types match k_nc_moe_router_topk_cache_prior ABI and bounds are verified.
         unsafe {
@@ -5221,6 +5428,7 @@ impl NemoChonkPtx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_router_gemv_topk_cache_prior(
         &self,
         w_gate_inp: CUdeviceptr,
@@ -5238,6 +5446,52 @@ impl NemoChonkPtx {
         bias_space: RouterBiasSpace,
         norm_topk_prob: bool,
         routed_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.moe_router_gemv_topk_cache_prior_steered(
+            w_gate_inp,
+            x_routed,
+            bias,
+            resident_bits,
+            out_ids,
+            out_weights,
+            m,
+            d,
+            n_expert,
+            top_k,
+            protected_k,
+            bonus_bps,
+            bias_space,
+            norm_topk_prob,
+            routed_scale,
+            0,
+            0,
+            false,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_router_gemv_topk_cache_prior_steered(
+        &self,
+        w_gate_inp: CUdeviceptr,
+        x_routed: CUdeviceptr,
+        bias: CUdeviceptr,
+        resident_bits: CUdeviceptr,
+        out_ids: CUdeviceptr,
+        out_weights: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_expert: usize,
+        top_k: usize,
+        protected_k: usize,
+        bonus_bps: u16,
+        bias_space: RouterBiasSpace,
+        norm_topk_prob: bool,
+        routed_scale: f32,
+        steer_bias: CUdeviceptr,
+        row_steer_scales: CUdeviceptr,
+        steer_in_logit_space: bool,
         stream: &CudaStream,
     ) -> Result<(), String> {
         if m == 0 {
@@ -5263,6 +5517,9 @@ impl NemoChonkPtx {
         let mut bs_i = i32::from(matches!(bias_space, RouterBiasSpace::Logit));
         let mut nm_i = i32::from(norm_topk_prob);
         let mut sc_f = routed_scale;
+        let mut sb_p = steer_bias;
+        let mut rs_p = row_steer_scales;
+        let mut sl_i = i32::from(steer_in_logit_space);
         let mut params = [
             &mut w_p as *mut u64 as *mut c_void,
             &mut x_p as *mut u64 as *mut c_void,
@@ -5279,6 +5536,9 @@ impl NemoChonkPtx {
             &mut bs_i as *mut i32 as *mut c_void,
             &mut nm_i as *mut i32 as *mut c_void,
             &mut sc_f as *mut f32 as *mut c_void,
+            &mut sb_p as *mut u64 as *mut c_void,
+            &mut rs_p as *mut u64 as *mut c_void,
+            &mut sl_i as *mut i32 as *mut c_void,
         ];
         // SAFETY: Parameter types match k_nc_moe_router_gemv_topk_cache_prior ABI and bounds are verified.
         unsafe {
@@ -6189,6 +6449,140 @@ impl NemoChonkPtx {
         // SAFETY: Parameter types match k_nc_logits_topk_s2 ABI.
         unsafe {
             self.logits_topk_s2
+                .launch((grid_y, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn engram_gate_inject_f32(
+        &self,
+        streams: CUdeviceptr,
+        kv_out: CUdeviceptr,
+        w_gate: CUdeviceptr,
+        smask: CUdeviceptr,
+        keep: CUdeviceptr,
+        row_alphas: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_streams: usize,
+        shared_key: bool,
+        rms_eps: f32,
+        tau: f32,
+        smooth_temp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || d == 0 || n_streams == 0 {
+            return Ok(());
+        }
+        let mut st_p = streams;
+        let mut kv_p = kv_out;
+        let mut wg_p = w_gate;
+        let mut sm_p = smask;
+        let mut kp_p = keep;
+        let mut ra_p = row_alphas;
+        let mut m_i = to_i32(m, "m")?;
+        let mut d_i = to_i32(d, "d")?;
+        let mut ns_i = to_i32(n_streams, "n_streams")?;
+        let mut sk_i = i32::from(shared_key);
+        let mut eps_f = rms_eps;
+        let mut tau_f = tau;
+        let mut tmp_f = smooth_temp;
+        let mut params = [
+            &mut st_p as *mut u64 as *mut c_void,
+            &mut kv_p as *mut u64 as *mut c_void,
+            &mut wg_p as *mut u64 as *mut c_void,
+            &mut sm_p as *mut u64 as *mut c_void,
+            &mut kp_p as *mut u64 as *mut c_void,
+            &mut ra_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut ns_i as *mut i32 as *mut c_void,
+            &mut sk_i as *mut i32 as *mut c_void,
+            &mut eps_f as *mut f32 as *mut c_void,
+            &mut tau_f as *mut f32 as *mut c_void,
+            &mut tmp_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_engram_gate_inject_f32 ABI and m > 0 is checked.
+        unsafe {
+            self.engram_gate_inject_f32.launch(
+                (to_u32_nonzero(m, "m")?, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn logits_topk64_z(
+        &self,
+        logits: CUdeviceptr,
+        inv_temps: CUdeviceptr,
+        scalar_inv_temp: f32,
+        top_k: usize,
+        part_max: CUdeviceptr,
+        part_sum: CUdeviceptr,
+        part_ids: CUdeviceptr,
+        part_vals: CUdeviceptr,
+        out_wire: CUdeviceptr,
+        m: usize,
+        vocab_size: usize,
+        n_parts: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || vocab_size == 0 {
+            return Ok(());
+        }
+        let tk = top_k.clamp(1, NC_LOGITS_TOPK_MAX);
+        let np = n_parts.clamp(1, NC_COMPACT_LOGITS_PARTS);
+        let grid_x = to_u32_nonzero(np, "n_parts")?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut l_p = logits;
+        let mut it_p = inv_temps;
+        let mut sit_f = scalar_inv_temp;
+        let mut tk_i = to_i32(tk, "top_k")?;
+        let mut pm_p = part_max;
+        let mut ps_p = part_sum;
+        let mut pi_p = part_ids;
+        let mut pv_p = part_vals;
+        let mut m_i = to_i32(m, "m")?;
+        let mut v_i = to_i32(vocab_size, "vocab_size")?;
+        let mut p1 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut sit_f as *mut f32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_logits_topk64_z_s1 ABI.
+        unsafe {
+            self.logits_topk64_z_s1
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut p1)?;
+        }
+        let mut ow_p = out_wire;
+        let mut np_i = to_i32(np, "n_parts")?;
+        let mut p2 = [
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut sit_f as *mut f32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut ow_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut np_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_logits_topk64_z_s2 ABI and NcCompactLogitsWireDevice.
+        unsafe {
+            self.logits_topk64_z_s2
                 .launch((grid_y, 1, 1), (256, 1, 1), 0, stream, &mut p2)
         }
     }

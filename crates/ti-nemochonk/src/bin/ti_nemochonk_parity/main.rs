@@ -13,20 +13,22 @@ use ti_format::gguf::GgufModel;
 use ti_format::json::{parse_json, JVal};
 use ti_format::ortho_proj::{
     build_multi_mode_ortho_proj_basis_f64, build_ortho_proj_basis_f64, select_interior_positions,
-    select_middle_band_layers, validate_proj_strength, write_ortho_proj_gguf, OrthoProjBasis,
-    OrthoProjBuildConfig, OrthoProjMode, DEFAULT_MAX_ACTIVE_LAYERS, MAX_HARMLESS_PCS,
-    MAX_ORTHO_PROJ_RANK, MAX_ORTHO_PROJ_SAMPLES,
+    select_middle_band_layers, validate_engram_alpha, validate_engram_tau, validate_proj_strength,
+    write_ortho_proj_gguf, OrthoProjBasis, OrthoProjBuildConfig, OrthoProjMode,
+    DEFAULT_MAX_ACTIVE_LAYERS, MAX_HARMLESS_PCS, MAX_ORTHO_PROJ_RANK, MAX_ORTHO_PROJ_SAMPLES,
 };
+use ti_format::router_steer::validate_steer_strength;
 use ti_kv::{KvDtype, PagedKvPool};
 use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::suffix::SuffixDraftConfig;
 use ti_moe::vcache_policy::VcachePolicyConfig;
 use ti_nemochonk::config::{
     parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget, NemoChonkBudgetInput,
-    NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkKvQuant, NemoChonkRuntimeConfig,
-    NemoChonkTensorMap, NemoChonkTierTopology, NemoChonkTrunkQuant,
+    NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkEngramConfig, NemoChonkKvQuant,
+    NemoChonkRuntimeConfig, NemoChonkTensorMap, NemoChonkTierTopology, NemoChonkTrunkQuant,
     NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
-    NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
+    NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_WIDE_STREAMS,
+    NEMOCHONK_ZONE_A_CAP_MIB,
 };
 use ti_nemochonk::mtp::{
     AdaptiveMtpConfig, AdaptiveMtpMode, NemoChonkAdaptiveMtpGate, NemoChonkMtpController,
@@ -88,6 +90,21 @@ struct CliArgs {
     extract_layers: String,
     extract_mode: OrthoProjMode,
     extract_uncentered: Option<bool>,
+    engram_graft_dir: Option<String>,
+    engram_file: Option<String>,
+    engram_donor_gguf: Option<String>,
+    engram_alpha: Option<f32>,
+    engram_tau: Option<f32>,
+    engram_smooth_temp: Option<f32>,
+    engram_shuffled_control: bool,
+    engram_shuffle_seed: Option<u64>,
+    engram_stream_mask: Option<[f32; NEMOCHONK_WIDE_STREAMS]>,
+    engram_window: Option<usize>,
+    engram_think_bridge: Option<u8>,
+    engram_cache_slots: Option<usize>,
+    router_steer: Option<String>,
+    router_steer_strength: Option<f32>,
+    hugetlb_1g: bool,
 }
 
 fn print_usage() {
@@ -137,6 +154,21 @@ fn print_usage() {
     println!("  --layer-major-prefill         Enable layer-major span prefill");
     println!("  --miss-coexec                 Enable PCIe+CPU MoE miss co-execution for m >= 2 (opt-in)");
     println!("  --no-cuda-graphs              Disable decode CUDA Graph capture");
+    println!("  --engram-graft-dir <path>     NemoSand Layer-1 adapter directory");
+    println!("  --engram-file <path>          DeepSeek-V4.1 Q8_0 Engram table GGUF path");
+    println!("  --engram-donor-gguf <path>    DeepSeek-V4.1 donor tokenizer/PLE GGUF path");
+    println!("  --engram-alpha <f32>          NemoSand alpha in 0.0..=2.0 (default: 0.80)");
+    println!("  --engram-tau <f32>            NemoSand gate threshold tau in 0.0..=1.0 (default: 0.05)");
+    println!("  --engram-smooth-temp <f32>    NemoSand smooth gate temperature in 0.0..=1.0 (default: 0.0)");
+    println!("  --engram-shuffled-control     Enable SplitMix64 within-bucket shuffled Engram control");
+    println!("  --engram-shuffle-seed <u64>   Seed for --engram-shuffled-control (default: 42)");
+    println!("  --engram-stream-mask <f,f,f>  3-stream injection mask (default: 0,0,1)");
+    println!("  --engram-window <n>           Causal suffix bridge window in 1..=64 (default: 8)");
+    println!("  --engram-think-bridge <0|1|2> Think-token bridge mode (default: 0)");
+    println!("  --engram-cache-slots <n>      Engram hot-row cache slots (0 or power of two)");
+    println!("  --router-steer <path>         Optional SteerMoE GGUF v3 router bias path");
+    println!("  --router-steer-strength <f32> SteerMoE strength in 0.0..=10.0 (default: 1.0 when set)");
+    println!("  --hugetlb-1g                  Prefer 1 GiB HugeTLB pages for Zone-A arena");
     println!("  --max-tokens <n>              Override max generated tokens for --check-determinism/--bench");
     println!("  --device <id>                 CUDA device ordinal (default: 0)");
     println!("  -h, --help                    Show this help");
@@ -191,6 +223,21 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         extract_layers: "auto".to_string(),
         extract_mode: OrthoProjMode::HalfSpace,
         extract_uncentered: None,
+        engram_graft_dir: None,
+        engram_file: None,
+        engram_donor_gguf: None,
+        engram_alpha: None,
+        engram_tau: None,
+        engram_smooth_temp: None,
+        engram_shuffled_control: false,
+        engram_shuffle_seed: None,
+        engram_stream_mask: None,
+        engram_window: None,
+        engram_think_bridge: None,
+        engram_cache_slots: None,
+        router_steer: None,
+        router_steer_strength: None,
+        hugetlb_1g: false,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -499,6 +546,119 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 out.extract_mode = OrthoProjMode::from_str_mode(v)?;
                 i += 2;
             }
+            "--engram-graft-dir" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--engram-graft-dir requires a path")?;
+                out.engram_graft_dir = Some(v.clone());
+                i += 2;
+            }
+            "--engram-file" => {
+                let v = args.get(i + 1).ok_or("--engram-file requires a path")?;
+                out.engram_file = Some(v.clone());
+                i += 2;
+            }
+            "--engram-donor-gguf" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--engram-donor-gguf requires a path")?;
+                out.engram_donor_gguf = Some(v.clone());
+                i += 2;
+            }
+            "--engram-alpha" => {
+                let v = args.get(i + 1).ok_or("--engram-alpha requires a float")?;
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --engram-alpha {v:?}: {e}"))?;
+                out.engram_alpha = Some(validate_engram_alpha(parsed)?);
+                i += 2;
+            }
+            "--engram-tau" => {
+                let v = args.get(i + 1).ok_or("--engram-tau requires a float")?;
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --engram-tau {v:?}: {e}"))?;
+                out.engram_tau = Some(validate_engram_tau(parsed)?);
+                i += 2;
+            }
+            "--engram-smooth-temp" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--engram-smooth-temp requires a float")?;
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --engram-smooth-temp {v:?}: {e}"))?;
+                out.engram_smooth_temp = Some(parsed);
+                i += 2;
+            }
+            "--engram-shuffled-control" => {
+                out.engram_shuffled_control = true;
+                i += 1;
+            }
+            "--engram-shuffle-seed" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--engram-shuffle-seed requires a u64")?;
+                out.engram_shuffle_seed = Some(
+                    v.parse::<u64>()
+                        .map_err(|e| format!("invalid --engram-shuffle-seed {v:?}: {e}"))?,
+                );
+                i += 2;
+            }
+            "--engram-stream-mask" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--engram-stream-mask requires 3 comma-separated floats")?;
+                out.engram_stream_mask = Some(NemoChonkEngramConfig::parse_stream_mask(v)?);
+                i += 2;
+            }
+            "--engram-window" => {
+                let v = args.get(i + 1).ok_or("--engram-window requires a usize")?;
+                out.engram_window = Some(
+                    v.parse::<usize>()
+                        .map_err(|e| format!("invalid --engram-window {v:?}: {e}"))?,
+                );
+                i += 2;
+            }
+            "--engram-think-bridge" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--engram-think-bridge requires 0|1|2")?;
+                out.engram_think_bridge = Some(
+                    v.parse::<u8>()
+                        .map_err(|e| format!("invalid --engram-think-bridge {v:?}: {e}"))?,
+                );
+                i += 2;
+            }
+            "--engram-cache-slots" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--engram-cache-slots requires a usize")?;
+                out.engram_cache_slots = Some(
+                    v.parse::<usize>()
+                        .map_err(|e| format!("invalid --engram-cache-slots {v:?}: {e}"))?,
+                );
+                i += 2;
+            }
+            "--router-steer" => {
+                let v = args.get(i + 1).ok_or("--router-steer requires a path")?;
+                out.router_steer = Some(v.clone());
+                i += 2;
+            }
+            "--router-steer-strength" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--router-steer-strength requires a float")?;
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --router-steer-strength {v:?}: {e}"))?;
+                out.router_steer_strength = Some(validate_steer_strength(parsed)?);
+                i += 2;
+            }
+            "--hugetlb-1g" => {
+                out.hugetlb_1g = true;
+                i += 1;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -763,6 +923,24 @@ fn parse_passage_token_ids(path: &Path) -> Result<Vec<i32>, String> {
     }
 }
 
+struct WaveA9CliOpts<'a> {
+    engram_graft_dir: Option<&'a str>,
+    engram_file: Option<&'a str>,
+    engram_donor_gguf: Option<&'a str>,
+    engram_alpha: Option<f32>,
+    engram_tau: Option<f32>,
+    engram_smooth_temp: Option<f32>,
+    engram_shuffled_control: bool,
+    engram_shuffle_seed: Option<u64>,
+    engram_stream_mask: Option<[f32; NEMOCHONK_WIDE_STREAMS]>,
+    engram_window: Option<usize>,
+    engram_think_bridge: Option<u8>,
+    engram_cache_slots: Option<usize>,
+    router_steer: Option<&'a str>,
+    router_steer_strength: Option<f32>,
+    hugetlb_1g: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_runtime(
     path: &Path,
@@ -779,6 +957,7 @@ fn open_runtime(
     layer_major_prefill: bool,
     miss_coexec: bool,
     use_cuda_graphs: Option<bool>,
+    a9: &WaveA9CliOpts<'_>,
 ) -> Result<NemoChonkRuntime, String> {
     let mut rt_cfg = NemoChonkRuntimeConfig::from_env()?;
     rt_cfg.max_slots = 1;
@@ -817,6 +996,53 @@ fn open_runtime(
     if let Some(cg) = use_cuda_graphs {
         rt_cfg.use_cuda_graphs = cg;
     }
+    if let Some(p) = a9.engram_graft_dir {
+        rt_cfg.engram.graft_dir = Some(PathBuf::from(p));
+        rt_cfg.engram.default_on = true;
+    }
+    if let Some(p) = a9.engram_file {
+        rt_cfg.engram.engram_file = Some(PathBuf::from(p));
+    }
+    if let Some(p) = a9.engram_donor_gguf {
+        rt_cfg.engram.donor_gguf = Some(PathBuf::from(p));
+    }
+    if let Some(v) = a9.engram_alpha {
+        rt_cfg.engram.alpha = v;
+    }
+    if let Some(v) = a9.engram_tau {
+        rt_cfg.engram.tau = v;
+    }
+    if let Some(v) = a9.engram_smooth_temp {
+        rt_cfg.engram.smooth_temp = v;
+    }
+    if a9.engram_shuffled_control {
+        rt_cfg.engram.shuffled_control = true;
+    }
+    if let Some(v) = a9.engram_shuffle_seed {
+        rt_cfg.engram.shuffle_seed = v;
+    }
+    if let Some(v) = a9.engram_stream_mask {
+        rt_cfg.engram.stream_mask = v;
+    }
+    if let Some(v) = a9.engram_window {
+        rt_cfg.engram.window = v;
+    }
+    if let Some(v) = a9.engram_think_bridge {
+        rt_cfg.engram.think_bridge_mode = v;
+    }
+    if let Some(v) = a9.engram_cache_slots {
+        rt_cfg.engram.cache_slots = v;
+    }
+    if let Some(p) = a9.router_steer {
+        rt_cfg.router_steer_path = Some(PathBuf::from(p));
+    }
+    if let Some(v) = a9.router_steer_strength {
+        rt_cfg.router_steer_strength = v;
+    }
+    if a9.hugetlb_1g {
+        rt_cfg.hugetlb_1g = true;
+    }
+    let eff_steer_strength = a9.router_steer_strength.unwrap_or(rt_cfg.router_steer_strength);
     let mut rt = if cpu_fallback {
         NemoChonkRuntime::open_cpu_fallback(path, rt_cfg)?
     } else {
@@ -829,6 +1055,9 @@ fn open_runtime(
     };
     if eff_scale != 0.0 || rt.has_lora() {
         rt.set_slot_lora_scale(0, eff_scale)?;
+    }
+    if rt.has_router_steer() {
+        rt.set_default_steer_strength(eff_steer_strength)?;
     }
     Ok(rt)
 }
@@ -1229,6 +1458,7 @@ fn run_gguf_and_oracle(
     miss_coexec: bool,
     use_cuda_graphs: Option<bool>,
     max_tokens_override: Option<usize>,
+    a9: &WaveA9CliOpts<'_>,
 ) -> Result<(), String> {
     let model = GgufModel::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let cfg = NemoChonkConfig::from_gguf(&model).map_err(|e| e.to_string())?;
@@ -1279,9 +1509,10 @@ fn run_gguf_and_oracle(
         layer_major_prefill,
         miss_coexec,
         use_cuda_graphs,
+        a9,
     )?;
     println!(
-        "NEMOCHONK_RUNTIME_LOADED secs={:.2} startup_ms={} gpu={} cublas={} trunk_quant={} trunk_q8={} graphs={} lora_pairs={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
+        "NEMOCHONK_RUNTIME_LOADED secs={:.2} startup_ms={} gpu={} cublas={} trunk_quant={} trunk_q8={} graphs={} lora_pairs={} engram={} engram_alpha={:.2} engram_vram_mib={:.1} steer_layers={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
         t_load.elapsed().as_secs_f64(),
         rt.telemetry().startup_ms,
         rt.telemetry().gpu_active,
@@ -1290,6 +1521,10 @@ fn run_gguf_and_oracle(
         rt.runtime_config().trunk_q8,
         rt.runtime_config().use_cuda_graphs,
         rt.lora_pair_count(),
+        rt.has_engram_graft(),
+        rt.engram_default_alpha(),
+        rt.engram_vram_bytes() as f64 / (1024.0 * 1024.0),
+        rt.router_steer_active_layers(),
         rt.telemetry().active_isa,
         rt.vram_used_bytes() >> 20,
         rt.vram_expert_count(),
@@ -1913,6 +2148,23 @@ fn main() -> ExitCode {
             args.miss_coexec,
             args.use_cuda_graphs,
             args.max_tokens,
+            &WaveA9CliOpts {
+                engram_graft_dir: args.engram_graft_dir.as_deref(),
+                engram_file: args.engram_file.as_deref(),
+                engram_donor_gguf: args.engram_donor_gguf.as_deref(),
+                engram_alpha: args.engram_alpha,
+                engram_tau: args.engram_tau,
+                engram_smooth_temp: args.engram_smooth_temp,
+                engram_shuffled_control: args.engram_shuffled_control,
+                engram_shuffle_seed: args.engram_shuffle_seed,
+                engram_stream_mask: args.engram_stream_mask,
+                engram_window: args.engram_window,
+                engram_think_bridge: args.engram_think_bridge,
+                engram_cache_slots: args.engram_cache_slots,
+                router_steer: args.router_steer.as_deref(),
+                router_steer_strength: args.router_steer_strength,
+                hugetlb_1g: args.hugetlb_1g,
+            },
         ) {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;

@@ -1,6 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
+use ti_format::router_steer::{validate_steer_strength, ROUTER_STEER_DEFAULT_STRENGTH};
 
 use ti_moe::dax_throttle::DaxCachePriorConfig;
 use ti_moe::thermal::{
@@ -537,6 +538,9 @@ pub struct Dsv41RuntimeConfig {
     pub thermal_poll_ms: u64,
     pub cache_prior: Dsv41CachePriorMode,
     pub engram_gguf: Option<PathBuf>,
+    pub hugetlb_1g: bool,
+    pub router_steer_path: Option<PathBuf>,
+    pub router_steer_strength: f32,
 }
 
 impl Default for Dsv41RuntimeConfig {
@@ -630,6 +634,9 @@ impl Default for Dsv41RuntimeConfig {
             thermal_poll_ms: DEFAULT_THERMAL_POLL_INTERVAL_MS,
             cache_prior: Dsv41CachePriorMode::Auto,
             engram_gguf: None,
+            hugetlb_1g: false,
+            router_steer_path: None,
+            router_steer_strength: ROUTER_STEER_DEFAULT_STRENGTH,
         }
     }
 }
@@ -1016,6 +1023,15 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_ENGRAM_GGUF") {
             cfg.engram_gguf = Some(PathBuf::from(v));
         }
+        if let Some(v) = get_ne("TI_HUGETLB_1G") {
+            cfg.hugetlb_1g = parse_env_bool("TI_HUGETLB_1G", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_ROUTER_STEER") {
+            cfg.router_steer_path = Some(PathBuf::from(v));
+        }
+        if let Some(v) = get_ne("TI_DSV41_ROUTER_STEER_STRENGTH") {
+            cfg.router_steer_strength = parse_env_f32("TI_DSV41_ROUTER_STEER_STRENGTH", &v)?;
+        }
 
         cfg.validate()?;
         Ok(cfg)
@@ -1173,6 +1189,7 @@ impl Dsv41RuntimeConfig {
                 self.thermal_poll_ms
             ));
         }
+        validate_steer_strength(self.router_steer_strength)?;
         Ok(())
     }
 

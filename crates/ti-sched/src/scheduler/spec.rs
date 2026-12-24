@@ -203,6 +203,16 @@ impl<R: ModelRunner> Scheduler<R> {
                 .map(|&idx| self.running[idx].adapter.proj_scale)
                 .collect();
             self.runner.set_batch_proj_scales(&row_proj_scales);
+            let row_engram_alphas: Vec<f32> = batch_req_idx
+                .iter()
+                .map(|&idx| self.running[idx].adapter.engram_alpha)
+                .collect();
+            self.runner.set_batch_engram_alphas(&row_engram_alphas);
+            let row_steer_strengths: Vec<f32> = batch_req_idx
+                .iter()
+                .map(|&idx| self.running[idx].adapter.steer_strength)
+                .collect();
+            self.runner.set_batch_steer_strengths(&row_steer_strengths);
             if use_compact_with_z {
                 let row_margins: Vec<f32> = batch_req_idx
                     .iter()
@@ -588,6 +598,12 @@ impl<R: ModelRunner> Scheduler<R> {
                             let row_proj_scales =
                                 vec![self.running[0].adapter.proj_scale; 1 + m];
                             self.runner.set_batch_proj_scales(&row_proj_scales);
+                            let row_engram_alphas =
+                                vec![self.running[0].adapter.engram_alpha; 1 + m];
+                            self.runner.set_batch_engram_alphas(&row_engram_alphas);
+                            let row_steer_strengths =
+                                vec![self.running[0].adapter.steer_strength; 1 + m];
+                            self.runner.set_batch_steer_strengths(&row_steer_strengths);
                             if use_compact_with_z {
                                 let row_margins = vec![
                                     logit_row_margin_with_z(&self.running[0].sampling);

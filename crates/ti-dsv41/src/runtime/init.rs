@@ -6,6 +6,7 @@ use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, CudaModule, CudaStream};
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::LoraAdapter;
 use ti_format::ortho_proj::OrthoProjMode;
+use ti_format::router_steer::{RouterSteerBias, RouterSteerSpace};
 use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleConfig, DaxThrottleState};
 use ti_moe::thermal::OptaneThermalPoller;
 
@@ -260,6 +261,9 @@ impl Kernels {
             moe_route: m.function("k_moe_route")?,
             moe_route_fast: m.function("k_moe_route_fast")?,
             moe_route_warp: m.function("k_moe_route_warp")?,
+            moe_route_steer: m.function("k_moe_route_steer")?,
+            moe_route_fast_steer: m.function("k_moe_route_fast_steer")?,
+            moe_route_warp_steer: m.function("k_moe_route_warp_steer")?,
             dsv41_mla_latent_frontend: m.function("k_dsv41_mla_latent_frontend")?,
             kv_write_raw_f16: m.function("k_kv_write_raw_f16")?,
             compress_r2_finish: m.function("k_compress_r2_finish")?,
@@ -838,6 +842,7 @@ impl Dsv41Runtime {
                 engram_kv_lora: None,
                 ortho_proj: None,
                 ortho_proj_host: None,
+                router_steer: None,
             });
         }
 
@@ -997,6 +1002,7 @@ impl Dsv41Runtime {
         let engram_kv_proj = ctx.alloc_bytes(ATTN_SUBCHUNK * (hc + 1) * d * 4)?;
         let d_lora_scales = ctx.alloc_bytes(max_chunk * 4)?;
         let d_proj_scales = ctx.alloc_bytes(max_chunk * 4)?;
+        let d_steer_scales = ctx.alloc_bytes(max_chunk * 4)?;
 
         let pin_emb = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_pos = ctx.alloc_pinned_bytes(max_chunk * 4)?;
@@ -1023,6 +1029,7 @@ impl Dsv41Runtime {
         }
         let pin_lora_scales = ctx.alloc_pinned_bytes(max_chunk * 4)?;
         let pin_proj_scales = ctx.alloc_pinned_bytes(max_chunk * 4)?;
+        let pin_steer_scales = ctx.alloc_pinned_bytes(max_chunk * 4)?;
         let h_pcie_stage = [
             ctx.alloc_pinned_bytes(pcie_pin_stride)?,
             ctx.alloc_pinned_bytes(pcie_pin_stride)?,
@@ -1428,7 +1435,7 @@ impl Dsv41Runtime {
             .saturating_sub(output_head_vram_bytes)
             .saturating_sub(trunk_shexp_vram_bytes);
 
-        Ok(Self {
+        let mut rt = Self {
             cfg: cfg.clone(),
             max_chunk,
             max_ctx,
@@ -1572,6 +1579,7 @@ impl Dsv41Runtime {
             engram_kv_proj,
             d_lora_scales,
             d_proj_scales,
+            d_steer_scales,
             pin_emb,
             pin_engram_rows,
             pin_pos,
@@ -1591,6 +1599,7 @@ impl Dsv41Runtime {
             pin_compact_out,
             pin_lora_scales,
             pin_proj_scales,
+            pin_steer_scales,
             h_pcie_stage,
             lora_active: false,
             lora_hash,
@@ -1607,6 +1616,13 @@ impl Dsv41Runtime {
             ortho_proj_vram_bytes: 0,
             pending_row_proj_scales: Vec::with_capacity(max_chunk),
             default_proj_scale: 0.0,
+            router_steer_active: false,
+            router_steer_space: RouterSteerSpace::Selection,
+            router_steer_hash: 0,
+            router_steer_active_layers: 0,
+            router_steer_vram_bytes: 0,
+            pending_row_steer_scales: Vec::with_capacity(max_chunk),
+            default_steer_scale: 0.0,
             extract_last_tok_residuals: None,
             exp_pairs,
             gpu_hits: Vec::with_capacity(cfg.n_expert),
@@ -1635,13 +1651,20 @@ impl Dsv41Runtime {
             trunk_shexp_vram_bytes,
             output_head_vram_bytes,
             ctx,
-        })
+        };
+        if let Some(steer_path) = rt.runtime_cfg.router_steer_path.clone() {
+            let bias = RouterSteerBias::load(&steer_path)?;
+            rt.attach_router_steer(&bias)?;
+        }
+        Ok(rt)
     }
 
     pub fn total_vram_bytes(&self) -> usize {
         let extra_kv_bytes: usize = self.extra_kv.iter().map(|k| k.total_vram_bytes()).sum();
         self.trunk_vram_bytes
             + self.lora_vram_bytes
+            + self.ortho_proj_vram_bytes
+            + self.router_steer_vram_bytes
             + self.kv.total_vram_bytes()
             + extra_kv_bytes
             + self.vcache.total_vram_bytes

@@ -1,7 +1,9 @@
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::{CudaContext, CudaStream};
+use ti_engram::graft::apply_engram_gate_inject_f64;
 use ti_format::gguf::GgmlType;
+use ti_format::router_steer::RouterSteerSpace;
 use ti_moe::dax_throttle::apply_cache_prior_rerank;
 use ti_nemochonk::config::{
     ExpertGatingFunc, NemoChonkConfig, NemoChonkKvQuant, NemoChonkRuntimeConfig,
@@ -12,14 +14,16 @@ use ti_nemochonk::cpu_moe::{
 };
 use ti_nemochonk::forward_cpu::{
     forward_token_cpu_with_lora, forward_token_cpu_with_opts, gdp_step_cpu, mqa_dsa_step_cpu,
-    wide_residual_read, wide_residual_write, CpuFfnWeights, CpuLoraPair, CpuMixerWeights,
-    GdpCpuWeights, LatentMoeCpuWeights, LayerCpuLora, MqaDsaCpuWeights, MtpCpuWeights,
-    NemoChonkCpuModel, RawWeightMatrix, RoutedExpertsStorage, TrunkCpuLayer, WideResFfnWeights,
+    route_nemochonk_topk_steered, wide_residual_read, wide_residual_write, CpuFfnWeights,
+    CpuLoraPair, CpuMixerWeights, GdpCpuWeights, LatentMoeCpuWeights, LayerCpuLora,
+    MqaDsaCpuWeights, MtpCpuWeights, NemoChonkCpuModel, RawWeightMatrix, RoutedExpertsStorage,
+    TrunkCpuLayer, WideResFfnWeights,
 };
 use ti_nemochonk::ptx::{
     validate_smem_caps, MoePlanPublishGrouped4Args, MoePlanPublishGrouped8Args, Mxfp4WeightLayout,
-    NcMoeGroup4Desc, NcMoeGroup8Desc, NcMoeTopKDesc, NemoChonkPtx, SpanExpertTcSpec,
-    NC_BLOCK_Q8_1_BYTES, NC_MOE_GROUP8_MAX, NC_Q4_K_BLOCK_BYTES,
+    NcCompactLogitsWire, NcMoeGroup4Desc, NcMoeGroup8Desc, NcMoeTopKDesc, NemoChonkPtx,
+    SpanExpertTcSpec, NC_BLOCK_Q8_1_BYTES, NC_COMPACT_LOGITS_PARTS, NC_LOGITS_TOPK_MAX,
+    NC_MOE_GROUP8_MAX, NC_Q4_K_BLOCK_BYTES,
 };
 use ti_nemochonk::quants::{
     bf16_to_f32, dequantize_row_q4_k, dequantize_row_q8_0, f32_to_bf16, layernorm_f32,
@@ -3978,6 +3982,410 @@ fn test_wave_a4_router_grouped4_coexec_span(
     Ok(())
 }
 
+fn test_wave_a9_engram_gate_inject(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    let mut rng = Lcg(0xA9_E1_64A3);
+    let n_streams = 3usize;
+    let rms_eps = 1e-5f32;
+    let tau = 0.05f32;
+
+    for &(m, d, shared_key, smooth_temp) in &[
+        (1usize, 256usize, true, 0.0f32),
+        (4, 256, true, 0.0),
+        (4, 256, false, 0.01),
+        (17, 256, true, 0.0),
+        (4, 130, true, 0.01),
+    ] {
+        let kv_blocks = if shared_key { 2 } else { n_streams + 1 };
+        let kv_stride = kv_blocks * d;
+        let smask = if shared_key {
+            vec![0.0f32, 0.0f32, 1.0f32]
+        } else {
+            vec![0.5f32, 0.0f32, 1.0f32]
+        };
+        let mut streams = rng.vec_f32(m * n_streams * d, 0.6);
+        let mut kv_out = rng.vec_f32(m * kv_stride, 0.5);
+        let mut w_gate = rng.vec_f32(n_streams * d, 0.8);
+        let mut keep = vec![1.0f32; m];
+        let mut alphas = vec![0.8f32; m];
+
+        if m >= 4 {
+            alphas[0] = 0.0;
+            keep[1] = 0.0;
+            let k2_off = 2 * kv_stride + if shared_key { 0 } else { 2 * d };
+            for i in 0..d {
+                kv_out[k2_off + i] = 0.0;
+            }
+            let x3_off = (3 * n_streams + 2) * d;
+            let k3_off = 3 * kv_stride + if shared_key { 0 } else { 2 * d };
+            for i in 0..d {
+                streams[x3_off + i] = 1.0;
+                kv_out[k3_off + i] = -1.0;
+                w_gate[2 * d + i] = 4.0;
+            }
+        }
+
+        let orig_streams = streams.clone();
+        let mut ref_streams_f64: Vec<f64> = streams.iter().map(|&v| v as f64).collect();
+        let kv_f64: Vec<f64> = kv_out.iter().map(|&v| v as f64).collect();
+        let wg_f64: Vec<f64> = w_gate.iter().map(|&v| v as f64).collect();
+        let sm_f64: Vec<f64> = smask.iter().map(|&v| v as f64).collect();
+        for t in 0..m {
+            apply_engram_gate_inject_f64(
+                &mut ref_streams_f64[t * n_streams * d..(t + 1) * n_streams * d],
+                &kv_f64[t * kv_stride..(t + 1) * kv_stride],
+                &wg_f64,
+                &sm_f64,
+                keep[t] as f64,
+                alphas[t] as f64,
+                d,
+                n_streams,
+                shared_key,
+                rms_eps as f64,
+                tau as f64,
+                smooth_temp as f64,
+            )?;
+        }
+
+        let d_streams = ctx.alloc_bytes(streams.len() * 4)?;
+        let d_kv = ctx.alloc_bytes(kv_out.len() * 4)?;
+        let d_wg = ctx.alloc_bytes(w_gate.len() * 4)?;
+        let d_sm = ctx.alloc_bytes(smask.len() * 4)?;
+        let d_keep = ctx.alloc_bytes(keep.len() * 4)?;
+        let d_alpha = ctx.alloc_bytes(alphas.len() * 4)?;
+        d_streams.upload_async(&streams, stream)?;
+        d_kv.upload_async(&kv_out, stream)?;
+        d_wg.upload_async(&w_gate, stream)?;
+        d_sm.upload_async(&smask, stream)?;
+        d_keep.upload_async(&keep, stream)?;
+        d_alpha.upload_async(&alphas, stream)?;
+
+        ptx.engram_gate_inject_f32(
+            d_streams.as_device_ptr(),
+            d_kv.as_device_ptr(),
+            d_wg.as_device_ptr(),
+            d_sm.as_device_ptr(),
+            d_keep.as_device_ptr(),
+            d_alpha.as_device_ptr(),
+            m,
+            d,
+            n_streams,
+            shared_key,
+            rms_eps,
+            tau,
+            smooth_temp,
+            stream,
+        )?;
+        let mut gpu_streams = vec![0.0f32; streams.len()];
+        d_streams.download_async(&mut gpu_streams, stream)?;
+        stream.synchronize()?;
+
+        if m >= 4 {
+            for &noop_row in &[0usize, 1usize] {
+                let off = noop_row * n_streams * d;
+                for i in 0..(n_streams * d) {
+                    if gpu_streams[off + i].to_bits() != orig_streams[off + i].to_bits() {
+                        return Err(format!(
+                            "engram_gate_inject noop row={noop_row} (m={m},d={d},sk={shared_key}) not bit-exact at {i}"
+                        ));
+                    }
+                }
+            }
+            if smooth_temp == 0.0 {
+                let s2_off = (3 * n_streams + 2) * d;
+                for i in 0..d {
+                    if gpu_streams[s2_off + i].to_bits() != orig_streams[s2_off + i].to_bits() {
+                        return Err(format!(
+                            "engram_gate_inject sparse-skip row=3 (m={m},d={d},sk={shared_key}) not bit-exact at {i}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut max_err = 0.0f64;
+        for i in 0..gpu_streams.len() {
+            let g = gpu_streams[i];
+            if !g.is_finite() {
+                return Err(format!(
+                    "engram_gate_inject non-finite output at {i} (m={m},d={d},sk={shared_key})"
+                ));
+            }
+            let err = (g as f64 - ref_streams_f64[i]).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        if max_err > 1e-5 {
+            return Err(format!(
+                "engram_gate_inject (m={m},d={d},sk={shared_key},st={smooth_temp}) max_err={max_err:.6e} > 1e-5"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn test_wave_a9_compact_logits_z(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    let mut rng = Lcg(0xA9_C0_1199);
+    let vocab = 16_389usize;
+    for &(m, greedy_only) in &[(1usize, true), (4, true), (1, false), (4, false)] {
+        let mut logits = rng.vec_f32(m * vocab, 3.0);
+        for r in 0..m {
+            logits[r * vocab + (r * 313 + 7) % vocab] = 9.5 + r as f32;
+            logits[r * vocab + (r * 733 + 19) % vocab] = 8.2 + r as f32;
+        }
+        let inv_temps: Vec<f32> = if greedy_only {
+            vec![0.0f32; m]
+        } else {
+            (0..m)
+                .map(|r| match r % 3 {
+                    0 => 1.0f32 / 0.7f32,
+                    1 => 1.0f32,
+                    _ => 0.0f32,
+                })
+                .collect()
+        };
+        let top_k = if greedy_only { 1 } else { NC_LOGITS_TOPK_MAX };
+
+        let d_logits = ctx.alloc_bytes(logits.len() * 4)?;
+        let d_inv = ctx.alloc_bytes(m * 4)?;
+        let d_pmax = ctx.alloc_bytes(m * NC_COMPACT_LOGITS_PARTS * 4)?;
+        let d_psum = ctx.alloc_bytes(m * NC_COMPACT_LOGITS_PARTS * 4)?;
+        let d_pids = ctx.alloc_bytes(m * NC_COMPACT_LOGITS_PARTS * NC_LOGITS_TOPK_MAX * 4)?;
+        let d_pvals = ctx.alloc_bytes(m * NC_COMPACT_LOGITS_PARTS * NC_LOGITS_TOPK_MAX * 4)?;
+        let d_out = ctx.alloc_bytes(m * core::mem::size_of::<NcCompactLogitsWire>())?;
+        d_logits.upload_async(&logits, stream)?;
+        d_inv.upload_async(&inv_temps, stream)?;
+
+        ptx.logits_topk64_z(
+            d_logits.as_device_ptr(),
+            d_inv.as_device_ptr(),
+            0.0,
+            top_k,
+            d_pmax.as_device_ptr(),
+            d_psum.as_device_ptr(),
+            d_pids.as_device_ptr(),
+            d_pvals.as_device_ptr(),
+            d_out.as_device_ptr(),
+            m,
+            vocab,
+            NC_COMPACT_LOGITS_PARTS,
+            stream,
+        )?;
+        let mut wires = vec![NcCompactLogitsWire::default(); m];
+        d_out.download_async(&mut wires, stream)?;
+        stream.synchronize()?;
+
+        for r in 0..m {
+            let row = &logits[r * vocab..(r + 1) * vocab];
+            let mut sorted: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+            sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let (pairs, z_gpu) = wires[r].to_pairs_and_z(vocab);
+            let inv_t = inv_temps[r];
+            let exp_k = if inv_t <= 0.0 || top_k <= 1 { 1 } else { top_k };
+            if pairs.len() != exp_k {
+                return Err(format!(
+                    "compact_logits_z (m={m},r={r}) pairs len {} != {exp_k}",
+                    pairs.len()
+                ));
+            }
+            for j in 0..exp_k {
+                if pairs[j].0 != sorted[j].0 || pairs[j].1.to_bits() != sorted[j].1.to_bits() {
+                    return Err(format!(
+                        "compact_logits_z (m={m},r={r}) rank {j} mismatch: got {:?} vs ref {:?}",
+                        pairs[j], sorted[j]
+                    ));
+                }
+            }
+            if inv_t > 0.0 && exp_k > 1 {
+                let max_l = sorted[0].1 as f64;
+                let mut z_ref = 0.0f64;
+                for &v in row {
+                    let d_val = ((v as f64) - max_l) * (inv_t as f64);
+                    if d_val > -60.0 {
+                        z_ref += d_val.exp();
+                    }
+                }
+                let rel = (z_gpu - z_ref).abs() / z_ref.max(1e-12);
+                if rel > 1e-4 {
+                    return Err(format!(
+                        "compact_logits_z (m={m},r={r}) sum_exp rel_err={rel:.6e} > 1e-4 (gpu={z_gpu}, ref={z_ref})"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn test_wave_a9_steer_moe_router(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    let mut rng = Lcg(0xA9_57_EE12);
+    let m = 4usize;
+    let d = 256usize;
+    let n_exp = 64usize;
+    let top_k = 6usize;
+    let scale = 3.16f32;
+    let gate_w = rng.f32_matrix(n_exp, d, 0.12);
+    let x_rt = rng.vec_f32(m * d, 0.45);
+    let bias = rng.vec_f32(n_exp, 0.08);
+    let steer_bias = rng.vec_f32(n_exp, 0.35);
+    let steer_scales = vec![0.0f32, 0.5, 1.0, 2.5];
+
+    let mut logits = vec![0.0f32; m * n_exp];
+    for t in 0..m {
+        for e in 0..n_exp {
+            let mut acc = 0.0f64;
+            for c in 0..d {
+                let off = (e * d + c) * 4;
+                let w = f32::from_le_bytes([
+                    gate_w.raw[off],
+                    gate_w.raw[off + 1],
+                    gate_w.raw[off + 2],
+                    gate_w.raw[off + 3],
+                ]);
+                acc += (w as f64) * (x_rt[t * d + c] as f64);
+            }
+            logits[t * n_exp + e] = acc as f32;
+        }
+    }
+
+    let d_gw = ctx.alloc_bytes(gate_w.raw.len())?;
+    let d_x = ctx.alloc_bytes(x_rt.len() * 4)?;
+    let d_logits = ctx.alloc_bytes(logits.len() * 4)?;
+    let d_bias = ctx.alloc_bytes(bias.len() * 4)?;
+    let d_sb = ctx.alloc_bytes(steer_bias.len() * 4)?;
+    let d_ss = ctx.alloc_bytes(steer_scales.len() * 4)?;
+    let d_ids_base = ctx.alloc_bytes(m * top_k * 4)?;
+    let d_ws_base = ctx.alloc_bytes(m * top_k * 4)?;
+    let d_ids_st = ctx.alloc_bytes(m * top_k * 4)?;
+    let d_ws_st = ctx.alloc_bytes(m * top_k * 4)?;
+    let d_ids_gm = ctx.alloc_bytes(m * top_k * 4)?;
+    let d_ws_gm = ctx.alloc_bytes(m * top_k * 4)?;
+    d_gw.upload_async(&gate_w.raw, stream)?;
+    d_x.upload_async(&x_rt, stream)?;
+    d_logits.upload_async(&logits, stream)?;
+    d_bias.upload_async(&bias, stream)?;
+    d_sb.upload_async(&steer_bias, stream)?;
+    d_ss.upload_async(&steer_scales, stream)?;
+
+    for &space in &[RouterSteerSpace::Selection, RouterSteerSpace::Logit] {
+        ptx.moe_router_topk(
+            d_logits.as_device_ptr(),
+            d_bias.as_device_ptr(),
+            d_ids_base.as_device_ptr(),
+            d_ws_base.as_device_ptr(),
+            m,
+            n_exp,
+            top_k,
+            RouterBiasSpace::Score,
+            true,
+            scale,
+            stream,
+        )?;
+        ptx.moe_router_topk_steered(
+            d_logits.as_device_ptr(),
+            d_bias.as_device_ptr(),
+            d_ids_st.as_device_ptr(),
+            d_ws_st.as_device_ptr(),
+            m,
+            n_exp,
+            top_k,
+            RouterBiasSpace::Score,
+            true,
+            scale,
+            d_sb.as_device_ptr(),
+            d_ss.as_device_ptr(),
+            space.is_logit_space(),
+            stream,
+        )?;
+        ptx.moe_router_gemv_topk_steered(
+            d_gw.as_device_ptr(),
+            d_x.as_device_ptr(),
+            d_bias.as_device_ptr(),
+            d_ids_gm.as_device_ptr(),
+            d_ws_gm.as_device_ptr(),
+            m,
+            d,
+            n_exp,
+            top_k,
+            RouterBiasSpace::Score,
+            true,
+            scale,
+            d_sb.as_device_ptr(),
+            d_ss.as_device_ptr(),
+            space.is_logit_space(),
+            stream,
+        )?;
+        let mut ids_b = vec![0i32; m * top_k];
+        let mut ws_b = vec![0.0f32; m * top_k];
+        let mut ids_s = vec![0i32; m * top_k];
+        let mut ws_s = vec![0.0f32; m * top_k];
+        let mut ids_g = vec![0i32; m * top_k];
+        let mut ws_g = vec![0.0f32; m * top_k];
+        d_ids_base.download_async(&mut ids_b, stream)?;
+        d_ws_base.download_async(&mut ws_b, stream)?;
+        d_ids_st.download_async(&mut ids_s, stream)?;
+        d_ws_st.download_async(&mut ws_s, stream)?;
+        d_ids_gm.download_async(&mut ids_g, stream)?;
+        d_ws_gm.download_async(&mut ws_g, stream)?;
+        stream.synchronize()?;
+
+        for j in 0..top_k {
+            if ids_s[j] != ids_b[j] || ws_s[j].to_bits() != ws_b[j].to_bits() {
+                return Err(format!(
+                    "steer_moe_router row=0 (s=0.0, space={space:?}) not bit-exact at slot {j}"
+                ));
+            }
+        }
+        let mut ref_out = vec![(0usize, 0.0f32); top_k];
+        for t in 0..m {
+            route_nemochonk_topk_steered(
+                &logits[t * n_exp..(t + 1) * n_exp],
+                &bias,
+                RouterBiasSpace::Score,
+                Some(&steer_bias),
+                steer_scales[t],
+                space,
+                top_k,
+                true,
+                scale,
+                &mut ref_out,
+            )?;
+            for j in 0..top_k {
+                let idx = t * top_k + j;
+                if ids_s[idx] != ref_out[j].0 as i32
+                    || (ws_s[idx] - ref_out[j].1).abs() > 1e-4
+                {
+                    return Err(format!(
+                        "steer_moe_router topk mismatch (space={space:?},t={t},j={j}): gpu=({},{}) ref={:?}",
+                        ids_s[idx], ws_s[idx], ref_out[j]
+                    ));
+                }
+                if ids_g[idx] != ref_out[j].0 as i32
+                    || (ws_g[idx] - ref_out[j].1).abs() > 1e-4
+                {
+                    return Err(format!(
+                        "steer_moe_router gemv mismatch (space={space:?},t={t},j={j}): gpu=({},{}) ref={:?}",
+                        ids_g[idx], ws_g[idx], ref_out[j]
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     validate_smem_caps()?;
     let info = {
@@ -3997,6 +4405,9 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
         test_lora_r8_kernels(&ctx, &ptx, &stream)?;
         test_wave_a4_q4_k_and_shortlist(&ctx, &ptx, &cublas, &stream)?;
         test_wave_a4_router_grouped4_coexec_span(&ctx, &ptx, &cublas, &stream)?;
+        test_wave_a9_engram_gate_inject(&ctx, &ptx, &stream)?;
+        test_wave_a9_compact_logits_z(&ctx, &ptx, &stream)?;
+        test_wave_a9_steer_moe_router(&ctx, &ptx, &stream)?;
         stream.synchronize()?;
         info
     };
@@ -4006,7 +4417,7 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     test_whole_graph_vs_eager()?;
 
     println!(
-        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+wave_a4_q4k_shortlist_cache_prior_grouped4_coexec_span+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify+layer_major_span_vs_chunk+whole_graph_vs_eager",
+        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+wave_a4_q4k_shortlist_cache_prior_grouped4_coexec_span+wave_a9_engram_gate_inject+wave_a9_compact_logits_z+wave_a9_steer_moe_router+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify+layer_major_span_vs_chunk+whole_graph_vs_eager",
         info.name, info.cc_major, info.cc_minor, info.sms
     );
     Ok(())

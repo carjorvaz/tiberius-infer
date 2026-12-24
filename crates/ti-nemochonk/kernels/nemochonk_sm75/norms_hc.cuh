@@ -727,4 +727,145 @@ __global__ void __launch_bounds__(256, 4) k_nc_scatter_add_weighted_f32(
     }
 }
 
+__global__ void __launch_bounds__(256, 4) k_nc_engram_gate_inject_f32(
+    float* __restrict__ streams,
+    const float* __restrict__ kv_out,
+    const float* __restrict__ w_gate,
+    const float* __restrict__ smask,
+    const float* __restrict__ keep,
+    const float* __restrict__ row_alphas,
+    int M,
+    int D,
+    int n_streams,
+    int shared_key,
+    float rms_eps,
+    float tau,
+    float smooth_temp
+) {
+    __shared__ float s_x[8];
+    __shared__ float s_k[8];
+    __shared__ float s_dot[8];
+    __shared__ float s_scale;
+
+    const int t = (int)blockIdx.x;
+    if (t >= M || D <= 0 || n_streams <= 0) {
+        return;
+    }
+    const float alpha_t = __ldg(row_alphas + t);
+    const float keep_t = __ldg(keep + t);
+    if (alpha_t == 0.0f || keep_t == 0.0f) {
+        return;
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const size_t kv_stride = (size_t)(shared_key != 0 ? 2 : (n_streams + 1)) * (size_t)D;
+    const float* kv_t = kv_out + (size_t)t * kv_stride;
+    const float* val_t = kv_t + (size_t)(shared_key != 0 ? 1 : n_streams) * (size_t)D;
+    const float inv_sqrt_d = rsqrtf((float)D);
+    const int d4_cnt = D >> 2;
+
+    for (int s = 0; s < n_streams; ++s) {
+        const float sm = __ldg(smask + s);
+        if (sm == 0.0f) {
+            continue;
+        }
+        float* x_s = streams + ((size_t)t * (size_t)n_streams + (size_t)s) * (size_t)D;
+        const float* k_s = kv_t + (size_t)(shared_key != 0 ? 0 : s) * (size_t)D;
+        const float* g_s = w_gate + (size_t)s * (size_t)D;
+
+        float ss_x = 0.0f;
+        float ss_k = 0.0f;
+        float raw_dot = 0.0f;
+        const bool vec4 = ((D & 3) == 0)
+            && ((((uintptr_t)x_s | (uintptr_t)k_s | (uintptr_t)g_s) & 15u) == 0u);
+        if (vec4) {
+            const float4* x4 = reinterpret_cast<const float4*>(x_s);
+            const float4* k4 = reinterpret_cast<const float4*>(k_s);
+            const float4* g4 = reinterpret_cast<const float4*>(g_s);
+            for (int i = tid; i < d4_cnt; i += 256) {
+                const float4 xv = x4[i];
+                const float4 kv = __ldg(k4 + i);
+                const float4 gv = __ldg(g4 + i);
+                ss_x = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss_x))));
+                ss_k = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, fmaf(kv.w, kv.w, ss_k))));
+                raw_dot = fmaf(xv.x * kv.x, gv.x, fmaf(xv.y * kv.y, gv.y, fmaf(xv.z * kv.z, gv.z, fmaf(xv.w * kv.w, gv.w, raw_dot))));
+            }
+        } else {
+            for (int d = tid; d < D; d += 256) {
+                const float xv = x_s[d];
+                const float kv = __ldg(k_s + d);
+                const float gv = __ldg(g_s + d);
+                ss_x = fmaf(xv, xv, ss_x);
+                ss_k = fmaf(kv, kv, ss_k);
+                raw_dot = fmaf(xv * kv, gv, raw_dot);
+            }
+        }
+
+        ss_x = nc_warp_reduce_sum(ss_x);
+        ss_k = nc_warp_reduce_sum(ss_k);
+        raw_dot = nc_warp_reduce_sum(raw_dot);
+        if (lane == 0) {
+            s_x[wid] = ss_x;
+            s_k[wid] = ss_k;
+            s_dot[wid] = raw_dot;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            float tx = (lane < 8) ? s_x[lane] : 0.0f;
+            float tk = (lane < 8) ? s_k[lane] : 0.0f;
+            float td = (lane < 8) ? s_dot[lane] : 0.0f;
+            tx = nc_warp_reduce_sum(tx);
+            tk = nc_warp_reduce_sum(tk);
+            td = nc_warp_reduce_sum(td);
+            if (lane == 0) {
+                const float inv_x = rsqrtf((tx / (float)D) + rms_eps);
+                const float inv_k = rsqrtf((tk / (float)D) + rms_eps);
+                const float dot = td * inv_x * inv_k * inv_sqrt_d;
+                const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+                const float smag = (dot < 0.0f) ? -mag : mag;
+                const float g_sig = 1.0f / (1.0f + expf(-smag));
+                float g_eff;
+                if (smooth_temp > 0.0f) {
+                    const float z = (g_sig - tau) / smooth_temp;
+                    const float sig = 1.0f / (1.0f + expf(-z));
+                    const float ind = fminf(1.0f, fmaxf(0.0f, 1.03019738f * sig - 0.03019738f));
+                    g_eff = fminf(1.0f, fmaxf(0.0f, g_sig * ind));
+                } else {
+                    g_eff = fminf(1.0f, fmaxf(0.0f, g_sig - tau));
+                }
+                s_scale = g_eff * sm * keep_t * alpha_t;
+            }
+        }
+        __syncthreads();
+
+        const float scale = s_scale;
+        if (scale != 0.0f) {
+            const bool vec4_v = ((D & 3) == 0) && ((((uintptr_t)x_s | (uintptr_t)val_t) & 15u) == 0u);
+            if (vec4_v) {
+                float4* x4 = reinterpret_cast<float4*>(x_s);
+                const float4* v4 = reinterpret_cast<const float4*>(val_t);
+                for (int i = tid; i < d4_cnt; i += 256) {
+                    float4 xv = x4[i];
+                    const float4 vv = __ldg(v4 + i);
+                    xv.x = fmaf(scale, vv.x, xv.x);
+                    xv.y = fmaf(scale, vv.y, xv.y);
+                    xv.z = fmaf(scale, vv.z, xv.z);
+                    xv.w = fmaf(scale, vv.w, xv.w);
+                    x4[i] = xv;
+                }
+            } else {
+                for (int d = tid; d < D; d += 256) {
+                    x_s[d] = fmaf(scale, __ldg(val_t + d), x_s[d]);
+                }
+            }
+        }
+        if (s + 1 < n_streams) {
+            __syncthreads();
+        }
+    }
+}
+
 }

@@ -6,9 +6,11 @@ Zero external dependencies (Python 3.9+ stdlib only).
 Modes:
   --audit-ptx FILE...       Audit compiled .ptx files (non-empty, zero sm_80+ ops, static SMEM <= 17,920 B,
                             and .extern .shared dynamic-SMEM detection + optional budget enforcement).
+  --audit-spills FILE...    Compile production .ptx files via `ptxas -O3 -arch=sm_75 -v` in parallel and fail on any spill.
+  --audit-sass-ur FILE...   Compile .ptx -> .cubin and run `cuobjdump -sass` to report per-kernel R/UR usage and uniform %.
   --audit-vbmi BIN...       Audit compiled x86_64 binaries in parallel via `objdump -d` for banned VBMI/VBMI2 opcodes.
   --audit-sources [ROOT]    Audit Rust + CUDA sources for static/dynamic SMEM launch expressions > 17,920 B.
-  --self-test               Run built-in self-tests covering all static/dynamic SMEM, PTX, and VBMI rules.
+  --self-test               Run built-in self-tests covering all static/dynamic SMEM, PTX, spill/UR, and VBMI rules.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -126,6 +129,54 @@ _RUST_LAUNCH_RE = re.compile(r"\.launch\s*\(")
 _RUST_INT_SUFFIX_RE = re.compile(r"\b(0[xX][0-9a-fA-F_]+|[0-9][0-9_]*)(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)\b")
 _RUST_AS_CAST_RE = re.compile(r"\bas\s+(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|c_int|c_uint)\b")
 _CUDA_EXTERN_SHARED_RE = re.compile(r"\bextern\s+__shared__\b")
+
+BENCH_ONLY_PTX_NAMES = frozenset({"sm75_moe_bench.ptx"})
+_PTXAS_ENTRY_RE = re.compile(r"Compiling entry function '([^']+)'")
+_PTXAS_FUNC_PROPS_RE = re.compile(r"Function properties for\s+(\S+)")
+_PTXAS_STACK_SPILL_RE = re.compile(
+    r"(\d+)\s+bytes\s+stack\s+frame,\s*(\d+)\s+bytes\s+spill\s+stores,\s*(\d+)\s+bytes\s+spill\s+loads"
+)
+_PTXAS_USED_REGS_RE = re.compile(r"Used\s+(\d+)\s+registers\b")
+_PTXAS_SMEM_RE = re.compile(r"(\d+)\s+bytes\s+smem\b")
+_SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*(\S+)")
+_SASS_INST_RE = re.compile(
+    r"^\s*/\*[0-9a-fA-F]+\*/\s+(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]*)\b(.*)$"
+)
+_SASS_R_REG_RE = re.compile(r"\bR(\d+)\b")
+_SASS_UR_REG_RE = re.compile(r"\bUR(\d+)\b")
+_SASS_UNIFORM_OP_RE = re.compile(
+    r"^U(?:LDC|MOV|IADD3|IMAD|LEA|LOP3|SHF|SHL|SHR|SETP|PLOP3|PERM|FLO|BREV|POPC|IMNMX|VOTE|SEL|S2R)\b"
+)
+
+
+@dataclass
+class PtxasKernelStats:
+    name: str
+    regs: int = 0
+    smem_bytes: int = 0
+    stack_frame_bytes: int = 0
+    spill_stores: int = 0
+    spill_loads: int = 0
+
+    @property
+    def has_spill(self) -> bool:
+        return self.spill_stores > 0 or self.spill_loads > 0
+
+
+@dataclass
+class SassUrStats:
+    name: str
+    r_used: int
+    ur_used: int
+    total_insts: int
+    uniform_insts: int
+    regs_ptxas: int = 0
+    spill_stores: int = 0
+    spill_loads: int = 0
+
+    @property
+    def uniform_inst_pct(self) -> float:
+        return (100.0 * self.uniform_insts / self.total_insts) if self.total_insts > 0 else 0.0
 
 
 @dataclass
@@ -1040,6 +1091,303 @@ def audit_vbmi_binaries(bin_paths: Sequence[Path], jobs: Optional[int] = None) -
     return len(errors) == 0, errors
 
 
+def _find_cuda_tool(tool_name: str) -> Optional[str]:
+    found = shutil.which(tool_name)
+    if found:
+        return found
+    for env_key in ("CUDA_HOME", "CUDA_PATH"):
+        base = os.environ.get(env_key, "").strip()
+        if base:
+            cand = Path(base) / "bin" / tool_name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return None
+
+
+def parse_ptxas_verbose_output(stderr_text: str) -> List[PtxasKernelStats]:
+    kernels: Dict[str, PtxasKernelStats] = {}
+    cur_entry: Optional[str] = None
+    cur_props: Optional[str] = None
+    for raw in stderr_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m_entry = _PTXAS_ENTRY_RE.search(line)
+        if m_entry:
+            kname = m_entry.group(1)
+            cur_entry = kname
+            cur_props = kname
+            kernels.setdefault(kname, PtxasKernelStats(name=kname))
+            continue
+        m_props = _PTXAS_FUNC_PROPS_RE.search(line)
+        if m_props:
+            fname = m_props.group(1)
+            cur_props = fname
+            kernels.setdefault(fname, PtxasKernelStats(name=fname))
+            continue
+        m_spill = _PTXAS_STACK_SPILL_RE.search(line)
+        if m_spill:
+            target = cur_props or cur_entry
+            if target is not None:
+                st = kernels.setdefault(target, PtxasKernelStats(name=target))
+                st.stack_frame_bytes = max(st.stack_frame_bytes, int(m_spill.group(1)))
+                st.spill_stores = max(st.spill_stores, int(m_spill.group(2)))
+                st.spill_loads = max(st.spill_loads, int(m_spill.group(3)))
+        m_regs = _PTXAS_USED_REGS_RE.search(line)
+        if m_regs:
+            target = cur_entry or cur_props
+            if target is not None:
+                st = kernels.setdefault(target, PtxasKernelStats(name=target))
+                st.regs = max(st.regs, int(m_regs.group(1)))
+                m_sm = _PTXAS_SMEM_RE.search(line)
+                if m_sm:
+                    st.smem_bytes = max(st.smem_bytes, int(m_sm.group(1)))
+    return list(kernels.values())
+
+
+def parse_cuobjdump_sass_ur(
+    sass_text: str,
+    ptxas_stats: Optional[Dict[str, PtxasKernelStats]] = None,
+) -> List[SassUrStats]:
+    stats_map = ptxas_stats or {}
+    out: List[SassUrStats] = []
+    cur_name: Optional[str] = None
+    max_r = -1
+    max_ur = -1
+    total_insts = 0
+    uniform_insts = 0
+
+    def _flush() -> None:
+        nonlocal cur_name, max_r, max_ur, total_insts, uniform_insts
+        if cur_name is None:
+            return
+        ps = stats_map.get(cur_name)
+        r_used = (max_r + 1) if max_r >= 0 else 0
+        ur_used = (max_ur + 1) if max_ur >= 0 else 0
+        out.append(
+            SassUrStats(
+                name=cur_name,
+                r_used=r_used,
+                ur_used=ur_used,
+                total_insts=total_insts,
+                uniform_insts=uniform_insts,
+                regs_ptxas=ps.regs if ps is not None else r_used,
+                spill_stores=ps.spill_stores if ps is not None else 0,
+                spill_loads=ps.spill_loads if ps is not None else 0,
+            )
+        )
+        cur_name = None
+        max_r = -1
+        max_ur = -1
+        total_insts = 0
+        uniform_insts = 0
+
+    for raw in sass_text.splitlines():
+        m_fn = _SASS_FUNC_RE.match(raw)
+        if m_fn:
+            _flush()
+            cur_name = m_fn.group(1)
+            continue
+        if cur_name is None:
+            continue
+        m_inst = _SASS_INST_RE.match(raw)
+        if not m_inst:
+            continue
+        op = m_inst.group(1)
+        rest = m_inst.group(2)
+        if op == "NOP" or op.startswith("NOP."):
+            continue
+        total_insts += 1
+        if op.startswith("U") and (
+            _SASS_UNIFORM_OP_RE.match(op) or _SASS_UR_REG_RE.search(rest) or re.search(r"\bUP\d+\b", rest)
+        ):
+            uniform_insts += 1
+        for rm in _SASS_R_REG_RE.finditer(rest):
+            idx = int(rm.group(1))
+            if idx > max_r:
+                max_r = idx
+        for urm in _SASS_UR_REG_RE.finditer(rest):
+            idx = int(urm.group(1))
+            if idx > max_ur:
+                max_ur = idx
+
+    _flush()
+    return out
+
+
+def _compile_ptx_for_spills(
+    ptx_path: Path,
+    ptxas_bin: str,
+    arch: str = "sm_75",
+) -> Tuple[str, List[PtxasKernelStats], Optional[str]]:
+    if not ptx_path.is_file():
+        return str(ptx_path), [], f"missing PTX file: {ptx_path}"
+    if ptx_path.stat().st_size == 0:
+        return str(ptx_path), [], f"empty PTX file: {ptx_path}"
+    with tempfile.TemporaryDirectory(prefix="ptx_spill_") as td:
+        cubin = Path(td) / (ptx_path.stem + ".cubin")
+        proc = subprocess.run(
+            [ptxas_bin, "-O3", f"-arch={arch}", "-v", str(ptx_path), "-o", str(cubin)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        if proc.returncode != 0:
+            tail = " | ".join(ln.strip() for ln in combined.splitlines()[-6:] if ln.strip())
+            return str(ptx_path), [], f"ptxas failed (rc={proc.returncode}) on {ptx_path.name}: {tail}"
+        return str(ptx_path), parse_ptxas_verbose_output(combined), None
+
+
+def audit_ptx_spills(
+    ptx_paths: Sequence[Path],
+    *,
+    arch: str = "sm_75",
+    jobs: Optional[int] = None,
+    include_bench: bool = False,
+) -> Tuple[bool, List[Dict[str, Any]], List[str]]:
+    ptxas_bin = _find_cuda_tool("ptxas")
+    if not ptxas_bin:
+        return False, [], ["ptxas not found in PATH or CUDA_HOME/bin"]
+    filtered: List[Path] = []
+    skipped: List[str] = []
+    for p in ptx_paths:
+        if not include_bench and p.name in BENCH_ONLY_PTX_NAMES:
+            skipped.append(p.name)
+            continue
+        filtered.append(p)
+    if not filtered:
+        return False, [], [f"no production PTX files to audit (skipped={skipped})"]
+    max_workers = jobs or max(1, min(len(filtered), os.cpu_count() or 4))
+    errors: List[str] = []
+    reports: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(_compile_ptx_for_spills, p, ptxas_bin, arch) for p in filtered]
+        for fut in futs:
+            pstr, kstats, err = fut.result()
+            pname = Path(pstr).name
+            spillers = [k for k in kstats if k.has_spill]
+            if err:
+                errors.append(err)
+            for sp in spillers:
+                errors.append(
+                    f"{pname} kernel `{sp.name}` spilled: regs={sp.regs}, "
+                    f"stack={sp.stack_frame_bytes} B, spill_stores={sp.spill_stores} B, "
+                    f"spill_loads={sp.spill_loads} B"
+                )
+            reports.append(
+                {
+                    "path": pstr,
+                    "kernels": len(kstats),
+                    "spilling_kernels": [
+                        {
+                            "name": k.name,
+                            "regs": k.regs,
+                            "stack_frame_bytes": k.stack_frame_bytes,
+                            "spill_stores": k.spill_stores,
+                            "spill_loads": k.spill_loads,
+                        }
+                        for k in spillers
+                    ],
+                    "max_regs": max((k.regs for k in kstats), default=0),
+                    "error": err,
+                }
+            )
+    return len(errors) == 0, reports, errors
+
+
+def _audit_one_sass_ur(
+    ptx_path: Path,
+    ptxas_bin: str,
+    cuobjdump_bin: str,
+    arch: str = "sm_75",
+) -> Tuple[str, List[SassUrStats], Optional[str]]:
+    if not ptx_path.is_file():
+        return str(ptx_path), [], f"missing PTX file: {ptx_path}"
+    if ptx_path.stat().st_size == 0:
+        return str(ptx_path), [], f"empty PTX file: {ptx_path}"
+    with tempfile.TemporaryDirectory(prefix="ptx_sass_ur_") as td:
+        cubin = Path(td) / (ptx_path.stem + ".cubin")
+        p_as = subprocess.run(
+            [ptxas_bin, "-O3", f"-arch={arch}", "-v", str(ptx_path), "-o", str(cubin)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        as_out = (p_as.stderr or "") + "\n" + (p_as.stdout or "")
+        if p_as.returncode != 0:
+            tail = " | ".join(ln.strip() for ln in as_out.splitlines()[-6:] if ln.strip())
+            return str(ptx_path), [], f"ptxas failed (rc={p_as.returncode}) on {ptx_path.name}: {tail}"
+        ptxas_map = {k.name: k for k in parse_ptxas_verbose_output(as_out)}
+        p_dump = subprocess.run(
+            [cuobjdump_bin, "-sass", str(cubin)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        if p_dump.returncode != 0:
+            return (
+                str(ptx_path),
+                [],
+                f"cuobjdump -sass failed (rc={p_dump.returncode}) on {ptx_path.name}: {(p_dump.stderr or '').strip()}",
+            )
+        return str(ptx_path), parse_cuobjdump_sass_ur(p_dump.stdout or "", ptxas_map), None
+
+
+def audit_ptx_sass_ur(
+    ptx_paths: Sequence[Path],
+    *,
+    arch: str = "sm_75",
+    jobs: Optional[int] = None,
+    include_bench: bool = False,
+) -> Tuple[bool, List[Dict[str, Any]], List[str]]:
+    ptxas_bin = _find_cuda_tool("ptxas")
+    cuobjdump_bin = _find_cuda_tool("cuobjdump")
+    if not ptxas_bin:
+        return False, [], ["ptxas not found in PATH or CUDA_HOME/bin"]
+    if not cuobjdump_bin:
+        return False, [], ["cuobjdump not found in PATH or CUDA_HOME/bin"]
+    filtered = [p for p in ptx_paths if include_bench or p.name not in BENCH_ONLY_PTX_NAMES]
+    if not filtered:
+        return False, [], ["no PTX files specified for --audit-sass-ur"]
+    max_workers = jobs or max(1, min(len(filtered), os.cpu_count() or 4))
+    errors: List[str] = []
+    reports: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(_audit_one_sass_ur, p, ptxas_bin, cuobjdump_bin, arch) for p in filtered]
+        for fut in futs:
+            pstr, klist, err = fut.result()
+            if err:
+                errors.append(err)
+            reports.append(
+                {
+                    "path": pstr,
+                    "error": err,
+                    "kernels": [
+                        {
+                            "name": k.name,
+                            "r_used": k.r_used,
+                            "regs_ptxas": k.regs_ptxas,
+                            "ur_used": k.ur_used,
+                            "uniform_inst_pct": round(k.uniform_inst_pct, 2),
+                            "uniform_insts": k.uniform_insts,
+                            "total_insts": k.total_insts,
+                            "spill_stores": k.spill_stores,
+                            "spill_loads": k.spill_loads,
+                        }
+                        for k in klist
+                    ],
+                }
+            )
+    return len(errors) == 0, reports, errors
+
+
 def run_self_test() -> int:
     # 1. VBMI regex tests
     for bad_op in VBMI_OPCODES:
@@ -1324,7 +1672,50 @@ def run_self_test() -> int:
         (demo_src / "demo_cli.rs").write_text("fn main() {}\n", encoding="utf-8")
         assert discover_workspace_binaries(root) == ["ti-demo-cli"], discover_workspace_binaries(root)
 
-    print("ptx_audit self-test PASSED (VBMI + sm_75 PTX + broadcast-WAR + static/dynamic SMEM audits)")
+        # 9. ptxas -v spill parser + cuobjdump -sass UR/R parser self-tests
+        sample_ptxas = (
+            "ptxas info    : 0 bytes gmem\n"
+            "ptxas info    : Compiling entry function 'k_clean_gemv' for 'sm_75'\n"
+            "ptxas info    : Function properties for k_clean_gemv\n"
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+            "ptxas info    : Used 64 registers, 4096 bytes smem, 384 bytes cmem[0]\n"
+            "ptxas info    : Compiling entry function 'k_spilled_moe' for 'sm_75'\n"
+            "ptxas info    : Function properties for k_spilled_moe\n"
+            "    0 bytes stack frame, 28 bytes spill stores, 36 bytes spill loads\n"
+            "ptxas info    : Used 64 registers, 8192 bytes smem, 448 bytes cmem[0]\n"
+        )
+        parsed_spills = parse_ptxas_verbose_output(sample_ptxas)
+        assert len(parsed_spills) == 2, parsed_spills
+        assert parsed_spills[0].name == "k_clean_gemv" and not parsed_spills[0].has_spill
+        assert parsed_spills[0].regs == 64 and parsed_spills[0].smem_bytes == 4096
+        assert parsed_spills[1].name == "k_spilled_moe" and parsed_spills[1].has_spill
+        assert parsed_spills[1].spill_stores == 28 and parsed_spills[1].spill_loads == 36
+        assert "sm75_moe_bench.ptx" in BENCH_ONLY_PTX_NAMES
+
+        sample_sass = (
+            "\tcode for sm_75\n"
+            "\t\tFunction : k_clean_gemv\n"
+            "\t.headerflags\t@\"EF_CUDA_TEXMODE_UNIFIED\"\n"
+            "        /*0000*/                   IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28] ;\n"
+            "        /*0010*/                   ULDC.64 UR4, c[0x0][0x160] ;\n"
+            "        /*0020*/                   UIADD3 UR8, UR4, 0x10, URZ ;\n"
+            "        /*0030*/                   ULEA UR10, UR8, R0, 0x2 ;\n"
+            "        /*0040*/                   IDP.4A.S8.S8 R15, R2, R3, R15 ;\n"
+            "        /*0050*/                   NOP ;\n"
+            "        /*0060*/                   EXIT ;\n"
+        )
+        ptxas_map = {k.name: k for k in parsed_spills}
+        parsed_ur = parse_cuobjdump_sass_ur(sample_sass, ptxas_map)
+        assert len(parsed_ur) == 1, parsed_ur
+        u0 = parsed_ur[0]
+        assert u0.name == "k_clean_gemv"
+        assert u0.r_used == 16, u0
+        assert u0.ur_used == 11, u0
+        assert u0.total_insts == 6 and u0.uniform_insts == 3, u0
+        assert abs(u0.uniform_inst_pct - 50.0) < 1e-6, u0
+        assert u0.regs_ptxas == 64 and u0.spill_stores == 0 and u0.spill_loads == 0, u0
+
+    print("ptx_audit self-test PASSED (VBMI + sm_75 PTX + broadcast-WAR + static/dynamic SMEM + spill/UR audits)")
     return 0
 
 
@@ -1332,6 +1723,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Cascade Lake zero-VBMI & Turing sm_75 PTX/SMEM auditor")
     ap.add_argument("--self-test", action="store_true", help="Run built-in auditor self-tests")
     ap.add_argument("--audit-ptx", nargs="+", metavar="PTX", help="Audit compiled .ptx files")
+    ap.add_argument(
+        "--audit-spills",
+        nargs="+",
+        metavar="PTX",
+        help="Compile production .ptx files with ptxas -O3 -arch=sm_75 -v in parallel and fail on any spill",
+    )
+    ap.add_argument(
+        "--audit-sass-ur",
+        nargs="+",
+        metavar="PTX",
+        help="Compile .ptx -> .cubin and run cuobjdump -sass to report per-kernel (R_used, UR_used, uniform_inst_pct, spill)",
+    )
+    ap.add_argument(
+        "--include-bench",
+        action="store_true",
+        help="Include bench-only PTX files (e.g. sm75_moe_bench.ptx) in --audit-spills / --audit-sass-ur",
+    )
     ap.add_argument("--audit-vbmi", nargs="+", metavar="BIN", help="Audit x86_64 binaries for VBMI/VBMI2 opcodes")
     ap.add_argument(
         "--audit-vbmi-workspace",
@@ -1422,6 +1830,67 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif ok:
             total_dyn = sum(len(r.dynamic_scopes) for r in reports)
             print(f"  sm_75 PTX & SMEM audit PASS ({len(reports)} kernels clean, {total_dyn} dynamic-SMEM entries tracked)")
+
+    if args.audit_spills:
+        did_work = True
+        spill_ok, spill_reports, spill_errs = audit_ptx_spills(
+            [Path(p) for p in args.audit_spills],
+            jobs=args.jobs or None,
+            include_bench=args.include_bench,
+        )
+        if not spill_ok:
+            ok = False
+            for e in spill_errs:
+                print(f"ERROR: {e}", file=sys.stderr)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": spill_ok,
+                        "reports": spill_reports,
+                        "errors": spill_errs,
+                    },
+                    indent=2,
+                )
+            )
+        elif spill_ok:
+            tot_k = sum(r["kernels"] for r in spill_reports)
+            print(
+                f"  sm_75 ptxas spill audit PASS ({len(spill_reports)} PTX modules, {tot_k} kernels, 0 spills)"
+            )
+
+    if args.audit_sass_ur:
+        did_work = True
+        ur_ok, ur_reports, ur_errs = audit_ptx_sass_ur(
+            [Path(p) for p in args.audit_sass_ur],
+            jobs=args.jobs or None,
+            include_bench=args.include_bench,
+        )
+        if not ur_ok:
+            ok = False
+            for e in ur_errs:
+                print(f"ERROR: {e}", file=sys.stderr)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": ur_ok,
+                        "reports": ur_reports,
+                        "errors": ur_errs,
+                    },
+                    indent=2,
+                )
+            )
+        elif ur_ok:
+            for rep in ur_reports:
+                pname = Path(rep["path"]).name
+                print(f"=== SASS UR/R report: {pname} ({len(rep['kernels'])} kernels) ===")
+                print(f"{'kernel':<56} {'R':>4} {'UR':>4} {'uni%':>6} {'stB':>5} {'ldB':>5}")
+                for k in rep["kernels"]:
+                    print(
+                        f"{k['name']:<56} {k['regs_ptxas']:>4} {k['ur_used']:>4} "
+                        f"{k['uniform_inst_pct']:>6.1f} {k['spill_stores']:>5} {k['spill_loads']:>5}"
+                    )
 
     if args.audit_sources is not None:
         did_work = True

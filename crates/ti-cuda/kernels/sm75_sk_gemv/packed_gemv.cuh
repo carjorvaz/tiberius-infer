@@ -1,3 +1,15 @@
+#ifndef TI_SM75_UNIFORM_HELPERS_DEFINED
+#define TI_SM75_UNIFORM_HELPERS_DEFINED
+__device__ __forceinline__ int ti_u32_uniform(int v) {
+    return __shfl_sync(0xffffffffu, v, 0);
+}
+__device__ __forceinline__ uint64_t ti_u64_uniform(uint64_t v) {
+    const uint32_t lo = __shfl_sync(0xffffffffu, (uint32_t)v, 0);
+    const uint32_t hi = __shfl_sync(0xffffffffu, (uint32_t)(v >> 32), 0);
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+#endif
+
 extern "C" __global__ __launch_bounds__(128, 8) void k_quantize_q8_1_g64_p(
     const float* __restrict__ X,
     int4* __restrict__ q12,
@@ -748,7 +760,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void k_moe_batched_swiglu_q8_p(
     quantize_q8_1_warp_p(v0, v1, q12 + qoff, ds4 + doff, lane, hi);
 }
 
-extern "C" __global__ __launch_bounds__(128, 8) void k_moe_batched_dn_p(
+extern "C" __global__ __launch_bounds__(128, 4) void k_moe_batched_dn_p(
     const GpuMoeTask* __restrict__ tasks,
     const int4* __restrict__ q12,
     const float4* __restrict__ ds4,
@@ -757,14 +769,16 @@ extern "C" __global__ __launch_bounds__(128, 8) void k_moe_batched_dn_p(
     int n_tasks,
     int hi
 ) {
-    const int ti = (int)blockIdx.y;
+    const int ti = ti_u32_uniform((int)blockIdx.y);
     const int warp = threadIdx.x >> 5;
-    const int row = (int)blockIdx.x * 4 + warp;
-    if (ti >= n_tasks || row >= D) return;
+    const int row = ti_u32_uniform((int)blockIdx.x * 4 + warp);
+    const int d_u = ti_u32_uniform(D);
+    const int hi_u = ti_u32_uniform(hi);
+    if (ti >= n_tasks || row >= d_u) return;
     const GpuMoeTask t = tasks[ti];
-    const uint8_t* W = reinterpret_cast<const uint8_t*>(t.w_dn);
-    float* Y = y_pairs + (size_t)t.p_off * D;
-    sk_moe_dispatch_p<false>(t.dn_code, W, q12, ds4, Y, D, D, t.mg, hi, row, (uint32_t)t.p_off, 0u);
+    const uint8_t* W = reinterpret_cast<const uint8_t*>(ti_u64_uniform(t.w_dn));
+    float* Y = y_pairs + (size_t)ti_u32_uniform(t.p_off) * (size_t)d_u;
+    sk_moe_dispatch_p<false>(ti_u32_uniform(t.dn_code), W, q12, ds4, Y, d_u, d_u, ti_u32_uniform(t.mg), hi_u, row, (uint32_t)ti_u32_uniform(t.p_off), 0u);
 }
 
 template <int M_EXACT, int M_CAP>

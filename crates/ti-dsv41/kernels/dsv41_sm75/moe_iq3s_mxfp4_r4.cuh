@@ -1708,7 +1708,7 @@ __global__ void __launch_bounds__(256, 4) k_moe6_mxfp4_soa16_down_p4(
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_moe_grouped_mxfp4_soa16_gate_up_swiglu_q8(
+__global__ void __launch_bounds__(256, 3) k_moe_grouped_mxfp4_soa16_gate_up_swiglu_q8(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ X_q8_1,
     uint8_t* __restrict__ mid_q8_1,
@@ -1743,6 +1743,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_mxfp4_soa16_gate_up_swig
         float acc2[4] = {0.f, 0.f, 0.f, 0.f};
         float acc3[4] = {0.f, 0.f, 0.f, 0.f};
 
+        #pragma unroll 1
         for (int b = 0; b < nb; ++b) {
             const uint8_t* bp = w_tile + (size_t)b * 2176;
             const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(bp) + lane);

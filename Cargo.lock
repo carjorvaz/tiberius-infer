@@ -110,6 +110,7 @@ version = "0.1.0"
 dependencies = [
  "ti-cpu",
  "ti-cuda",
+ "ti-engram",
  "ti-format",
  "ti-kv",
  "ti-moe",

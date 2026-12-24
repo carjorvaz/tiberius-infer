@@ -947,10 +947,13 @@ __global__ void k_moe_route_fast(
 
 }
 
-template <int EPL>
+template <int EPL, bool STEER>
 __device__ __forceinline__ void moe_route_warp_impl(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    int steer_in_logit_space,
     float* __restrict__ warp_probs,
     uint32_t* __restrict__ out_ids,
     float* __restrict__ out_weights,
@@ -958,16 +961,22 @@ __device__ __forceinline__ void moe_route_warp_impl(
 ) {
     const int lane = (int)threadIdx.x & 31;
     const float* lg = logits + (size_t)row * (size_t)n_exp;
+    const float ss = (STEER && steer_bias != nullptr && row_steer_scales != nullptr)
+        ? __ldg(row_steer_scales + row)
+        : 0.0f;
     float sel[EPL];
     #pragma unroll
     for (int i = 0; i < EPL; ++i) {
         const int e = i * 32 + lane;
         if (e < n_exp) {
-            const float lv = __ldg(lg + e);
+            const float lv_raw = __ldg(lg + e);
+            const float sb = (STEER && ss != 0.0f) ? (ss * __ldg(steer_bias + e)) : 0.0f;
+            const float lv = (STEER && ss != 0.0f && steer_in_logit_space != 0) ? (lv_raw + sb) : lv_raw;
             const float sp = (lv > 20.0f) ? lv : log1pf(expf(lv));
             const float p = sqrtf(sp);
             warp_probs[e] = p;
-            sel[i] = p + ((bias != nullptr) ? __ldg(bias + e) : 0.0f);
+            const float base_sel = p + ((bias != nullptr) ? __ldg(bias + e) : 0.0f);
+            sel[i] = (STEER && ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
         } else {
             sel[i] = -3.402823466e+38f;
         }
@@ -1035,9 +1044,218 @@ __global__ void __launch_bounds__(128) k_moe_route_warp(
     if (row >= nt || warp >= 4) return;
     float* wp = &s_probs[warp][0];
     if (n_exp <= 384) {
-        moe_route_warp_impl<12>(logits, bias, wp, out_ids, out_weights, row, n_exp, top_k, w_scale);
+        moe_route_warp_impl<12, false>(logits, bias, nullptr, nullptr, 0, wp, out_ids, out_weights, row, n_exp, top_k, w_scale);
     } else {
-        moe_route_warp_impl<16>(logits, bias, wp, out_ids, out_weights, row, n_exp, top_k, w_scale);
+        moe_route_warp_impl<16, false>(logits, bias, nullptr, nullptr, 0, wp, out_ids, out_weights, row, n_exp, top_k, w_scale);
+    }
+}
+
+__global__ void __launch_bounds__(128) k_moe_route_warp_steer(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_weights,
+    int nt, int n_exp, int top_k, float w_scale, int steer_in_logit_space
+) {
+    __shared__ float s_probs[4][512];
+    const int warp = (int)threadIdx.x >> 5;
+    const int row = (int)blockIdx.x * ((int)blockDim.x >> 5) + warp;
+    if (row >= nt || warp >= 4) return;
+    float* wp = &s_probs[warp][0];
+    if (n_exp <= 384) {
+        moe_route_warp_impl<12, true>(logits, bias, steer_bias, row_steer_scales, steer_in_logit_space, wp, out_ids, out_weights, row, n_exp, top_k, w_scale);
+    } else {
+        moe_route_warp_impl<16, true>(logits, bias, steer_bias, row_steer_scales, steer_in_logit_space, wp, out_ids, out_weights, row, n_exp, top_k, w_scale);
+    }
+}
+
+__global__ void k_moe_route_steer(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_weights,
+    int nt, int n_exp, int top_k, float w_scale, int steer_in_logit_space
+) {
+    const int t = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (t >= nt) return;
+
+    const int n_e = min(n_exp, 512);
+    const int tk = min(top_k, 32);
+    const float* row = logits + (size_t)t * (size_t)n_exp;
+    const float ss = (steer_bias != nullptr && row_steer_scales != nullptr)
+        ? __ldg(row_steer_scales + t)
+        : 0.0f;
+    __shared__ float s_probs[512];
+    __shared__ float s_sel[512];
+    __shared__ uint32_t s_ids[32];
+    __shared__ float s_wts[32];
+
+    for (int e = lane; e < n_e; e += 32) {
+        const float lv_raw = row[e];
+        const float sb = (ss != 0.0f) ? (ss * __ldg(steer_bias + e)) : 0.0f;
+        const float lv = (ss != 0.0f && steer_in_logit_space != 0) ? (lv_raw + sb) : lv_raw;
+        const float sp = (lv > 20.0f) ? lv : log1pf(expf(lv));
+        const float pr = sqrtf(sp);
+        s_probs[e] = pr;
+        const float base_sel = pr + ((bias != nullptr) ? bias[e] : 0.0f);
+        s_sel[e] = (ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
+    }
+    __syncthreads();
+
+    float w_sum = 0.0f;
+    for (int k = 0; k < tk; ++k) {
+        float best_v = -3.402823466e+38f;
+        int best_e = 0x7fffffff;
+        for (int e = lane; e < n_e; e += 32) {
+            const float v = s_sel[e];
+            if (v > best_v) {
+                best_v = v;
+                best_e = e;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            const int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+            }
+        }
+        __syncthreads();
+        if (lane == 0) {
+            const int safe_e = ((unsigned)best_e < (unsigned)n_e) ? best_e : 0;
+            s_sel[safe_e] = -3.402823466e+38f;
+            s_ids[k] = (uint32_t)safe_e;
+            const float pr = s_probs[safe_e];
+            s_wts[k] = pr;
+            w_sum += pr;
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        const float denom = w_sum + 1e-20f;
+        for (int k = 0; k < tk; ++k) {
+            out_ids[(size_t)t * (size_t)top_k + (size_t)k] = s_ids[k];
+            out_weights[(size_t)t * (size_t)top_k + (size_t)k] = (s_wts[k] / denom) * w_scale;
+        }
+    }
+}
+
+__global__ void k_moe_route_fast_steer(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_weights,
+    int nt, int n_exp, int top_k, float w_scale, int steer_in_logit_space
+) {
+    const int t = blockIdx.x;
+    if (t >= nt) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int tk = min(top_k, 32);
+    const float ss = (steer_bias != nullptr && row_steer_scales != nullptr)
+        ? __ldg(row_steer_scales + t)
+        : 0.0f;
+
+    const float* row = logits + (size_t)t * (size_t)n_exp;
+    float pr[4], sel[4];
+    int eidx[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = tid + i * 128;
+        eidx[i] = e;
+        if (e < n_exp) {
+            const float lv_raw = __ldg(row + e);
+            const float sb = (ss != 0.0f) ? (ss * __ldg(steer_bias + e)) : 0.0f;
+            const float lv = (ss != 0.0f && steer_in_logit_space != 0) ? (lv_raw + sb) : lv_raw;
+            const float sp = (lv > 20.0f) ? lv : log1pf(expf(lv));
+            const float p = sqrtf(sp);
+            pr[i] = p;
+            const float base_sel = p + ((bias != nullptr) ? __ldg(bias + e) : 0.0f);
+            sel[i] = (ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
+        } else {
+            pr[i] = 0.0f;
+            sel[i] = -3.402823466e+38f;
+        }
+    }
+
+    __shared__ float s_wv[4];
+    __shared__ int s_we[4];
+    __shared__ float s_wp[4];
+    __shared__ int s_best_e;
+    __shared__ uint32_t s_ids[32];
+    __shared__ float s_wts[32];
+
+    float w_sum = 0.0f;
+    for (int k = 0; k < tk; ++k) {
+        float best_v = sel[0];
+        int best_e = eidx[0];
+        float best_p = pr[0];
+        #pragma unroll
+        for (int i = 1; i < 4; ++i) {
+            if (sel[i] > best_v) {
+                best_v = sel[i];
+                best_e = eidx[i];
+                best_p = pr[i];
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            const int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+            const float op = __shfl_xor_sync(0xffffffffu, best_p, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+                best_p = op;
+            }
+        }
+        if (lane == 0) {
+            s_wv[warp] = best_v;
+            s_we[warp] = best_e;
+            s_wp[warp] = best_p;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = s_wv[0];
+            int ge = s_we[0];
+            float gp = s_wp[0];
+            #pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                if (s_wv[w] > gv || (s_wv[w] == gv && s_we[w] < ge)) {
+                    gv = s_wv[w];
+                    ge = s_we[w];
+                    gp = s_wp[w];
+                }
+            }
+            const int safe_ge = ((unsigned)ge < (unsigned)n_exp) ? ge : 0;
+            s_best_e = safe_ge;
+            s_ids[k] = (uint32_t)safe_ge;
+            s_wts[k] = gp;
+            w_sum += gp;
+        }
+        __syncthreads();
+        const int picked = s_best_e;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (eidx[i] == picked) sel[i] = -3.402823466e+38f;
+        }
+    }
+    if (tid == 0) {
+        const float denom = w_sum + 1e-20f;
+        for (int k = 0; k < tk; ++k) {
+            out_ids[(size_t)t * (size_t)top_k + (size_t)k] = s_ids[k];
+            out_weights[(size_t)t * (size_t)top_k + (size_t)k] = (s_wts[k] / denom) * w_scale;
+        }
     }
 }
 

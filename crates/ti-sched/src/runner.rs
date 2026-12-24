@@ -45,6 +45,8 @@ pub trait ModelRunner {
     fn set_batch_lora_scales(&mut self, _row_lora_scales: &[f32]) {}
     fn set_draft_lora_scales(&mut self, _slot_lora_scales: &[f32]) {}
     fn set_batch_proj_scales(&mut self, _row_proj_scales: &[f32]) {}
+    fn set_batch_engram_alphas(&mut self, _row_engram_alphas: &[f32]) {}
+    fn set_batch_steer_strengths(&mut self, _row_steer_strengths: &[f32]) {}
     fn reserve_positions(
         &mut self,
         seq: &mut SeqKvState,
@@ -247,6 +249,8 @@ pub trait ModelRunner {
 pub struct RequestAdapter {
     pub lora_scale: f32,
     pub proj_scale: f32,
+    pub engram_alpha: f32,
+    pub steer_strength: f32,
     pub adapter_key: u64,
 }
 
@@ -255,6 +259,8 @@ impl Default for RequestAdapter {
         Self {
             lora_scale: 0.0,
             proj_scale: 0.0,
+            engram_alpha: 0.0,
+            steer_strength: 0.0,
             adapter_key: 0,
         }
     }
@@ -263,11 +269,22 @@ impl Default for RequestAdapter {
 impl RequestAdapter {
     #[inline]
     pub fn new(lora_scale: f32, adapter_key: u64) -> Self {
-        Self::with_proj(lora_scale, 0.0, adapter_key)
+        Self::with_all(lora_scale, 0.0, 0.0, 0.0, adapter_key)
     }
 
     #[inline]
     pub fn with_proj(lora_scale: f32, proj_scale: f32, adapter_key: u64) -> Self {
+        Self::with_all(lora_scale, proj_scale, 0.0, 0.0, adapter_key)
+    }
+
+    #[inline]
+    pub fn with_all(
+        lora_scale: f32,
+        proj_scale: f32,
+        engram_alpha: f32,
+        steer_strength: f32,
+        adapter_key: u64,
+    ) -> Self {
         let ls = if lora_scale.is_finite() && lora_scale != 0.0 {
             lora_scale
         } else {
@@ -278,20 +295,46 @@ impl RequestAdapter {
         } else {
             0.0
         };
-        if ls == 0.0 && ps == 0.0 {
+        let ea = if engram_alpha.is_finite() && engram_alpha != 0.0 {
+            engram_alpha
+        } else {
+            0.0
+        };
+        let ss = if steer_strength.is_finite() && steer_strength != 0.0 {
+            steer_strength
+        } else {
+            0.0
+        };
+        if ls == 0.0 && ps == 0.0 && ea == 0.0 && ss == 0.0 {
             Self::default()
         } else {
             Self {
                 lora_scale: ls,
                 proj_scale: ps,
+                engram_alpha: ea,
+                steer_strength: ss,
                 adapter_key,
             }
         }
     }
 
     #[inline]
+    pub fn normalized(self) -> Self {
+        Self::with_all(
+            self.lora_scale,
+            self.proj_scale,
+            self.engram_alpha,
+            self.steer_strength,
+            self.adapter_key,
+        )
+    }
+
+    #[inline]
     pub fn is_active(&self) -> bool {
-        self.is_lora_active() || self.is_proj_active()
+        self.is_lora_active()
+            || self.is_proj_active()
+            || self.is_engram_active()
+            || self.is_steer_active()
     }
 
     #[inline]
@@ -302,6 +345,16 @@ impl RequestAdapter {
     #[inline]
     pub fn is_proj_active(&self) -> bool {
         self.proj_scale.is_finite() && self.proj_scale != 0.0
+    }
+
+    #[inline]
+    pub fn is_engram_active(&self) -> bool {
+        self.engram_alpha.is_finite() && self.engram_alpha != 0.0
+    }
+
+    #[inline]
+    pub fn is_steer_active(&self) -> bool {
+        self.steer_strength.is_finite() && self.steer_strength != 0.0
     }
 }
 
@@ -327,6 +380,8 @@ pub struct MockModelRunner {
     pub last_batch_lora_scales: Vec<f32>,
     pub last_draft_lora_scales: Vec<f32>,
     pub last_batch_proj_scales: Vec<f32>,
+    pub last_batch_engram_alphas: Vec<f32>,
+    pub last_batch_steer_strengths: Vec<f32>,
 }
 
 impl MockModelRunner {
@@ -342,6 +397,8 @@ impl MockModelRunner {
             last_batch_lora_scales: Vec::new(),
             last_draft_lora_scales: Vec::new(),
             last_batch_proj_scales: Vec::new(),
+            last_batch_engram_alphas: Vec::new(),
+            last_batch_steer_strengths: Vec::new(),
         }
     }
 }
@@ -387,6 +444,18 @@ impl ModelRunner for MockModelRunner {
     fn set_batch_proj_scales(&mut self, row_proj_scales: &[f32]) {
         self.last_batch_proj_scales.clear();
         self.last_batch_proj_scales.extend_from_slice(row_proj_scales);
+    }
+
+    fn set_batch_engram_alphas(&mut self, row_engram_alphas: &[f32]) {
+        self.last_batch_engram_alphas.clear();
+        self.last_batch_engram_alphas
+            .extend_from_slice(row_engram_alphas);
+    }
+
+    fn set_batch_steer_strengths(&mut self, row_steer_strengths: &[f32]) {
+        self.last_batch_steer_strengths.clear();
+        self.last_batch_steer_strengths
+            .extend_from_slice(row_steer_strengths);
     }
 
     fn reserve_positions(

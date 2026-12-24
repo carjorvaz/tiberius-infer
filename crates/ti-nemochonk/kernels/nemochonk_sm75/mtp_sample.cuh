@@ -1,3 +1,15 @@
+struct __align__(16) NcCompactLogitsWireDevice {
+    float max_logit;
+    int32_t count;
+    double sum_exp_all;
+    int32_t ids[64];
+    float vals[64];
+};
+
+__device__ __forceinline__ bool nc_logit_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || ((va == vb) && (ia < ib));
+}
+
 extern "C" {
 
 __global__ void k_nc_mtp_concat_rmsnorm_eh(
@@ -453,6 +465,411 @@ __global__ void __launch_bounds__(256, 2) k_nc_logits_topk_s2(
     if (tid < top_k) {
         out_val[(size_t)t * (size_t)top_k + tid] = s_out_v[tid];
         out_idx[(size_t)t * (size_t)top_k + tid] = s_out_i[tid];
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_nc_logits_topk64_z_s1(
+    const float* __restrict__ logits,
+    const float* __restrict__ inv_temps,
+    float scalar_inv_temp,
+    int top_k_req,
+    float* __restrict__ part_max,
+    float* __restrict__ part_sum,
+    int32_t* __restrict__ part_ids,
+    float* __restrict__ part_vals,
+    int M,
+    int vocab
+) {
+    const int part = (int)blockIdx.x;
+    const int row = (int)blockIdx.y;
+    const int n_parts = (int)gridDim.x;
+    if (row >= M || part >= n_parts || vocab <= 0) {
+        return;
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float neg_inf = __uint_as_float(0xff800000u);
+
+    const float inv_t = (inv_temps != nullptr) ? __ldg(inv_temps + row) : scalar_inv_temp;
+    const int top_k = (inv_t <= 0.0f || top_k_req <= 1) ? 1 : min(64, top_k_req);
+
+    const int chunk_sz = (vocab + n_parts - 1) / n_parts;
+    const int c0 = part * chunk_sz;
+    const int c1 = min(vocab, c0 + chunk_sz);
+    const float* row_l = logits + (size_t)row * (size_t)vocab;
+
+    __shared__ float s_top_v[64];
+    __shared__ int32_t s_top_i[64];
+    __shared__ float s_wm[8];
+    __shared__ float s_ws[8];
+    __shared__ int32_t s_wi[8];
+    __shared__ int32_t s_wt[8];
+    __shared__ int32_t s_win_thr;
+
+    float m = neg_inf;
+    float s = 0.0f;
+    int idx = vocab;
+
+    if (top_k == 1) {
+        for (int pos = c0 + tid; pos < c1; pos += 256) {
+            const float v = __ldg(row_l + pos);
+            if (nc_logit_better(v, pos, m, idx)) {
+                m = v;
+                idx = pos;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float om = __shfl_down_sync(0xffffffffu, m, off);
+            const int oi = __shfl_down_sync(0xffffffffu, idx, off);
+            if (nc_logit_better(om, oi, m, idx)) {
+                m = om;
+                idx = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wm[warp] = m;
+            s_wi[warp] = idx;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            m = (lane < 8) ? s_wm[lane] : neg_inf;
+            idx = (lane < 8) ? s_wi[lane] : vocab;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float om = __shfl_down_sync(0xffffffffu, m, off);
+                const int oi = __shfl_down_sync(0xffffffffu, idx, off);
+                if (nc_logit_better(om, oi, m, idx)) {
+                    m = om;
+                    idx = oi;
+                }
+            }
+            if (lane == 0) {
+                const size_t po = (size_t)row * (size_t)n_parts + (size_t)part;
+                const bool valid = (idx < vocab);
+                part_max[po] = m;
+                part_sum[po] = valid ? 1.0f : 0.0f;
+                part_ids[po * 64] = valid ? idx : 0x7fffffff;
+                part_vals[po * 64] = m;
+            }
+        }
+        return;
+    }
+
+    for (int pos = c0 + tid; pos < c1; pos += 256) {
+        const float v = __ldg(row_l + pos);
+        const float vs = v * inv_t;
+        if (s == 0.0f) {
+            m = vs;
+            s = 1.0f;
+        } else if (vs > m) {
+            const float d = m - vs;
+            s = (d > -60.0f) ? (s * expf(d) + 1.0f) : 1.0f;
+            m = vs;
+        } else {
+            const float d = vs - m;
+            if (d > -60.0f) {
+                s += expf(d);
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, m, off);
+        const float os = __shfl_xor_sync(0xffffffffu, s, off);
+        if (os > 0.0f) {
+            if (s == 0.0f) {
+                m = om;
+                s = os;
+            } else {
+                const float nm = fmaxf(m, om);
+                const float dm = m - nm;
+                const float dom = om - nm;
+                s = ((dm > -60.0f) ? (s * expf(dm)) : 0.0f)
+                    + ((dom > -60.0f) ? (os * expf(dom)) : 0.0f);
+                m = nm;
+            }
+        }
+    }
+    if (lane == 0) {
+        s_wm[warp] = m;
+        s_ws[warp] = s;
+    }
+    if (tid < top_k) {
+        s_top_v[tid] = neg_inf;
+        s_top_i[tid] = 0x7fffffff;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        m = (lane < 8) ? s_wm[lane] : neg_inf;
+        s = (lane < 8) ? s_ws[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float om = __shfl_xor_sync(0xffffffffu, m, off);
+            const float os = __shfl_xor_sync(0xffffffffu, s, off);
+            if (os > 0.0f) {
+                if (s == 0.0f) {
+                    m = om;
+                    s = os;
+                } else {
+                    const float nm = fmaxf(m, om);
+                    const float dm = m - nm;
+                    const float dom = om - nm;
+                    s = ((dm > -60.0f) ? (s * expf(dm)) : 0.0f)
+                        + ((dom > -60.0f) ? (os * expf(dom)) : 0.0f);
+                    m = nm;
+                }
+            }
+        }
+        if (lane == 0) {
+            const size_t po = (size_t)row * (size_t)n_parts + (size_t)part;
+            part_max[po] = m;
+            part_sum[po] = s;
+        }
+    }
+    __syncthreads();
+
+    for (int base = c0; base < c1; base += 256) {
+        const int pos = base + tid;
+        float my_v = neg_inf;
+        int my_tok = 0x7fffffff;
+        bool active = false;
+        if (pos < c1) {
+            my_v = __ldg(row_l + pos);
+            my_tok = pos;
+            active = nc_logit_better(my_v, my_tok, s_top_v[top_k - 1], s_top_i[top_k - 1]);
+        }
+        while (__syncthreads_or(active)) {
+            float cv = active ? my_v : neg_inf;
+            int ct = active ? my_tok : 0x7fffffff;
+            int cthr = active ? tid : 256;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, cv, off);
+                const int ot = __shfl_down_sync(0xffffffffu, ct, off);
+                const int othr = __shfl_down_sync(0xffffffffu, cthr, off);
+                if (othr < 256 && (cthr >= 256 || nc_logit_better(ov, ot, cv, ct))) {
+                    cv = ov;
+                    ct = ot;
+                    cthr = othr;
+                }
+            }
+            if (lane == 0) {
+                s_wm[warp] = cv;
+                s_wi[warp] = ct;
+                s_wt[warp] = cthr;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float bv = neg_inf;
+                int bt = 0x7fffffff;
+                int bthr = 256;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (s_wt[w] < 256 && (bthr >= 256 || nc_logit_better(s_wm[w], s_wi[w], bv, bt))) {
+                        bv = s_wm[w];
+                        bt = s_wi[w];
+                        bthr = s_wt[w];
+                    }
+                }
+                if (bthr < 256 && nc_logit_better(bv, bt, s_top_v[top_k - 1], s_top_i[top_k - 1])) {
+                    int ins = top_k - 1;
+                    while (ins > 0 && nc_logit_better(bv, bt, s_top_v[ins - 1], s_top_i[ins - 1])) {
+                        s_top_v[ins] = s_top_v[ins - 1];
+                        s_top_i[ins] = s_top_i[ins - 1];
+                        --ins;
+                    }
+                    s_top_v[ins] = bv;
+                    s_top_i[ins] = bt;
+                }
+                s_win_thr = bthr;
+            }
+            __syncthreads();
+            if (tid == s_win_thr) {
+                active = false;
+            } else if (active && !nc_logit_better(my_v, my_tok, s_top_v[top_k - 1], s_top_i[top_k - 1])) {
+                active = false;
+            }
+        }
+    }
+
+    if (tid < top_k) {
+        const size_t po = ((size_t)row * (size_t)n_parts + (size_t)part) * 64 + (size_t)tid;
+        part_ids[po] = s_top_i[tid];
+        part_vals[po] = s_top_v[tid];
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_nc_logits_topk64_z_s2(
+    const float* __restrict__ part_max,
+    const float* __restrict__ part_sum,
+    const int32_t* __restrict__ part_ids,
+    const float* __restrict__ part_vals,
+    const float* __restrict__ inv_temps,
+    float scalar_inv_temp,
+    int top_k_req,
+    NcCompactLogitsWireDevice* __restrict__ out_wire,
+    int M,
+    int n_parts,
+    int vocab
+) {
+    const int row = (int)blockIdx.x;
+    if (row >= M || n_parts <= 0 || vocab <= 0) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float neg_inf = __uint_as_float(0xff800000u);
+
+    const float inv_t = (inv_temps != nullptr) ? __ldg(inv_temps + row) : scalar_inv_temp;
+    const int top_k = (inv_t <= 0.0f || top_k_req <= 1) ? 1 : min(64, top_k_req);
+
+    __shared__ float s_top_v[64];
+    __shared__ int32_t s_top_i[64];
+    __shared__ float s_wv[8];
+    __shared__ int32_t s_wi[8];
+    __shared__ int32_t s_wt[8];
+    __shared__ int32_t s_win_thr;
+    __shared__ double s_z_all;
+
+    if (tid == 0) {
+        if (top_k == 1) {
+            s_z_all = 1.0;
+        } else {
+            const size_t p0 = (size_t)row * (size_t)n_parts;
+            double gm = -1e300;
+            for (int p = 0; p < n_parts; ++p) {
+                const float ps = __ldg(part_sum + p0 + (size_t)p);
+                if (ps > 0.0f) {
+                    const double pm = (double)__ldg(part_max + p0 + (size_t)p);
+                    if (pm > gm) {
+                        gm = pm;
+                    }
+                }
+            }
+            double gs = 0.0;
+            for (int p = 0; p < n_parts; ++p) {
+                const double ps = (double)__ldg(part_sum + p0 + (size_t)p);
+                if (ps > 0.0) {
+                    const double d = (double)__ldg(part_max + p0 + (size_t)p) - gm;
+                    if (d > -80.0) {
+                        gs += ps * exp(d);
+                    }
+                }
+            }
+            s_z_all = (gs > 0.0) ? gs : 1.0;
+        }
+    }
+    if (tid < top_k) {
+        s_top_v[tid] = neg_inf;
+        s_top_i[tid] = 0x7fffffff;
+    }
+    __syncthreads();
+
+    const int total = n_parts * top_k;
+    const size_t row_base = (size_t)row * (size_t)n_parts * 64;
+
+    for (int base = 0; base < total; base += 256) {
+        const int pos = base + tid;
+        float my_v = neg_inf;
+        int my_tok = 0x7fffffff;
+        bool active = false;
+        if (pos < total) {
+            const int p = pos / top_k;
+            const int k = pos - p * top_k;
+            const size_t src_off = row_base + (size_t)p * 64 + (size_t)k;
+            my_tok = __ldg(part_ids + src_off);
+            if (my_tok >= 0 && my_tok < vocab) {
+                my_v = __ldg(part_vals + src_off);
+                active = nc_logit_better(my_v, my_tok, s_top_v[top_k - 1], s_top_i[top_k - 1]);
+            }
+        }
+        while (__syncthreads_or(active)) {
+            float cv = active ? my_v : neg_inf;
+            int ct = active ? my_tok : 0x7fffffff;
+            int cthr = active ? tid : 256;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, cv, off);
+                const int ot = __shfl_down_sync(0xffffffffu, ct, off);
+                const int othr = __shfl_down_sync(0xffffffffu, cthr, off);
+                if (othr < 256 && (cthr >= 256 || nc_logit_better(ov, ot, cv, ct))) {
+                    cv = ov;
+                    ct = ot;
+                    cthr = othr;
+                }
+            }
+            if (lane == 0) {
+                s_wv[warp] = cv;
+                s_wi[warp] = ct;
+                s_wt[warp] = cthr;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float bv = neg_inf;
+                int bt = 0x7fffffff;
+                int bthr = 256;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (s_wt[w] < 256 && (bthr >= 256 || nc_logit_better(s_wv[w], s_wi[w], bv, bt))) {
+                        bv = s_wv[w];
+                        bt = s_wi[w];
+                        bthr = s_wt[w];
+                    }
+                }
+                if (bthr < 256 && nc_logit_better(bv, bt, s_top_v[top_k - 1], s_top_i[top_k - 1])) {
+                    int ins = top_k - 1;
+                    while (ins > 0 && nc_logit_better(bv, bt, s_top_v[ins - 1], s_top_i[ins - 1])) {
+                        s_top_v[ins] = s_top_v[ins - 1];
+                        s_top_i[ins] = s_top_i[ins - 1];
+                        --ins;
+                    }
+                    s_top_v[ins] = bv;
+                    s_top_i[ins] = bt;
+                }
+                s_win_thr = bthr;
+            }
+            __syncthreads();
+            if (tid == s_win_thr) {
+                active = false;
+            } else if (active && !nc_logit_better(my_v, my_tok, s_top_v[top_k - 1], s_top_i[top_k - 1])) {
+                active = false;
+            }
+        }
+    }
+
+    if (tid < 64) {
+        if (tid < top_k && s_top_i[tid] >= 0 && s_top_i[tid] < vocab) {
+            out_wire[row].ids[tid] = s_top_i[tid];
+            out_wire[row].vals[tid] = s_top_v[tid];
+        } else {
+            out_wire[row].ids[tid] = 0x7fffffff;
+            out_wire[row].vals[tid] = neg_inf;
+        }
+    }
+    if (tid == 0) {
+        int filled = 0;
+        while (filled < top_k && s_top_i[filled] >= 0 && s_top_i[filled] < vocab) {
+            ++filled;
+        }
+        if (filled == 0 && vocab > 0) {
+            out_wire[row].ids[0] = 0;
+            out_wire[row].vals[0] = neg_inf;
+            out_wire[row].max_logit = neg_inf;
+            out_wire[row].count = 1;
+            out_wire[row].sum_exp_all = 1.0;
+        } else {
+            out_wire[row].max_logit = (filled > 0) ? s_top_v[0] : neg_inf;
+            out_wire[row].count = filled;
+            out_wire[row].sum_exp_all = s_z_all;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
     }
 }
 

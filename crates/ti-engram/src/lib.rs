@@ -1,5 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod donor_bpe;
+pub mod graft;
+
 use std::path::Path;
 use ti_format::{EngramCfg, MmapFile, StrataFile, StrataProfile};
 

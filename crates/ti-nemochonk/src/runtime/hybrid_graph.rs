@@ -40,6 +40,7 @@ pub struct WholeStepGraphKey {
     pub snap_cnt: u16,
     pub lora_active: u8,
     pub cache_prior_active: u8,
+    pub engram_active: u8,
 }
 
 #[inline]

@@ -5,6 +5,7 @@ use crate::gguf::{
     GgmlType, GgufModel, GgufValue, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION,
 };
 use crate::lora::{adapter_cache_key, parse_gguf_bytes, read_gguf_tensor_bytes, LoraTensorLoc};
+use crate::router_steer::RouterSteerSpace;
 
 pub const ORTHO_PROJ_VERSION: u32 = 1;
 pub const MAX_ORTHO_PROJ_RANK: usize = 8;
@@ -14,6 +15,10 @@ pub const DEFAULT_MAX_ACTIVE_LAYERS: usize = 22;
 pub const MAX_ORTHO_PROJ_STRENGTH: f32 = 2.0;
 pub const ORTHO_PROJ_STRENGTH_MIN: f32 = 0.0;
 pub const ORTHO_PROJ_STRENGTH_MAX: f32 = MAX_ORTHO_PROJ_STRENGTH;
+pub const ENGRAM_ALPHA_MIN: f32 = 0.0;
+pub const ENGRAM_ALPHA_MAX: f32 = 2.0;
+pub const ENGRAM_TAU_MIN: f32 = 0.0;
+pub const ENGRAM_TAU_MAX: f32 = 1.0;
 pub const ORTHO_PROJ_ORTHO_TOL: f64 = 1e-6;
 pub const ORTHO_PROJ_DEGENERATE_NORM: f64 = 1e-6;
 const CONTROLVECTOR_ZERO_NORM2: f64 = 1e-12;
@@ -165,6 +170,47 @@ pub fn validate_proj_strength(strength: f32) -> Result<f32, String> {
     }
 }
 
+pub fn validate_engram_alpha(alpha: f32) -> Result<f32, String> {
+    if !alpha.is_finite() {
+        return Err(format!("invalid engram_alpha={alpha}: must be finite"));
+    }
+    if !(ENGRAM_ALPHA_MIN..=ENGRAM_ALPHA_MAX).contains(&alpha) {
+        return Err(format!(
+            "invalid engram_alpha={alpha}: must be in {ENGRAM_ALPHA_MIN}..={ENGRAM_ALPHA_MAX}"
+        ));
+    }
+    if alpha == 0.0 {
+        Ok(0.0)
+    } else {
+        Ok(alpha)
+    }
+}
+
+pub fn validate_engram_tau(tau: f32) -> Result<f32, String> {
+    if !tau.is_finite() {
+        return Err(format!("invalid engram_tau={tau}: must be finite"));
+    }
+    if !(ENGRAM_TAU_MIN..=ENGRAM_TAU_MAX).contains(&tau) {
+        return Err(format!(
+            "invalid engram_tau={tau}: must be in {ENGRAM_TAU_MIN}..={ENGRAM_TAU_MAX}"
+        ));
+    }
+    if tau == 0.0 {
+        Ok(0.0)
+    } else {
+        Ok(tau)
+    }
+}
+
+#[inline]
+fn norm_f32_bits(v: f32) -> u32 {
+    if !v.is_finite() || v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 #[inline]
 fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
     for &b in bytes {
@@ -215,6 +261,107 @@ pub fn composite_adapter_cache_key(
     fnv1a_update(&mut h, &proj_strength.to_bits().to_le_bytes());
     fnv1a_update(&mut h, &[proj_mode as u8]);
     splitmix64_finalize(h)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn composite_adapter_cache_key_v3(
+    lora_hash: u64,
+    lora_scale: f32,
+    proj_hash: u64,
+    proj_strength: f32,
+    proj_mode: OrthoProjMode,
+    engram_hash: u64,
+    engram_alpha: f32,
+    engram_tau: f32,
+    engram_shuffled: bool,
+    steer_hash: u64,
+    steer_strength: f32,
+    steer_space: RouterSteerSpace,
+) -> u64 {
+    let engram_active = engram_hash != 0 && engram_alpha.is_finite() && engram_alpha != 0.0;
+    let steer_active = steer_hash != 0 && steer_strength.is_finite() && steer_strength != 0.0;
+    if !engram_active && !steer_active {
+        return composite_adapter_cache_key(lora_hash, lora_scale, proj_hash, proj_strength, proj_mode);
+    }
+    let lora_active = lora_hash != 0 && lora_scale.is_finite() && lora_scale != 0.0;
+    let proj_active = proj_hash != 0 && proj_strength.is_finite() && proj_strength != 0.0;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    fnv1a_update(&mut h, b"TI_ADAPTER_KEY_V3");
+    if lora_active {
+        fnv1a_update(&mut h, &[1u8]);
+        fnv1a_update(&mut h, &lora_hash.to_le_bytes());
+        fnv1a_update(&mut h, &norm_f32_bits(lora_scale).to_le_bytes());
+    } else {
+        fnv1a_update(&mut h, &[0u8]);
+        fnv1a_update(&mut h, &0u64.to_le_bytes());
+        fnv1a_update(&mut h, &0u32.to_le_bytes());
+    }
+    if proj_active {
+        fnv1a_update(&mut h, &[1u8]);
+        fnv1a_update(&mut h, &proj_hash.to_le_bytes());
+        fnv1a_update(&mut h, &norm_f32_bits(proj_strength).to_le_bytes());
+        fnv1a_update(&mut h, &[proj_mode as u8]);
+    } else {
+        fnv1a_update(&mut h, &[0u8]);
+        fnv1a_update(&mut h, &0u64.to_le_bytes());
+        fnv1a_update(&mut h, &0u32.to_le_bytes());
+        fnv1a_update(&mut h, &[0u8]);
+    }
+    if engram_active {
+        fnv1a_update(&mut h, &[1u8]);
+        fnv1a_update(&mut h, &engram_hash.to_le_bytes());
+        fnv1a_update(&mut h, &norm_f32_bits(engram_alpha).to_le_bytes());
+        fnv1a_update(&mut h, &norm_f32_bits(engram_tau).to_le_bytes());
+        fnv1a_update(&mut h, &[u8::from(engram_shuffled)]);
+    } else {
+        fnv1a_update(&mut h, &[0u8]);
+        fnv1a_update(&mut h, &0u64.to_le_bytes());
+        fnv1a_update(&mut h, &0u32.to_le_bytes());
+        fnv1a_update(&mut h, &0u32.to_le_bytes());
+        fnv1a_update(&mut h, &[0u8]);
+    }
+    if steer_active {
+        fnv1a_update(&mut h, &[1u8]);
+        fnv1a_update(&mut h, &steer_hash.to_le_bytes());
+        fnv1a_update(&mut h, &norm_f32_bits(steer_strength).to_le_bytes());
+        fnv1a_update(&mut h, &[steer_space.as_u8()]);
+    } else {
+        fnv1a_update(&mut h, &[0u8]);
+        fnv1a_update(&mut h, &0u64.to_le_bytes());
+        fnv1a_update(&mut h, &0u32.to_le_bytes());
+        fnv1a_update(&mut h, &[0u8]);
+    }
+    splitmix64_finalize(h)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn composite_adapter_cache_key_with_engram(
+    lora_hash: u64,
+    lora_scale: f32,
+    proj_hash: u64,
+    proj_strength: f32,
+    proj_mode: OrthoProjMode,
+    engram_hash: u64,
+    engram_alpha: f32,
+    engram_tau: f32,
+    engram_shuffled: bool,
+) -> u64 {
+    composite_adapter_cache_key_v3(
+        lora_hash,
+        lora_scale,
+        proj_hash,
+        proj_strength,
+        proj_mode,
+        engram_hash,
+        engram_alpha,
+        engram_tau,
+        engram_shuffled,
+        0,
+        0.0,
+        RouterSteerSpace::Selection,
+    )
 }
 
 fn compute_proj_hash_u64(

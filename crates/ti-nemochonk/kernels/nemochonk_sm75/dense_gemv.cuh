@@ -1,3 +1,7 @@
+__device__ __forceinline__ float nc_load_f16_as_f32_ldg(const void* p) {
+    return __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(p))));
+}
+
 template<int MT, bool ACT_RELU2>
 __device__ __forceinline__ void nc_gemv_bf16_impl(
     const uint16_t* __restrict__ W,
@@ -84,7 +88,7 @@ __device__ __forceinline__ void nc_gemv_q8_0_q8_1_impl(
 
     for (int b = sub_b; b < nb; b += 4) {
         const uint8_t* blk = wr + (size_t)b * 34u;
-        const float dw = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+        const float dw = nc_load_f16_as_f32_ldg(blk);
         const int wq = (int)nc_load_u32_aligned2_ldg(blk + 2 + j * 4);
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
@@ -130,7 +134,7 @@ __device__ __forceinline__ void nc_gemv_q8_0_small_n_impl(
 
     for (int b = sub_b; b < nb; b += 32) {
         const uint8_t* blk = wr + (size_t)b * 34u;
-        const float dw = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+        const float dw = nc_load_f16_as_f32_ldg(blk);
         const int wq = (int)nc_load_u32_aligned2_ldg(blk + 2 + j * 4);
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
@@ -389,8 +393,8 @@ __device__ __forceinline__ void nc_gemv_q4_k_q8_1_row_impl(
 
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = wr + (size_t)b * 144u;
-        const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
-        const float dmin = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 2)));
+        const float d = nc_load_f16_as_f32_ldg(blk);
+        const float dmin = nc_load_f16_as_f32_ldg(blk + 2);
         uint8_t sc, mn;
         nc_q4k_get_scale_min(ib, blk + 4, sc, mn);
         const float d_sc = d * (float)sc;
@@ -452,8 +456,8 @@ __device__ __forceinline__ void nc_gemv_q4_k_small_n_impl(
 
     for (int b = wid; b < nb; b += 8) {
         const uint8_t* blk = wr + (size_t)b * 144u;
-        const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
-        const float dmin = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 2)));
+        const float d = nc_load_f16_as_f32_ldg(blk);
+        const float dmin = nc_load_f16_as_f32_ldg(blk + 2);
         uint8_t sc, mn;
         nc_q4k_get_scale_min(ib, blk + 4, sc, mn);
         const float d_sc = d * (float)sc;
@@ -516,7 +520,7 @@ __device__ __forceinline__ void nc_gemv_q8_0_q8_1_row_impl(
 
     for (int b = sub_b; b < nb; b += 4) {
         const uint8_t* blk = wr + (size_t)b * 34u;
-        const float dw = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+        const float dw = nc_load_f16_as_f32_ldg(blk);
         const int wq = (int)nc_load_u32_aligned2_ldg(blk + 2 + j * 4);
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
@@ -1038,7 +1042,7 @@ __global__ void __launch_bounds__(256, 2) k_nc_q8_0_to_f16(
         return;
     }
     const uint8_t* blk = src_q8_0 + blk_idx * 34u;
-    const float dw = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+    const float dw = nc_load_f16_as_f32_ldg(blk);
     const uint32_t q4 = nc_load_u32_aligned2_ldg(blk + 2 + j * 4);
     const float v0 = nc_clamp_f16_range(dw * (float)(int8_t)(q4 & 0xffu));
     const float v1 = nc_clamp_f16_range(dw * (float)(int8_t)((q4 >> 8) & 0xffu));
@@ -1321,7 +1325,7 @@ __global__ void __launch_bounds__(256, 4) k_lora_add_r8_f16(
             const size_t stride = (size_t)in_dim;
             #pragma unroll 1
             for (int k = tid; k < in_dim; k += 256) {
-                const float xv = __half2float(__ldg(x_row + k));
+                const float xv = nc_load_f16_as_f32_ldg(x_row + k);
                 const float* ap = a_base + k;
                 acc0 = fmaf(__ldg(ap), xv, acc0);
                 if (h1) {
@@ -1611,8 +1615,8 @@ __global__ void __launch_bounds__(256, 2) k_nc_dequant_q4_k_f16(
         return;
     }
     const uint8_t* blk = src_q4_k + blk_idx * 144u;
-    const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
-    const float dmin = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 2)));
+    const float d = nc_load_f16_as_f32_ldg(blk);
+    const float dmin = nc_load_f16_as_f32_ldg(blk + 2);
     const int ib = lane >> 2;
     const int sub = lane & 3;
     const int is_hi = ib & 1;

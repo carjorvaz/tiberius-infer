@@ -681,6 +681,25 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "top1_agree_min": 85.0,
         "require_fidelity_metrics": True,
     },
+    "nemochonk-nano-mxfp4-mtp-nemosand": {
+        "model": "nemochonk-nano-95b-a7b",
+        "crate": "ti-nemochonk",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "MXFP4",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 95B/7B active native MXFP4 VRAM + Zone-A _R4 + MTP-3 + live 196.6B DSv4.1 FSDAX Engram Layer-1 M4-Sparse graft",
+        "label": "NemoChonk-Nano-95B-A7B MXFP4 (MTP-3 + NemoSand 196.6B Engram)",
+        "ref_quality_index": 73.5,
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
     "nemochonk-flash-mxfp4": {
         "model": "nemochonk-flash-422b-a24b",
         "crate": "ti-nemochonk",
@@ -3280,6 +3299,7 @@ def run_self_test() -> int:
         for nc_t, exp_tier, exp_q, exp_bw in (
             ("nemochonk-nano-mxfp4", "vram+zone-a", 73.5, None),
             ("nemochonk-nano-mxfp4-mtp", "vram+zone-a", 73.5, None),
+            ("nemochonk-nano-mxfp4-mtp-nemosand", "vram+zone-a+optane-dax", 73.5, None),
             ("nemochonk-flash-mxfp4", "vram+zone-a+optane-dax", 78.0, 11.0),
             ("nemochonk-flash-mxfp4-mtp", "vram+zone-a+optane-dax", 78.0, 11.0),
         ):

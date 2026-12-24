@@ -11,32 +11,46 @@ use std::time::{Duration, Instant};
 
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::cublas::CublasHandle;
-use ti_cuda::{CudaContext, CudaStream};
+use ti_cuda::{CudaContext, CudaEvent, CudaStream};
+use ti_engram::donor_bpe::DonorBpeTokenizer;
+use ti_engram::graft::{
+    CausalSuffixBridge, Ds41Q8EngramTable, EngramGraftMeta, NemoSandAdapterWeights,
+    DS41_ENGRAM_N_COLS,
+};
 use ti_format::gguf::GgufModel;
 use ti_format::lora::{validate_lora_scale, LoraAdapter};
-use ti_format::ortho_proj::{validate_proj_strength, OrthoProjBasis, OrthoProjMode};
+use ti_format::ortho_proj::{
+    validate_engram_alpha, validate_proj_strength, OrthoProjBasis, OrthoProjMode,
+};
+use ti_format::router_steer::{validate_steer_strength, RouterSteerBias, RouterSteerSpace};
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
 use ti_moe::dax_throttle::{
     DaxCachePriorConfig, DaxStepDecision, DaxThrottleConfig, DaxThrottleMode, DaxThrottleState,
 };
 use ti_moe::vcache_policy::{VcachePolicyConfig, DEFAULT_MIN_SLOTS_PER_LAYER};
-use ti_sched::{compute_target_probs, DraftCandidate, RunnerStepMetrics, SamplingParams};
+use ti_sched::{
+    compact_row_covers_top_p, compute_target_probs, DraftCandidate, LogitRow, RunnerStepMetrics,
+    SamplingParams,
+};
 
 use crate::config::{
     parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget, NemoChonkBudgetInput,
-    NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkKvQuant, NemoChonkRuntimeConfig,
-    NemoChonkTensorMap, NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_MTP_MAX_DEPTH,
+    NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkEngramConfig, NemoChonkKvQuant,
+    NemoChonkRuntimeConfig, NemoChonkTensorMap, NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB,
+    NEMOCHONK_MTP_MAX_DEPTH,
 };
 use crate::cpu_moe::{CpuMoePrecision, NemochonkExpertProfiler};
 use crate::forward_cpu::{
-    forward_mtp_step_cpu_with_opts, forward_token_cpu_with_lora, record_forward_output_into_profiler,
-    NemoChonkCpuModel, RawWeightMatrix,
+    forward_mtp_step_cpu_with_opts, forward_token_cpu_with_adapters,
+    record_forward_output_into_profiler, CpuEngramStepInput, CpuForwardAdapters, NemoChonkCpuModel,
+    RawWeightMatrix,
 };
 use crate::mtp::{AdaptiveMtpConfig, NemoChonkAdaptiveMtpGate};
-use crate::ptx::NemoChonkPtx;
+use crate::ptx::{NcCompactLogitsWire, NemoChonkPtx, NC_LOGITS_TOPK_MAX};
 use crate::repack_r4::{NemochonkCpuArena, OptaneDaxDirectStore};
 use crate::state::{NemoChonkState, StateCheckpoint};
 use crate::thermal::{parse_thermal_poll_interval_ms, OptaneThermalPoller};
+use crate::tokenizer_tekken::TekkenTokenizer;
 use crate::vcache::{load_nemochonk_expert_profile, NemoChonkVcache};
 
 use cuda_graphs::NemoChonkDecodeGraphs;
@@ -44,16 +58,17 @@ use cuda_graphs::NemoChonkDecodeGraphs;
 pub use gpu_exec::{GpuBatchOutput, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use gpu_exec::{
     calibrate_mtp_routing_step_gpu, draft_mtp_greedy_gpu, draft_mtp_stochastic_gpu,
-    extract_chunk_last_tok_residuals_gpu, forward_batch_gpu, forward_batch_gpu_with_adapters,
-    forward_mtp_kv_catchup_batch_gpu, forward_mtp_step_gpu, forward_token_gpu_with_adapters,
-    GpuBatchMode, GpuCpuMoeWork, GpuMtpDraftShortlist, GpuScratch, GpuSlotPool, GpuSpecSnapshots,
-    GpuStepTimings, GpuStepTrace,
+    extract_chunk_last_tok_residuals_gpu, forward_batch_gpu, forward_batch_gpu_with_adapters_ext,
+    forward_mtp_kv_catchup_batch_gpu, forward_mtp_step_gpu, forward_token_gpu_with_adapters_ext,
+    GpuBatchMode, GpuCpuMoeWork, GpuLogitReadout, GpuMtpDraftShortlist, GpuScratch, GpuSlotPool,
+    GpuSpecSnapshots, GpuStepTimings, GpuStepTrace, PinnedBuf,
 };
 use gpu_weights::{
-    alloc_tracked, load_gpu_and_cpu_arena_from_gguf, upload_gpu_from_cpu_model, GpuModelWeights,
+    alloc_tracked, estimate_engram_vram_bytes, load_gpu_and_cpu_arena_from_gguf,
+    upload_gpu_from_cpu_model, GpuEngramGraft, GpuModelWeights,
 };
 use hybrid_graph::NcWholeStepResources;
-use span_gpu::{forward_span_prefill_gpu, SpanPrefillGpuWorkspace};
+use span_gpu::{forward_span_prefill_gpu_with_adapters, SpanPrefillGpuWorkspace};
 use span_prefill::SpanPrefillConfig;
 
 const MAX_PREFIX_CHECKPOINTS: usize = 6;
@@ -102,6 +117,11 @@ pub struct NemoChonkTelemetry {
     pub mtp_rollbacks: u64,
     pub wdown_skipped_cols: u64,
     pub wdown_total_cols: u64,
+    pub engram_us: u64,
+    pub engram_tokens_seen: u64,
+    pub engram_dead_tokens: u64,
+    pub engram_cache_hits: u64,
+    pub engram_cache_misses: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +221,332 @@ enum RuntimeBackend {
     Cpu(Box<CpuRuntimeInner>),
 }
 
+struct HostEngramState {
+    tekken: TekkenTokenizer,
+    donor_bpe: DonorBpeTokenizer,
+    meta: EngramGraftMeta,
+    bridge: CausalSuffixBridge,
+    table: Ds41Q8EngramTable,
+    adapter: NemoSandAdapterWeights,
+    cfg: NemoChonkEngramConfig,
+    h_rows_gpu: Option<PinnedBuf<f32>>,
+    h_keep_gpu: Option<PinnedBuf<f32>>,
+    h_alphas_gpu: Option<PinnedBuf<f32>>,
+    h2d_done: Option<CudaEvent>,
+    h2d_pending: bool,
+    cpu_row: Vec<f32>,
+    scratch_bytes: Vec<u8>,
+    scratch_ds_ids: Vec<i32>,
+    row_ids_batch: Vec<[u32; DS41_ENGRAM_N_COLS]>,
+    keep_batch: Vec<f32>,
+    alphas_batch: Vec<f32>,
+}
+
+impl HostEngramState {
+    fn open_from_model(
+        model: &GgufModel,
+        cfg: &NemoChonkConfig,
+        ecfg: &NemoChonkEngramConfig,
+        ctx: Option<&CudaContext>,
+        max_batch: usize,
+    ) -> Result<Self, String> {
+        ecfg.validate()?;
+        let graft_dir = ecfg
+            .graft_dir
+            .as_deref()
+            .ok_or_else(|| "NemoSand engram missing graft_dir".to_string())?;
+        let engram_file = ecfg
+            .engram_file
+            .as_deref()
+            .ok_or_else(|| "NemoSand engram missing engram_file".to_string())?;
+        let donor_gguf = ecfg
+            .donor_gguf
+            .as_deref()
+            .ok_or_else(|| "NemoSand engram missing donor_gguf".to_string())?;
+        let tekken = TekkenTokenizer::from_gguf(model)?;
+        let donor_bpe = DonorBpeTokenizer::from_gguf_path(donor_gguf)?;
+        let meta = EngramGraftMeta::load_from_dir_and_gguf(graft_dir, Some(donor_gguf))?;
+        let bridge = CausalSuffixBridge::new(ecfg.window, ecfg.think_bridge_mode)?;
+        let table = Ds41Q8EngramTable::open(engram_file, ecfg.cache_slots)?;
+        if meta.head_dim != table.head_dim() {
+            return Err(format!(
+                "NemoSand engram head_dim mismatch: meta={} table={}",
+                meta.head_dim,
+                table.head_dim()
+            ));
+        }
+        meta.validate_against_table_rows(table.num_rows() as u64)?;
+        let row_dim = table.row_dim();
+        let adapter = NemoSandAdapterWeights::load_from_dir(
+            graft_dir,
+            cfg.n_embd,
+            row_dim,
+            cfg.wide_stream_count,
+            &ecfg.stream_mask,
+        )?;
+        let cap_b = max_batch.max(1);
+        let (h_rows_gpu, h_keep_gpu, h_alphas_gpu, h2d_done) = if let Some(c) = ctx {
+            (
+                Some(PinnedBuf::alloc_zeroed(c, cap_b.saturating_mul(row_dim))?),
+                Some(PinnedBuf::alloc_zeroed(c, cap_b)?),
+                Some(PinnedBuf::alloc_zeroed(c, cap_b)?),
+                Some(c.new_event()?),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        Ok(Self {
+            tekken,
+            donor_bpe,
+            meta,
+            bridge,
+            table,
+            adapter,
+            cfg: ecfg.clone(),
+            h_rows_gpu,
+            h_keep_gpu,
+            h_alphas_gpu,
+            h2d_done,
+            h2d_pending: false,
+            cpu_row: vec![0.0f32; row_dim],
+            scratch_bytes: Vec::with_capacity(256),
+            scratch_ds_ids: Vec::with_capacity(64),
+            row_ids_batch: vec![[0u32; DS41_ENGRAM_N_COLS]; cap_b],
+            keep_batch: vec![0.0f32; cap_b],
+            alphas_batch: vec![0.0f32; cap_b],
+        })
+    }
+
+    fn estimated_gpu_vram_bytes(&self, max_batch: usize) -> usize {
+        let q8_b = self.adapter.w_kv_q8_0.len();
+        let gate_b = self.adapter.w_gate_f32.len().saturating_mul(4);
+        let rows_b = max_batch
+            .saturating_mul(self.adapter.row_dim)
+            .saturating_mul(4);
+        let aux_b = max_batch
+            .saturating_mul(8)
+            .saturating_add(self.adapter.n_streams.saturating_mul(4));
+        let raw = q8_b
+            .saturating_add(gate_b)
+            .saturating_add(rows_b)
+            .saturating_add(aux_b);
+        let align_2m = 2 * 1024 * 1024;
+        raw.saturating_add(align_2m - 1) / align_2m * align_2m + align_2m
+    }
+
+    fn ensure_gpu_staging(&mut self, ctx: &CudaContext, max_batch: usize) -> Result<(), String> {
+        let need_rows = max_batch.saturating_mul(self.adapter.row_dim);
+        let needs_alloc = self
+            .h_rows_gpu
+            .as_ref()
+            .is_none_or(|b| b.len() < need_rows)
+            || self.h_keep_gpu.as_ref().is_none_or(|b| b.len() < max_batch)
+            || self
+                .h_alphas_gpu
+                .as_ref()
+                .is_none_or(|b| b.len() < max_batch)
+            || self.h2d_done.is_none();
+        if needs_alloc {
+            if self.h2d_pending {
+                if let Some(ref ev) = self.h2d_done {
+                    let _ = ev.synchronize();
+                }
+                self.h2d_pending = false;
+            }
+            self.h_rows_gpu = Some(PinnedBuf::alloc_zeroed(ctx, need_rows)?);
+            self.h_keep_gpu = Some(PinnedBuf::alloc_zeroed(ctx, max_batch)?);
+            self.h_alphas_gpu = Some(PinnedBuf::alloc_zeroed(ctx, max_batch)?);
+            self.h2d_done = Some(ctx.new_event()?);
+        }
+        if self.row_ids_batch.len() < max_batch {
+            self.row_ids_batch
+                .resize(max_batch, [0u32; DS41_ENGRAM_N_COLS]);
+            self.keep_batch.resize(max_batch, 0.0);
+            self.alphas_batch.resize(max_batch, 0.0);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_and_upload_gpu<'a>(
+        &mut self,
+        graft: &GpuEngramGraft,
+        m: usize,
+        mut item_fn: impl FnMut(usize) -> (&'a [i32], &'a [i32], usize, usize, f32),
+        stream: &CudaStream,
+        telemetry: &mut NemoChonkTelemetry,
+    ) -> Result<bool, String> {
+        if m == 0 {
+            return Ok(false);
+        }
+        if m > graft.max_batch {
+            return Err(format!(
+                "HostEngramState::prepare_and_upload_gpu m={m} > graft.max_batch={}",
+                graft.max_batch
+            ));
+        }
+        if self.row_ids_batch.len() < m {
+            self.row_ids_batch.resize(m, [0u32; DS41_ENGRAM_N_COLS]);
+            self.keep_batch.resize(m, 0.0);
+            self.alphas_batch.resize(m, 0.0);
+        }
+        let mut any_alpha = false;
+        let t0 = Instant::now();
+        let hits_before = self.table.cache_hits();
+        let misses_before = self.table.cache_misses();
+        let mut any_alive = false;
+        let shuffled = self.cfg.shuffled_control;
+        let shuffle_seed = self.cfg.shuffle_seed;
+        for t in 0..m {
+            let (prefix, tail, tail_pos, slot, alpha) = item_fn(t);
+            self.alphas_batch[t] = alpha;
+            if alpha == 0.0 {
+                self.keep_batch[t] = 0.0;
+                self.row_ids_batch[t].fill(0);
+                continue;
+            }
+            any_alpha = true;
+            telemetry.engram_tokens_seen = telemetry.engram_tokens_seen.saturating_add(1);
+            let alive = self.bridge.bridge_split_to_rows(
+                prefix,
+                tail,
+                tail_pos,
+                |id| self.tekken.is_control_token(id),
+                |id, buf| buf.extend_from_slice(&self.tekken.token_bytes(id, false)),
+                &mut self.donor_bpe,
+                &self.meta,
+                shuffled,
+                shuffle_seed,
+                slot,
+                &mut self.scratch_bytes,
+                &mut self.scratch_ds_ids,
+                &mut self.row_ids_batch[t],
+            );
+            if alive {
+                self.keep_batch[t] = 1.0;
+                any_alive = true;
+            } else {
+                self.keep_batch[t] = 0.0;
+                telemetry.engram_dead_tokens = telemetry.engram_dead_tokens.saturating_add(1);
+            }
+        }
+        if !any_alpha {
+            return Ok(false);
+        }
+        if !any_alive {
+            telemetry.engram_us = telemetry
+                .engram_us
+                .saturating_add(t0.elapsed().as_micros() as u64);
+            return Ok(false);
+        }
+        if self.h2d_pending {
+            if let Some(ref ev) = self.h2d_done {
+                ev.synchronize()?;
+            }
+            self.h2d_pending = false;
+        }
+        let row_dim = self.table.row_dim();
+        let h_rows = self
+            .h_rows_gpu
+            .as_mut()
+            .ok_or_else(|| "HostEngramState missing GPU h_rows staging".to_string())?;
+        let h_keep = self
+            .h_keep_gpu
+            .as_mut()
+            .ok_or_else(|| "HostEngramState missing GPU h_keep staging".to_string())?;
+        let h_alphas = self
+            .h_alphas_gpu
+            .as_mut()
+            .ok_or_else(|| "HostEngramState missing GPU h_alphas staging".to_string())?;
+        self.table.gather_batch_rows(
+            &self.row_ids_batch[..m],
+            &self.keep_batch[..m],
+            &mut h_rows[..m * row_dim],
+        )?;
+        h_keep[..m].copy_from_slice(&self.keep_batch[..m]);
+        h_alphas[..m].copy_from_slice(&self.alphas_batch[..m]);
+        graft
+            .d_rows
+            .upload_at_async(0, &h_rows[..m * row_dim], stream)?;
+        graft.d_keep.upload_at_async(0, &h_keep[..m], stream)?;
+        graft.d_alphas.upload_at_async(0, &h_alphas[..m], stream)?;
+        if let Some(ref ev) = self.h2d_done {
+            ev.record(stream)?;
+            self.h2d_pending = true;
+        }
+        telemetry.engram_cache_hits = telemetry
+            .engram_cache_hits
+            .saturating_add(self.table.cache_hits().saturating_sub(hits_before));
+        telemetry.engram_cache_misses = telemetry
+            .engram_cache_misses
+            .saturating_add(self.table.cache_misses().saturating_sub(misses_before));
+        telemetry.engram_us = telemetry
+            .engram_us
+            .saturating_add(t0.elapsed().as_micros() as u64);
+        Ok(true)
+    }
+
+    fn prepare_cpu_single(
+        &mut self,
+        prefix: &[i32],
+        tok: i32,
+        slot: usize,
+        alpha: f32,
+        telemetry: &mut NemoChonkTelemetry,
+    ) -> Result<Option<CpuEngramStepInput<'_>>, String> {
+        if alpha == 0.0 {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let hits_before = self.table.cache_hits();
+        let misses_before = self.table.cache_misses();
+        telemetry.engram_tokens_seen = telemetry.engram_tokens_seen.saturating_add(1);
+        let tail = [tok];
+        let mut rids = [0u32; DS41_ENGRAM_N_COLS];
+        let alive = self.bridge.bridge_split_to_rows(
+            prefix,
+            &tail,
+            0,
+            |id| self.tekken.is_control_token(id),
+            |id, buf| buf.extend_from_slice(&self.tekken.token_bytes(id, false)),
+            &mut self.donor_bpe,
+            &self.meta,
+            self.cfg.shuffled_control,
+            self.cfg.shuffle_seed,
+            slot,
+            &mut self.scratch_bytes,
+            &mut self.scratch_ds_ids,
+            &mut rids,
+        );
+        if !alive {
+            telemetry.engram_dead_tokens = telemetry.engram_dead_tokens.saturating_add(1);
+            telemetry.engram_us = telemetry
+                .engram_us
+                .saturating_add(t0.elapsed().as_micros() as u64);
+            return Ok(None);
+        }
+        self.table.gather_row(&rids, &mut self.cpu_row)?;
+        telemetry.engram_cache_hits = telemetry
+            .engram_cache_hits
+            .saturating_add(self.table.cache_hits().saturating_sub(hits_before));
+        telemetry.engram_cache_misses = telemetry
+            .engram_cache_misses
+            .saturating_add(self.table.cache_misses().saturating_sub(misses_before));
+        telemetry.engram_us = telemetry
+            .engram_us
+            .saturating_add(t0.elapsed().as_micros() as u64);
+        Ok(Some(CpuEngramStepInput {
+            adapter: &self.adapter,
+            engram_row: &self.cpu_row,
+            stream_mask: &self.cfg.stream_mask,
+            keep: 1.0,
+            alpha,
+            tau: self.cfg.tau,
+            smooth_temp: self.cfg.smooth_temp,
+        }))
+    }
+}
+
 pub struct NemoChonkRuntime {
     cfg: NemoChonkConfig,
     rt_cfg: NemoChonkRuntimeConfig,
@@ -215,6 +561,14 @@ pub struct NemoChonkRuntime {
     batch_proj_scales: Vec<f32>,
     default_proj_scale: f32,
     cpu_ortho_proj: Option<(OrthoProjBasis, OrthoProjMode)>,
+    host_engram: Option<Box<HostEngramState>>,
+    slot_engram_alphas: Vec<f32>,
+    batch_engram_alphas: Vec<f32>,
+    default_engram_alpha: f32,
+    cpu_router_steer: Option<RouterSteerBias>,
+    slot_steer_strengths: Vec<f32>,
+    batch_steer_strengths: Vec<f32>,
+    default_steer_strength: f32,
     slot_mtp_gates: Vec<NemoChonkAdaptiveMtpGate>,
     pending_spec_slot: Option<usize>,
     last_spec_slot: Option<usize>,
@@ -731,6 +1085,70 @@ fn should_checkpoint_prefix_len(prev_len: usize, cur_len: usize) -> bool {
     false
 }
 
+fn build_compact_readout_params(row_sampling: &[&SamplingParams]) -> Option<(Vec<f32>, usize)> {
+    if row_sampling.is_empty() {
+        return None;
+    }
+    if row_sampling
+        .iter()
+        .all(|sp| sp.has_penalties() || sp.top_k > NC_LOGITS_TOPK_MAX)
+    {
+        return None;
+    }
+    let mut inv_temps = Vec::with_capacity(row_sampling.len());
+    let mut max_k = 1usize;
+    for sp in row_sampling {
+        if sp.has_penalties()
+            || sp.top_k > NC_LOGITS_TOPK_MAX
+            || sp.temperature <= 0.0
+            || sp.top_k == 1
+        {
+            inv_temps.push(0.0f32);
+        } else {
+            inv_temps.push(1.0f32 / sp.temperature.max(1e-5));
+            let req_k = if sp.top_k == 0 {
+                NC_LOGITS_TOPK_MAX
+            } else {
+                sp.top_k.min(NC_LOGITS_TOPK_MAX)
+            };
+            if req_k > max_k {
+                max_k = req_k;
+            }
+        }
+    }
+    Some((inv_temps, max_k))
+}
+
+fn finalize_compact_logit_rows(
+    wires: &[NcCompactLogitsWire],
+    row_sampling: &[&SamplingParams],
+    sc: &mut GpuScratch,
+    vocab: usize,
+    stream: &CudaStream,
+) -> Result<Vec<LogitRow>, String> {
+    if wires.len() != row_sampling.len() {
+        return Err(format!(
+            "finalize_compact_logit_rows wires len {} != row_sampling len {}",
+            wires.len(),
+            row_sampling.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(wires.len());
+    for (local_idx, (wire, &sp)) in wires.iter().zip(row_sampling.iter()).enumerate() {
+        let (pairs, sum_exp_all) = wire.to_pairs_and_z(vocab);
+        if !sp.has_penalties()
+            && sp.top_k <= NC_LOGITS_TOPK_MAX
+            && compact_row_covers_top_p(&pairs, sp, sum_exp_all)
+        {
+            out.push(LogitRow::CompactWithZ { pairs, sum_exp_all });
+        } else {
+            let full = sc.download_single_logit_row(local_idx, vocab, stream)?;
+            out.push(LogitRow::Full(full));
+        }
+    }
+    Ok(out)
+}
+
 impl NemoChonkRuntime {
     pub fn open(gguf_path: &Path, rt_cfg: NemoChonkRuntimeConfig) -> Result<Self, String> {
         let t_start = Instant::now();
@@ -756,12 +1174,39 @@ impl NemoChonkRuntime {
         let lora_est_bytes = lora_adapter
             .as_ref()
             .map_or(0, LoraAdapter::total_2d_fp32_bytes);
+        let engram_max_batch = rt_cfg.max_context.min(PREFILL_CHUNK_MAX).max(DECODE_BATCH_MAX);
+        let host_engram = if rt_cfg.engram.is_configured() {
+            Some(Box::new(HostEngramState::open_from_model(
+                &model,
+                &cfg,
+                &rt_cfg.engram,
+                Some(&ctx),
+                engram_max_batch,
+            )?))
+        } else {
+            None
+        };
+        let engram_est_bytes = host_engram.as_ref().map_or(0, |he| {
+            estimate_engram_vram_bytes(&cfg, engram_max_batch)
+                .max(he.estimated_gpu_vram_bytes(engram_max_batch))
+        });
+        let router_steer_bias = match &rt_cfg.router_steer_path {
+            Some(sp) => Some(RouterSteerBias::load(sp)?),
+            None => None,
+        };
+        let steer_est_bytes = router_steer_bias.as_ref().map_or(0, |b| {
+            b.active_layer_count()
+                .saturating_mul(cfg.n_expert)
+                .saturating_mul(4)
+        });
         let dense_vram_bytes = tmap
             .effective_vram_dense_bytes_for_mode(
                 rt_cfg.effective_trunk_quant(),
                 rt_cfg.trunk_q4k_head,
             )
-            .saturating_add(lora_est_bytes);
+            .saturating_add(lora_est_bytes)
+            .saturating_add(engram_est_bytes)
+            .saturating_add(steer_est_bytes);
         let (vcache, decode_swaps, prefill_swaps, dax_cfg) = build_vcache_for_cfg(
             &cfg,
             &rt_cfg,
@@ -786,10 +1231,14 @@ impl NemoChonkRuntime {
             rt_cfg.effective_trunk_quant(),
             rt_cfg.trunk_q4k_head,
             dax_cfg,
+            rt_cfg.hugetlb_1g,
             pool.as_ref(),
         )?;
         if let Some(ref adapter) = lora_adapter {
             let _ = weights.attach_lora(&ctx, &stream, adapter, vram_cap_bytes)?;
+        }
+        if let Some(ref bias) = router_steer_bias {
+            weights.attach_router_steer(&ctx, &stream, bias, vram_cap_bytes)?;
         }
 
         Self::finish_gpu_init(
@@ -802,6 +1251,7 @@ impl NemoChonkRuntime {
             dax_store,
             vcache,
             pool,
+            host_engram,
             rt_cfg,
             decode_swaps,
             prefill_swaps,
@@ -872,6 +1322,7 @@ impl NemoChonkRuntime {
             None,
             vcache,
             pool,
+            None,
             rt_cfg,
             decode_swaps,
             prefill_swaps,
@@ -890,6 +1341,7 @@ impl NemoChonkRuntime {
         dax_store: Option<OptaneDaxDirectStore>,
         vcache: NemoChonkVcache,
         pool: Option<PinnedWorkerPool>,
+        mut host_engram: Option<Box<HostEngramState>>,
         rt_cfg: NemoChonkRuntimeConfig,
         decode_swaps_per_step: usize,
         prefill_swaps_per_chunk: usize,
@@ -934,6 +1386,29 @@ impl NemoChonkRuntime {
             &mut vram_used,
             vram_cap_bytes,
         )?;
+        if let Some(ref mut he) = host_engram {
+            he.ensure_gpu_staging(&ctx, scratch.max_batch)?;
+            let added = weights.attach_engram_graft(
+                &ctx,
+                &stream,
+                &he.adapter,
+                &he.cfg.stream_mask,
+                scratch.max_batch,
+                scratch.max_ff,
+                scratch.max_q8_cols,
+                he.cfg.tau,
+                he.cfg.smooth_temp,
+                vram_cap_bytes,
+            )?;
+            vram_used = vram_used.saturating_add(added);
+            if vram_used > vram_cap_bytes {
+                return Err(format!(
+                    "NemoSand VRAM budget exceeded: {} MiB > cap {} MiB",
+                    vram_used >> 20,
+                    vram_cap_bytes >> 20
+                ));
+            }
+        }
         let cpu_work = GpuCpuMoeWork::allocate(&ctx, &cfg, scratch.max_batch)?;
         if vcache.allow_optane_dax()
             && rt_cfg.cache_prior != NemoChonkCachePriorMode::Off
@@ -1024,6 +1499,13 @@ impl NemoChonkRuntime {
         let slot_adapter_keys = vec![0u64; rt_cfg.max_slots];
         let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
         let slot_proj_scales = vec![0.0f32; rt_cfg.max_slots];
+        let slot_engram_alphas = vec![0.0f32; rt_cfg.max_slots];
+        let slot_steer_strengths = vec![0.0f32; rt_cfg.max_slots];
+        let default_engram_alpha = if host_engram.is_some() && rt_cfg.engram.default_on {
+            rt_cfg.engram.alpha
+        } else {
+            0.0
+        };
         let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
         let graphs = NemoChonkDecodeGraphs::new(rt_cfg.use_cuda_graphs);
         let layer_major_prefill_enabled = rt_cfg.layer_major_prefill
@@ -1133,6 +1615,14 @@ impl NemoChonkRuntime {
             batch_proj_scales: Vec::new(),
             default_proj_scale: 0.0,
             cpu_ortho_proj: None,
+            host_engram,
+            slot_engram_alphas,
+            batch_engram_alphas: Vec::new(),
+            default_engram_alpha,
+            cpu_router_steer: None,
+            slot_steer_strengths,
+            batch_steer_strengths: Vec::new(),
+            default_steer_strength: 0.0,
             slot_mtp_gates,
             pending_spec_slot: None,
             last_spec_slot: None,
@@ -1182,7 +1672,27 @@ impl NemoChonkRuntime {
             let adapter = LoraAdapter::open(lp)?;
             let _ = cpu_model.attach_lora(&adapter)?;
         }
+        let host_engram = if rt_cfg.engram.is_configured() {
+            Some(Box::new(HostEngramState::open_from_model(
+                &model,
+                &cfg,
+                &rt_cfg.engram,
+                None,
+                DECODE_BATCH_MAX,
+            )?))
+        } else {
+            None
+        };
+        let cpu_router_steer = match &rt_cfg.router_steer_path {
+            Some(sp) => Some(RouterSteerBias::load(sp)?),
+            None => None,
+        };
         let mut rt = Self::from_cpu_model_cpu_with_pool(cpu_model, rt_cfg, pool)?;
+        if host_engram.is_some() && rt.rt_cfg.engram.default_on {
+            rt.default_engram_alpha = rt.rt_cfg.engram.alpha;
+        }
+        rt.host_engram = host_engram;
+        rt.cpu_router_steer = cpu_router_steer;
         rt.telemetry.startup_ms = t_start.elapsed().as_millis() as u64;
         Ok(rt)
     }
@@ -1230,6 +1740,8 @@ impl NemoChonkRuntime {
         let slot_adapter_keys = vec![0u64; rt_cfg.max_slots];
         let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
         let slot_proj_scales = vec![0.0f32; rt_cfg.max_slots];
+        let slot_engram_alphas = vec![0.0f32; rt_cfg.max_slots];
+        let slot_steer_strengths = vec![0.0f32; rt_cfg.max_slots];
         let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
 
         let telemetry = NemoChonkTelemetry {
@@ -1268,6 +1780,14 @@ impl NemoChonkRuntime {
             batch_proj_scales: Vec::new(),
             default_proj_scale: 0.0,
             cpu_ortho_proj: None,
+            host_engram: None,
+            slot_engram_alphas,
+            batch_engram_alphas: Vec::new(),
+            default_engram_alpha: 0.0,
+            cpu_router_steer: None,
+            slot_steer_strengths,
+            batch_steer_strengths: Vec::new(),
+            default_steer_strength: 0.0,
             slot_mtp_gates,
             pending_spec_slot: None,
             last_spec_slot: None,
@@ -1296,6 +1816,11 @@ impl NemoChonkRuntime {
             RuntimeBackend::Gpu(g) => g.ctx.set_current(),
             RuntimeBackend::Cpu(_) => Ok(()),
         }
+    }
+
+    #[inline]
+    pub fn is_gpu_active(&self) -> bool {
+        matches!(self.backend, RuntimeBackend::Gpu(_))
     }
 
     pub fn set_record_profile_path(&mut self, path: Option<PathBuf>) {
@@ -1516,6 +2041,240 @@ impl NemoChonkRuntime {
             s
         } else {
             self.default_proj_scale
+        }
+    }
+
+    #[inline]
+    pub fn has_engram_graft(&self) -> bool {
+        self.host_engram.is_some()
+    }
+
+    #[inline]
+    pub fn engram_hash(&self) -> u64 {
+        self.host_engram
+            .as_ref()
+            .map_or(0, |he| he.adapter.adapter_hash_u64)
+    }
+
+    #[inline]
+    pub fn engram_tau(&self) -> f32 {
+        self.host_engram.as_ref().map_or(0.0, |he| he.cfg.tau)
+    }
+
+    #[inline]
+    pub fn engram_smooth_temp(&self) -> f32 {
+        self.host_engram
+            .as_ref()
+            .map_or(0.0, |he| he.cfg.smooth_temp)
+    }
+
+    #[inline]
+    pub fn engram_shuffled(&self) -> bool {
+        self.host_engram
+            .as_ref()
+            .is_some_and(|he| he.cfg.shuffled_control)
+    }
+
+    #[inline]
+    pub fn engram_default_alpha(&self) -> f32 {
+        self.default_engram_alpha
+    }
+
+    #[inline]
+    pub fn engram_vram_bytes(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.engram_graft.as_ref().map_or(0, |eg| eg.vram_bytes),
+            RuntimeBackend::Cpu(_) => 0,
+        }
+    }
+
+    pub fn set_default_engram_alpha(&mut self, alpha: f32) -> Result<(), String> {
+        let a = validate_engram_alpha(alpha)?;
+        if a != 0.0 && !self.has_engram_graft() {
+            return Err("non-zero engram_alpha requested with no NemoSand graft loaded".to_string());
+        }
+        self.default_engram_alpha = a;
+        Ok(())
+    }
+
+    pub fn set_slot_engram_alpha(&mut self, slot: usize, alpha: f32) -> Result<(), String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!(
+                "set_slot_engram_alpha slot {slot} >= max_slots {}",
+                self.rt_cfg.max_slots
+            ));
+        }
+        let a = validate_engram_alpha(alpha)?;
+        if a != 0.0 && !self.has_engram_graft() {
+            return Err("non-zero engram_alpha requested with no NemoSand graft loaded".to_string());
+        }
+        self.slot_engram_alphas[slot] = a;
+        Ok(())
+    }
+
+    pub fn set_batch_engram_alphas(&mut self, row_alphas: &[f32]) {
+        self.batch_engram_alphas.clear();
+        self.batch_engram_alphas.extend_from_slice(row_alphas);
+    }
+
+    #[inline]
+    fn effective_slot_engram_alpha(&self, slot: usize) -> f32 {
+        let a = self.slot_engram_alphas.get(slot).copied().unwrap_or(0.0);
+        if a != 0.0 {
+            a
+        } else {
+            self.default_engram_alpha
+        }
+    }
+
+    #[inline]
+    pub fn has_router_steer(&self) -> bool {
+        self.router_steer_active_layers() > 0
+    }
+
+    #[inline]
+    pub fn router_steer_hash(&self) -> u64 {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.router_steer_hash,
+            RuntimeBackend::Cpu(_) => self
+                .cpu_router_steer
+                .as_ref()
+                .map_or(0, RouterSteerBias::steer_hash_u64),
+        }
+    }
+
+    #[inline]
+    pub fn router_steer_space(&self) -> RouterSteerSpace {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.router_steer_space,
+            RuntimeBackend::Cpu(_) => self
+                .cpu_router_steer
+                .as_ref()
+                .map_or(RouterSteerSpace::Selection, |b| b.space),
+        }
+    }
+
+    #[inline]
+    pub fn router_steer_active_layers(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.router_steer_active_layers,
+            RuntimeBackend::Cpu(_) => self
+                .cpu_router_steer
+                .as_ref()
+                .map_or(0, RouterSteerBias::active_layer_count),
+        }
+    }
+
+    #[inline]
+    pub fn router_steer_vram_bytes(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.router_steer_vram_bytes,
+            RuntimeBackend::Cpu(_) => 0,
+        }
+    }
+
+    pub fn attach_router_steer(&mut self, bias: &RouterSteerBias) -> Result<(), String> {
+        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let prev_b = g.weights.router_steer_vram_bytes;
+                g.weights
+                    .attach_router_steer(&g.ctx, &g.stream, bias, vram_cap_bytes)?;
+                g.graphs.invalidate(&g.stream)?;
+                g.prefix_cache.clear();
+                g.prefix_cache_bytes = 0;
+                g.vram_total_bytes = g
+                    .vram_total_bytes
+                    .saturating_sub(prev_b)
+                    .saturating_add(g.weights.router_steer_vram_bytes);
+                self.telemetry.vram_used_bytes = g.vram_total_bytes;
+                Ok(())
+            }
+            RuntimeBackend::Cpu(c) => {
+                if bias.n_experts != self.cfg.n_expert {
+                    return Err(format!(
+                        "NemoChonkRuntime::attach_router_steer n_experts {} != {}",
+                        bias.n_experts, self.cfg.n_expert
+                    ));
+                }
+                if bias.n_layers > self.cfg.n_layer {
+                    return Err(format!(
+                        "NemoChonkRuntime::attach_router_steer n_layers {} > {}",
+                        bias.n_layers, self.cfg.n_layer
+                    ));
+                }
+                self.cpu_router_steer = Some(bias.clone());
+                c.prefix_cache.clear();
+                c.prefix_cache_bytes = 0;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn clear_router_steer(&mut self) {
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let prev_b = g.weights.router_steer_vram_bytes;
+                g.weights.clear_router_steer();
+                let _ = g.graphs.invalidate(&g.stream);
+                g.prefix_cache.clear();
+                g.prefix_cache_bytes = 0;
+                g.vram_total_bytes = g.vram_total_bytes.saturating_sub(prev_b);
+                self.telemetry.vram_used_bytes = g.vram_total_bytes;
+            }
+            RuntimeBackend::Cpu(c) => {
+                self.cpu_router_steer = None;
+                c.prefix_cache.clear();
+                c.prefix_cache_bytes = 0;
+            }
+        }
+        self.default_steer_strength = 0.0;
+        self.batch_steer_strengths.clear();
+        for s in &mut self.slot_steer_strengths {
+            *s = 0.0;
+        }
+    }
+
+    pub fn set_default_steer_strength(&mut self, strength: f32) -> Result<(), String> {
+        let s = validate_steer_strength(strength)?;
+        if s != 0.0 && !self.has_router_steer() {
+            return Err(
+                "non-zero router_steer_strength requested with no router_steer loaded".to_string(),
+            );
+        }
+        self.default_steer_strength = s;
+        Ok(())
+    }
+
+    pub fn set_slot_steer_strength(&mut self, slot: usize, strength: f32) -> Result<(), String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!(
+                "set_slot_steer_strength slot {slot} >= max_slots {}",
+                self.rt_cfg.max_slots
+            ));
+        }
+        let s = validate_steer_strength(strength)?;
+        if s != 0.0 && !self.has_router_steer() {
+            return Err(
+                "non-zero router_steer_strength requested with no router_steer loaded".to_string(),
+            );
+        }
+        self.slot_steer_strengths[slot] = s;
+        Ok(())
+    }
+
+    pub fn set_batch_steer_strengths(&mut self, row_strengths: &[f32]) {
+        self.batch_steer_strengths.clear();
+        self.batch_steer_strengths.extend_from_slice(row_strengths);
+    }
+
+    #[inline]
+    fn effective_slot_steer_strength(&self, slot: usize) -> f32 {
+        let s = self.slot_steer_strengths.get(slot).copied().unwrap_or(0.0);
+        if s != 0.0 {
+            s
+        } else {
+            self.default_steer_strength
         }
     }
 
@@ -1979,21 +2738,38 @@ impl NemoChonkRuntime {
         } else {
             Vec::new()
         };
+        let slot_engram = self.effective_slot_engram_alpha(slot);
+        let engram_alphas = if slot_engram != 0.0 {
+            vec![slot_engram; n]
+        } else {
+            Vec::new()
+        };
+        let slot_steer = self.effective_slot_steer_strength(slot);
+        let steer_strengths = if slot_steer != 0.0 {
+            vec![slot_steer; n]
+        } else {
+            Vec::new()
+        };
         let mut logit_slots = vec![None; 1];
         self.run_gpu_single_seq_prefill_run(
             slot,
             tokens,
             &scales,
             &proj_scales,
+            &engram_alphas,
+            &steer_strengths,
+            &[],
             0,
             0,
             &[n - 1],
+            None,
             &mut logit_slots,
             false,
         )?;
-        logit_slots[0]
-            .take()
-            .ok_or_else(|| "prefill_single_seq_tokens produced no logits".to_string())
+        match logit_slots[0].take() {
+            Some(LogitRow::Full(v)) => Ok(v),
+            _ => Err("prefill_single_seq_tokens produced no full logits".to_string()),
+        }
     }
 
     #[inline]
@@ -2099,6 +2875,34 @@ impl NemoChonkRuntime {
         proj_scale: f32,
         collect_checkpoints: bool,
     ) -> Result<GpuStepTrace, String> {
+        let engram_alpha = self.effective_slot_engram_alpha(slot);
+        let steer_strength = self.effective_slot_steer_strength(slot);
+        self.forward_token_with_trace_and_adapters_ext(
+            slot,
+            token_id,
+            lora_scale,
+            proj_scale,
+            engram_alpha,
+            steer_strength,
+            None,
+            GpuLogitReadout::Full,
+            collect_checkpoints,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_token_with_trace_and_adapters_ext(
+        &mut self,
+        slot: usize,
+        token_id: u32,
+        lora_scale: f32,
+        proj_scale: f32,
+        engram_alpha: f32,
+        steer_strength: f32,
+        tok_history: Option<&[i32]>,
+        readout: GpuLogitReadout<'_>,
+        collect_checkpoints: bool,
+    ) -> Result<GpuStepTrace, String> {
         if slot >= self.rt_cfg.max_slots {
             return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
         }
@@ -2106,9 +2910,32 @@ impl NemoChonkRuntime {
         let prec = self.cpu_precision();
         let max_swaps = self.max_swaps_per_step();
         let pool_ref = self.pool.as_ref();
+        let tok_i32 = token_id as i32;
+        let single_tail = [tok_i32];
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                let tr = forward_token_gpu_with_adapters(
+                let engram_active = if engram_alpha != 0.0 {
+                    if let (Some(he), Some(graft)) =
+                        (self.host_engram.as_mut(), g.weights.engram_graft.as_ref())
+                    {
+                        let (prefix, tail, tail_pos): (&[i32], &[i32], usize) = match tok_history {
+                            Some(h) if !h.is_empty() => (&[], h, h.len() - 1),
+                            _ => (&self.slot_tokens[slot], &single_tail, 0),
+                        };
+                        he.prepare_and_upload_gpu(
+                            graft,
+                            1,
+                            |_| (prefix, tail, tail_pos, slot, engram_alpha),
+                            &g.stream,
+                            &mut self.telemetry,
+                        )?
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let tr = forward_token_gpu_with_adapters_ext(
                     &g.ptx,
                     g.cublas.as_ref(),
                     &g.weights,
@@ -2126,31 +2953,59 @@ impl NemoChonkRuntime {
                     token_id,
                     lora_scale,
                     proj_scale,
+                    steer_strength,
+                    engram_active,
+                    readout,
                     prec,
                     max_swaps,
                     collect_checkpoints,
                     &g.stream,
                 )?;
                 self.record_gpu_timings(&tr.timings);
-                self.slot_tokens[slot].push(token_id as i32);
+                self.slot_tokens[slot].push(tok_i32);
                 Ok(tr)
             }
             RuntimeBackend::Cpu(c) => {
                 let t0 = Instant::now();
-                let out = forward_token_cpu_with_lora(
+                let prefix_slice: &[i32] = match tok_history {
+                    Some(h) if h.len() > 1 => &h[..h.len() - 1],
+                    Some(_) => &[],
+                    None => &self.slot_tokens[slot],
+                };
+                let engram_inp = if engram_alpha != 0.0 {
+                    if let Some(he) = self.host_engram.as_mut() {
+                        he.prepare_cpu_single(
+                            prefix_slice,
+                            tok_i32,
+                            slot,
+                            engram_alpha,
+                            &mut self.telemetry,
+                        )?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let out = forward_token_cpu_with_adapters(
                     &c.model,
                     &mut c.slots[slot],
                     token_id,
                     prec,
                     pool_ref,
-                    lora_scale,
+                    CpuForwardAdapters {
+                        lora_scale,
+                        engram: engram_inp,
+                        router_steer: self.cpu_router_steer.as_ref(),
+                        router_steer_strength: steer_strength,
+                    },
                 )?;
                 let us = t0.elapsed().as_micros() as u64;
                 if let Some(prof) = c.profiler.as_mut() {
                     let _ = record_forward_output_into_profiler(&out, prof);
                 }
                 c.slot_last_h[slot].copy_from_slice(&out.h_final);
-                self.slot_tokens[slot].push(token_id as i32);
+                self.slot_tokens[slot].push(tok_i32);
                 let mut moe_topk = BTreeMap::new();
                 if collect_checkpoints {
                     for tr in &out.moe_traces {
@@ -2174,6 +3029,7 @@ impl NemoChonkRuntime {
                 Ok(GpuStepTrace {
                     h_final: out.h_final,
                     logits: out.logits,
+                    compact_wires: Vec::new(),
                     checkpoints,
                     moe_topk,
                     timings,
@@ -2857,6 +3713,8 @@ impl NemoChonkRuntime {
         self.slot_adapter_keys[slot] = adapter_key;
         self.slot_lora_scales[slot] = 0.0;
         self.slot_proj_scales[slot] = 0.0;
+        self.slot_engram_alphas[slot] = 0.0;
+        self.slot_steer_strengths[slot] = 0.0;
         if let RuntimeBackend::Gpu(g) = &mut self.backend {
             g.slot_pool.in_use[slot] = true;
         }
@@ -2900,6 +3758,8 @@ impl NemoChonkRuntime {
             self.slot_adapter_keys[slot] = 0;
             self.slot_lora_scales[slot] = 0.0;
             self.slot_proj_scales[slot] = 0.0;
+            self.slot_engram_alphas[slot] = 0.0;
+            self.slot_steer_strengths[slot] = 0.0;
             self.slot_mtp_gates[slot].reset();
             if self.last_spec_slot == Some(slot) {
                 self.last_spec_slot = None;
@@ -3108,10 +3968,14 @@ impl NemoChonkRuntime {
         tokens: &[i32],
         row_lora_scales: &[f32],
         row_proj_scales: &[f32],
+        row_engram_alphas: &[f32],
+        row_steer_strengths: &[f32],
+        run_histories: &[&[i32]],
         start_pos: usize,
         global_offset: usize,
         logit_rows: &[usize],
-        logit_slots: &mut [Option<Vec<f32>>],
+        row_sampling: Option<&[&SamplingParams]>,
+        logit_slots: &mut [Option<LogitRow>],
         update_mtp: bool,
     ) -> Result<(), String> {
         let n = tokens.len();
@@ -3169,6 +4033,10 @@ impl NemoChonkRuntime {
                     lr_map.push(lr_idx);
                 }
             }
+            let sub_sampling: Vec<&SamplingParams> = match row_sampling {
+                Some(rs) if !lr_map.is_empty() => lr_map.iter().map(|&li| rs[li]).collect(),
+                _ => Vec::new(),
+            };
 
             let (prev_h_before, mtp_aligned) = match &self.backend {
                 RuntimeBackend::Gpu(g) => {
@@ -3189,7 +4057,7 @@ impl NemoChonkRuntime {
                 RuntimeBackend::Cpu(_) => (Vec::new(), false),
             };
 
-            let out = {
+            let (out, finalized_rows) = {
                 let pool_ref = self.pool.as_ref();
                 let RuntimeBackend::Gpu(g) = &mut self.backend else {
                     return Err("run_gpu_single_seq_prefill_run called on CPU backend".to_string());
@@ -3204,6 +4072,25 @@ impl NemoChonkRuntime {
                 } else {
                     &[]
                 };
+                let chunk_engram_alphas: &[f32] = if row_engram_alphas.len() == n {
+                    &row_engram_alphas[off..off + chunk_len]
+                } else {
+                    &[]
+                };
+                let chunk_steer_scales: &[f32] = if row_steer_strengths.len() == n {
+                    &row_steer_strengths[off..off + chunk_len]
+                } else {
+                    &[]
+                };
+                let chunk_histories: &[&[i32]] = if run_histories.len() == n {
+                    &run_histories[off..off + chunk_len]
+                } else {
+                    &[]
+                };
+                let chunk_toks_i32 = &tokens[off..off + chunk_len];
+                let slot_prefix = &self.slot_tokens[slot];
+                let any_chunk_engram = chunk_engram_alphas.iter().any(|&a| a != 0.0);
+
                 if use_span_now {
                     if g.span_workspace.is_none() {
                         let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
@@ -3225,11 +4112,46 @@ impl NemoChonkRuntime {
                         .span_workspace
                         .as_mut()
                         .ok_or_else(|| "span prefill workspace missing".to_string())?;
-                    forward_span_prefill_gpu(
+                    let weights_ref = &g.weights;
+                    let host_engram_opt = &mut self.host_engram;
+                    let telem_ref = &mut self.telemetry;
+                    let mut hook_closure = |c_start: usize, cm: usize, s: &CudaStream| -> Result<bool, String> {
+                        if !any_chunk_engram {
+                            return Ok(false);
+                        }
+                        let (Some(he), Some(graft)) =
+                            (host_engram_opt.as_mut(), weights_ref.engram_graft.as_ref())
+                        else {
+                            return Ok(false);
+                        };
+                        he.prepare_and_upload_gpu(
+                            graft,
+                            cm,
+                            |lt| {
+                                let s_idx = c_start + lt;
+                                let alpha = chunk_engram_alphas.get(s_idx).copied().unwrap_or(0.0);
+                                if let Some(h) = chunk_histories.get(s_idx).filter(|h| !h.is_empty()) {
+                                    (&[], h, h.len() - 1, slot, alpha)
+                                } else {
+                                    (slot_prefix.as_slice(), chunk_toks_i32, s_idx, slot, alpha)
+                                }
+                            },
+                            s,
+                            telem_ref,
+                        )
+                    };
+                    let hook_opt: Option<
+                        &mut dyn FnMut(usize, usize, &CudaStream) -> Result<bool, String>,
+                    > = if any_chunk_engram && weights_ref.engram_graft.is_some() {
+                        Some(&mut hook_closure)
+                    } else {
+                        None
+                    };
+                    let out = forward_span_prefill_gpu_with_adapters(
                         &g.ctx,
                         &g.ptx,
                         cublas_ref,
-                        &g.weights,
+                        weights_ref,
                         &g.token_embd,
                         g.arena.as_ref(),
                         g.dax_store.as_ref(),
@@ -3242,14 +4164,59 @@ impl NemoChonkRuntime {
                         cur_pos,
                         &tok_u32[off..off + chunk_len],
                         chunk_scales,
+                        chunk_steer_scales,
+                        hook_opt,
                         &local_lrs,
                         prec,
                         &span_cfg,
                         prefill_swaps,
                         &g.stream,
-                    )?
+                    )?;
+                    let mut rows = Vec::with_capacity(lr_map.len());
+                    for i in 0..lr_map.len() {
+                        rows.push(LogitRow::Full(
+                            out.logits[i * vocab..(i + 1) * vocab].to_vec(),
+                        ));
+                    }
+                    (out, rows)
                 } else {
-                    forward_batch_gpu_with_adapters(
+                    let engram_active = if any_chunk_engram {
+                        if let (Some(he), Some(graft)) =
+                            (self.host_engram.as_mut(), g.weights.engram_graft.as_ref())
+                        {
+                            he.prepare_and_upload_gpu(
+                                graft,
+                                chunk_len,
+                                |lt| {
+                                    let alpha = chunk_engram_alphas.get(lt).copied().unwrap_or(0.0);
+                                    if let Some(h) = chunk_histories.get(lt).filter(|h| !h.is_empty()) {
+                                        (&[], h, h.len() - 1, slot, alpha)
+                                    } else {
+                                        (slot_prefix.as_slice(), chunk_toks_i32, lt, slot, alpha)
+                                    }
+                                },
+                                &g.stream,
+                                &mut self.telemetry,
+                            )?
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let compact_params = if !sub_sampling.is_empty() {
+                        build_compact_readout_params(&sub_sampling)
+                    } else {
+                        None
+                    };
+                    let readout = match compact_params.as_ref() {
+                        Some((inv_t, top_k)) => GpuLogitReadout::CompactWithZ {
+                            inv_temps: inv_t,
+                            top_k: *top_k,
+                        },
+                        None => GpuLogitReadout::Full,
+                    };
+                    let out = forward_batch_gpu_with_adapters_ext(
                         &g.ptx,
                         g.cublas.as_ref(),
                         &g.weights,
@@ -3267,6 +4234,9 @@ impl NemoChonkRuntime {
                         &tok_u32[off..off + chunk_len],
                         chunk_scales,
                         chunk_proj_scales,
+                        chunk_steer_scales,
+                        engram_active,
+                        readout,
                         GpuBatchMode::SingleSeqPrefill {
                             slot,
                             start_pos: cur_pos,
@@ -3277,7 +4247,25 @@ impl NemoChonkRuntime {
                         prefill_swaps,
                         false,
                         &g.stream,
-                    )?
+                    )?;
+                    let rows = if compact_params.is_some() {
+                        finalize_compact_logit_rows(
+                            &out.compact_wires,
+                            &sub_sampling,
+                            &mut g.scratch,
+                            vocab,
+                            &g.stream,
+                        )?
+                    } else {
+                        let mut v = Vec::with_capacity(lr_map.len());
+                        for i in 0..lr_map.len() {
+                            v.push(LogitRow::Full(
+                                out.logits[i * vocab..(i + 1) * vocab].to_vec(),
+                            ));
+                        }
+                        v
+                    };
+                    (out, rows)
                 }
             };
             self.record_gpu_timings(&out.timings);
@@ -3317,8 +4305,8 @@ impl NemoChonkRuntime {
                 let _ = self.save_prefix_checkpoint(slot);
             }
 
-            for (i, &lr_idx) in lr_map.iter().enumerate() {
-                logit_slots[lr_idx] = Some(out.logits[i * vocab..(i + 1) * vocab].to_vec());
+            for (row, &lr_idx) in finalized_rows.into_iter().zip(lr_map.iter()) {
+                logit_slots[lr_idx] = Some(row);
             }
             off += chunk_len;
         }
@@ -3333,9 +4321,13 @@ impl NemoChonkRuntime {
         positions: &[i32],
         row_lora_scales: &[f32],
         row_proj_scales: &[f32],
+        row_engram_alphas: &[f32],
+        row_steer_strengths: &[f32],
+        run_histories: &[&[i32]],
         global_offset: usize,
         logit_rows: &[usize],
-        logit_slots: &mut [Option<Vec<f32>>],
+        row_sampling: Option<&[&SamplingParams]>,
+        logit_slots: &mut [Option<LogitRow>],
         update_mtp: bool,
     ) -> Result<(), String> {
         let m = tokens.len();
@@ -3358,6 +4350,10 @@ impl NemoChonkRuntime {
                 lr_map.push(lr_idx);
             }
         }
+        let sub_sampling: Vec<&SamplingParams> = match row_sampling {
+            Some(rs) if !lr_map.is_empty() => lr_map.iter().map(|&li| rs[li]).collect(),
+            _ => Vec::new(),
+        };
 
         let mut prev_mtp_catchup: Vec<(usize, u32, Vec<f32>)> = Vec::new();
         if update_mtp && self.cfg.has_mtp() {
@@ -3376,12 +4372,51 @@ impl NemoChonkRuntime {
             }
         }
 
-        let out = {
+        let (out, finalized_rows) = {
             let pool_ref = self.pool.as_ref();
             let RuntimeBackend::Gpu(g) = &mut self.backend else {
                 return Err("run_gpu_multi_slot_decode_run called on CPU backend".to_string());
             };
-            forward_batch_gpu_with_adapters(
+            let any_engram = row_engram_alphas.iter().any(|&a| a != 0.0);
+            let engram_active = if any_engram {
+                if let (Some(he), Some(graft)) =
+                    (self.host_engram.as_mut(), g.weights.engram_graft.as_ref())
+                {
+                    let slot_tokens_ref = &self.slot_tokens;
+                    he.prepare_and_upload_gpu(
+                        graft,
+                        m,
+                        |t| {
+                            let s = slots[t];
+                            let alpha = row_engram_alphas.get(t).copied().unwrap_or(0.0);
+                            if let Some(h) = run_histories.get(t).filter(|h| !h.is_empty()) {
+                                (&[], h, h.len() - 1, s, alpha)
+                            } else {
+                                (slot_tokens_ref[s].as_slice(), &tokens[t..t + 1], 0, s, alpha)
+                            }
+                        },
+                        &g.stream,
+                        &mut self.telemetry,
+                    )?
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let compact_params = if !sub_sampling.is_empty() {
+                build_compact_readout_params(&sub_sampling)
+            } else {
+                None
+            };
+            let readout = match compact_params.as_ref() {
+                Some((inv_t, top_k)) => GpuLogitReadout::CompactWithZ {
+                    inv_temps: inv_t,
+                    top_k: *top_k,
+                },
+                None => GpuLogitReadout::Full,
+            };
+            let out = forward_batch_gpu_with_adapters_ext(
                 &g.ptx,
                 g.cublas.as_ref(),
                 &g.weights,
@@ -3399,6 +4434,9 @@ impl NemoChonkRuntime {
                 &tok_u32,
                 row_lora_scales,
                 row_proj_scales,
+                row_steer_strengths,
+                engram_active,
+                readout,
                 GpuBatchMode::MultiSlotDecode { slots, positions },
                 &local_lrs,
                 prec,
@@ -3406,7 +4444,25 @@ impl NemoChonkRuntime {
                 0,
                 false,
                 &g.stream,
-            )?
+            )?;
+            let rows = if compact_params.is_some() {
+                finalize_compact_logit_rows(
+                    &out.compact_wires,
+                    &sub_sampling,
+                    &mut g.scratch,
+                    vocab,
+                    &g.stream,
+                )?
+            } else {
+                let mut v = Vec::with_capacity(lr_map.len());
+                for i in 0..lr_map.len() {
+                    v.push(LogitRow::Full(
+                        out.logits[i * vocab..(i + 1) * vocab].to_vec(),
+                    ));
+                }
+                v
+            };
+            (out, rows)
         };
         self.record_gpu_timings(&out.timings);
 
@@ -3419,8 +4475,8 @@ impl NemoChonkRuntime {
         }
         self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(m as u64);
 
-        for (i, &lr_idx) in lr_map.iter().enumerate() {
-            logit_slots[lr_idx] = Some(out.logits[i * vocab..(i + 1) * vocab].to_vec());
+        for (row, &lr_idx) in finalized_rows.into_iter().zip(lr_map.iter()) {
+            logit_slots[lr_idx] = Some(row);
         }
         Ok(())
     }
@@ -3430,15 +4486,98 @@ impl NemoChonkRuntime {
         tokens: &[i32],
         positions: &[i32],
         seq_states: &[&SeqKvState],
-        _phys_slots: &[(usize, usize)],
+        phys_slots: &[(usize, usize)],
         logit_rows: &[usize],
     ) -> Result<Vec<f32>, String> {
+        self.step_batch_with_histories(tokens, positions, &[], seq_states, phys_slots, logit_rows)
+    }
+
+    pub fn step_batch_with_histories(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let rows = self.step_batch_rows_inner(
+            tokens,
+            positions,
+            tok_histories,
+            seq_states,
+            phys_slots,
+            logit_rows,
+            None,
+        )?;
+        let vocab = self.cfg.vocab_size;
+        let mut out = Vec::with_capacity(rows.len().saturating_mul(vocab));
+        for row in rows {
+            match row {
+                LogitRow::Full(v) => out.extend_from_slice(&v),
+                LogitRow::Compact(_) | LogitRow::CompactWithZ { .. } => {
+                    return Err(
+                        "step_batch_with_histories unexpectedly received compact logit row"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_compact_with_z(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+        row_sampling: &[&SamplingParams],
+    ) -> Result<Vec<LogitRow>, String> {
+        if logit_rows.len() != row_sampling.len() {
+            return Err(format!(
+                "step_batch_compact_with_z logit_rows len {} != row_sampling len {}",
+                logit_rows.len(),
+                row_sampling.len()
+            ));
+        }
+        self.step_batch_rows_inner(
+            tokens,
+            positions,
+            tok_histories,
+            seq_states,
+            phys_slots,
+            logit_rows,
+            Some(row_sampling),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch_rows_inner(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        _phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+        row_sampling: Option<&[&SamplingParams]>,
+    ) -> Result<Vec<LogitRow>, String> {
         let n = tokens.len();
         if n == 0 {
             return Ok(Vec::new());
         }
         if n != positions.len() || n != seq_states.len() {
             return Err("step_batch input slice length mismatch".to_string());
+        }
+        if !tok_histories.is_empty() && tok_histories.len() != n {
+            return Err(format!(
+                "step_batch tok_histories len {} != tokens len {n}",
+                tok_histories.len()
+            ));
         }
         self.last_m1_decode_slot = if n == 1 {
             Some(seq_states[0].swa_ring_id)
@@ -3447,6 +4586,8 @@ impl NemoChonkRuntime {
         };
         let mut row_scales = Vec::with_capacity(n);
         let mut row_proj_scales = Vec::with_capacity(n);
+        let mut row_engram_alphas = Vec::with_capacity(n);
+        let mut row_steer_strengths = Vec::with_capacity(n);
         for (i, seq_st) in seq_states.iter().enumerate() {
             let s = if i < self.batch_lora_scales.len() {
                 self.batch_lora_scales[i]
@@ -3463,8 +4604,33 @@ impl NemoChonkRuntime {
                 self.effective_slot_proj_scale(seq_st.swa_ring_id)
             };
             row_proj_scales.push(ps);
+            let ea = if i < self.batch_engram_alphas.len() {
+                validate_engram_alpha(self.batch_engram_alphas[i])?
+            } else {
+                self.effective_slot_engram_alpha(seq_st.swa_ring_id)
+            };
+            if ea != 0.0 && !self.has_engram_graft() {
+                return Err(
+                    "non-zero engram_alpha requested with no NemoSand graft loaded".to_string(),
+                );
+            }
+            row_engram_alphas.push(ea);
+            let ss = if i < self.batch_steer_strengths.len() {
+                validate_steer_strength(self.batch_steer_strengths[i])?
+            } else {
+                self.effective_slot_steer_strength(seq_st.swa_ring_id)
+            };
+            if ss != 0.0 && !self.has_router_steer() {
+                return Err(
+                    "non-zero router_steer_strength requested with no router_steer loaded"
+                        .to_string(),
+                );
+            }
+            row_steer_strengths.push(ss);
         }
         self.batch_proj_scales.clear();
+        self.batch_engram_alphas.clear();
+        self.batch_steer_strengths.clear();
         let vocab = self.cfg.vocab_size;
         let is_gpu = matches!(self.backend, RuntimeBackend::Gpu(_));
         let update_mtp = self.rt_cfg.mtp_draft_depth > 0 && self.cfg.has_mtp();
@@ -3493,12 +4659,49 @@ impl NemoChonkRuntime {
                         );
                     }
                     let prec = self.cpu_precision();
-                    let out = {
+                    let (out, finalized_rows) = {
                         let pool_ref = self.pool.as_ref();
                         let RuntimeBackend::Gpu(g) = &mut self.backend else {
                             return Err("SpecVerify backend mismatch".to_string());
                         };
-                        forward_batch_gpu_with_adapters(
+                        let any_engram = row_engram_alphas.iter().any(|&a| a != 0.0);
+                        let engram_active = if any_engram {
+                            if let (Some(he), Some(graft)) =
+                                (self.host_engram.as_mut(), g.weights.engram_graft.as_ref())
+                            {
+                                let slot_prefix = &self.slot_tokens[first_slot];
+                                he.prepare_and_upload_gpu(
+                                    graft,
+                                    n,
+                                    |r| {
+                                        let alpha = row_engram_alphas[r];
+                                        if let Some(h) =
+                                            tok_histories.get(r).filter(|h| !h.is_empty())
+                                        {
+                                            (&[], h, h.len() - 1, first_slot, alpha)
+                                        } else {
+                                            (slot_prefix.as_slice(), tokens, r, first_slot, alpha)
+                                        }
+                                    },
+                                    &g.stream,
+                                    &mut self.telemetry,
+                                )?
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        let compact_params =
+                            row_sampling.and_then(build_compact_readout_params);
+                        let readout = match compact_params.as_ref() {
+                            Some((inv_t, top_k)) => GpuLogitReadout::CompactWithZ {
+                                inv_temps: inv_t,
+                                top_k: *top_k,
+                            },
+                            None => GpuLogitReadout::Full,
+                        };
+                        let out = forward_batch_gpu_with_adapters_ext(
                             &g.ptx,
                             g.cublas.as_ref(),
                             &g.weights,
@@ -3516,6 +4719,9 @@ impl NemoChonkRuntime {
                             &tok_u32,
                             &row_scales,
                             &row_proj_scales,
+                            &row_steer_strengths,
+                            engram_active,
+                            readout,
                             GpuBatchMode::SpecVerify {
                                 slot: first_slot,
                                 start_pos,
@@ -3526,7 +4732,26 @@ impl NemoChonkRuntime {
                             0,
                             false,
                             &g.stream,
-                        )?
+                        )?;
+                        let rows = match (compact_params.is_some(), row_sampling) {
+                            (true, Some(rs)) => finalize_compact_logit_rows(
+                                &out.compact_wires,
+                                rs,
+                                &mut g.scratch,
+                                vocab,
+                                &g.stream,
+                            )?,
+                            _ => {
+                                let mut v = Vec::with_capacity(logit_rows.len());
+                                for i in 0..logit_rows.len() {
+                                    v.push(LogitRow::Full(
+                                        out.logits[i * vocab..(i + 1) * vocab].to_vec(),
+                                    ));
+                                }
+                                v
+                            }
+                        };
+                        (out, rows)
                     };
                     self.record_gpu_timings(&out.timings);
                     let d = self.cfg.n_embd;
@@ -3540,11 +4765,11 @@ impl NemoChonkRuntime {
                     }
                     self.telemetry.decode_tokens =
                         self.telemetry.decode_tokens.saturating_add(n as u64);
-                    return Ok(out.logits);
+                    return Ok(finalized_rows);
                 }
             }
 
-            let mut logit_slots: Vec<Option<Vec<f32>>> = vec![None; logit_rows.len()];
+            let mut logit_slots: Vec<Option<LogitRow>> = vec![None; logit_rows.len()];
             let mut idx = 0usize;
             while idx < n {
                 let s0 = seq_states[idx].swa_ring_id;
@@ -3564,14 +4789,23 @@ impl NemoChonkRuntime {
                     };
 
                 if run_len > 1 && slot_pos_ok {
+                    let run_hists: &[&[i32]] = if tok_histories.len() == n {
+                        &tok_histories[idx..same_end]
+                    } else {
+                        &[]
+                    };
                     self.run_gpu_single_seq_prefill_run(
                         s0,
                         &tokens[idx..same_end],
                         &row_scales[idx..same_end],
                         &row_proj_scales[idx..same_end],
+                        &row_engram_alphas[idx..same_end],
+                        &row_steer_strengths[idx..same_end],
+                        run_hists,
                         p0 as usize,
                         idx,
                         logit_rows,
+                        row_sampling,
                         &mut logit_slots,
                         update_mtp,
                     )?;
@@ -3603,14 +4837,23 @@ impl NemoChonkRuntime {
                 }
 
                 if dec_slots.len() > 1 {
+                    let run_hists: &[&[i32]] = if tok_histories.len() == n {
+                        &tok_histories[idx..dec_end]
+                    } else {
+                        &[]
+                    };
                     self.run_gpu_multi_slot_decode_run(
                         &dec_slots,
                         &tokens[idx..dec_end],
                         &positions[idx..dec_end],
                         &row_scales[idx..dec_end],
                         &row_proj_scales[idx..dec_end],
+                        &row_engram_alphas[idx..dec_end],
+                        &row_steer_strengths[idx..dec_end],
+                        run_hists,
                         idx,
                         logit_rows,
+                        row_sampling,
                         &mut logit_slots,
                         update_mtp,
                     )?;
@@ -3635,42 +4878,84 @@ impl NemoChonkRuntime {
                 } else {
                     None
                 };
-                let tr = self.forward_token_with_trace_and_adapters(
+                let matching_lrs: Vec<usize> = logit_rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(lr_idx, &gr)| if gr == idx { Some(lr_idx) } else { None })
+                    .collect();
+                let single_sp = if matching_lrs.len() == 1 {
+                    row_sampling.map(|rs| rs[matching_lrs[0]])
+                } else {
+                    None
+                };
+                let compact_params = single_sp.and_then(|sp| build_compact_readout_params(&[sp]));
+                let readout = match compact_params.as_ref() {
+                    Some((inv_t, top_k)) => GpuLogitReadout::CompactWithZ {
+                        inv_temps: inv_t,
+                        top_k: *top_k,
+                    },
+                    None => GpuLogitReadout::Full,
+                };
+                let hist_opt = tok_histories.get(idx).copied();
+                let tr = self.forward_token_with_trace_and_adapters_ext(
                     s0,
                     tok,
                     row_scales[idx],
                     row_proj_scales[idx],
+                    row_engram_alphas[idx],
+                    row_steer_strengths[idx],
+                    hist_opt,
+                    readout,
                     false,
                 )?;
+                let mut produced_row: Option<LogitRow> = if !matching_lrs.is_empty() {
+                    match (compact_params.is_some(), single_sp) {
+                        (true, Some(sp)) => {
+                            let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                                return Err("M1 compact finalize GPU backend mismatch".to_string());
+                            };
+                            let mut rows = finalize_compact_logit_rows(
+                                &tr.compact_wires,
+                                &[sp],
+                                &mut g.scratch,
+                                vocab,
+                                &g.stream,
+                            )?;
+                            rows.pop()
+                        }
+                        _ => Some(LogitRow::Full(tr.logits)),
+                    }
+                } else {
+                    None
+                };
                 if let Some(prev_h) = prev_mtp_catchup {
                     self.catchup_mtp_kv_batch_gpu(s0, &[tok], &prev_h)?;
                 }
                 self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
                 if n == 1 && logit_rows.len() == 1 && logit_rows[0] == 0 {
-                    return Ok(tr.logits);
+                    let row = produced_row.ok_or_else(|| {
+                        "step_batch M1 missing produced logit row".to_string()
+                    })?;
+                    return Ok(vec![row]);
                 }
-                let mut tr_logits = Some(tr.logits);
-                let match_cnt = logit_rows.iter().filter(|&&gr| gr == idx).count();
-                for (lr_idx, &gr) in logit_rows.iter().enumerate() {
-                    if gr == idx {
-                        if match_cnt == 1 {
-                            logit_slots[lr_idx] = tr_logits.take();
-                        } else if let Some(ref l) = tr_logits {
-                            logit_slots[lr_idx] = Some(l.clone());
-                        }
+                if matching_lrs.len() == 1 {
+                    logit_slots[matching_lrs[0]] = produced_row.take();
+                } else if let Some(ref row) = produced_row {
+                    for &lr_idx in &matching_lrs {
+                        logit_slots[lr_idx] = Some(row.clone());
                     }
                 }
                 idx += 1;
             }
 
-            let mut out_logits = Vec::with_capacity(logit_rows.len().saturating_mul(vocab));
+            let mut out_rows = Vec::with_capacity(logit_rows.len());
             for (lr_idx, slot_opt) in logit_slots.into_iter().enumerate() {
                 let row = slot_opt.ok_or_else(|| {
                     format!("step_batch missing logits for logit_rows[{lr_idx}]")
                 })?;
-                out_logits.extend_from_slice(&row);
+                out_rows.push(row);
             }
-            return Ok(out_logits);
+            return Ok(out_rows);
         }
 
         let is_prefill = n > 1 && logit_rows.len() <= 1;
@@ -3678,7 +4963,7 @@ impl NemoChonkRuntime {
             && seq_states
                 .iter()
                 .all(|s| s.swa_ring_id == seq_states[0].swa_ring_id);
-        let mut out_logits = Vec::with_capacity(logit_rows.len().saturating_mul(vocab));
+        let mut logit_slots: Vec<Option<LogitRow>> = vec![None; logit_rows.len()];
 
         for idx in 0..n {
             let slot = seq_states[idx].swa_ring_id;
@@ -3700,7 +4985,18 @@ impl NemoChonkRuntime {
             if let Some(prev_h) = prev_h_for_mtp {
                 let _ = self.forward_mtp_step(slot, tok, &prev_h);
             }
-            let tr = self.forward_token_with_trace_and_lora(slot, tok, row_scales[idx], false)?;
+            let hist_opt = tok_histories.get(idx).copied();
+            let tr = self.forward_token_with_trace_and_adapters_ext(
+                slot,
+                tok,
+                row_scales[idx],
+                row_proj_scales[idx],
+                row_engram_alphas[idx],
+                row_steer_strengths[idx],
+                hist_opt,
+                GpuLogitReadout::Full,
+                false,
+            )?;
 
             if is_spec_verify && idx <= NEMOCHONK_MTP_MAX_DEPTH {
                 self.capture_spec_snapshot(slot, idx)?;
@@ -3718,11 +5014,20 @@ impl NemoChonkRuntime {
                 self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
             }
 
-            if logit_rows.contains(&idx) {
-                out_logits.extend_from_slice(&tr.logits);
+            for (lr_idx, &gr) in logit_rows.iter().enumerate() {
+                if gr == idx {
+                    logit_slots[lr_idx] = Some(LogitRow::Full(tr.logits.clone()));
+                }
             }
         }
-        Ok(out_logits)
+        let mut out_rows = Vec::with_capacity(logit_rows.len());
+        for (lr_idx, slot_opt) in logit_slots.into_iter().enumerate() {
+            let row = slot_opt.ok_or_else(|| {
+                format!("step_batch CPU missing logits for logit_rows[{lr_idx}]")
+            })?;
+            out_rows.push(row);
+        }
+        Ok(out_rows)
     }
 
     pub fn generate_greedy_mtp(
@@ -3775,21 +5080,38 @@ impl NemoChonkRuntime {
                 } else {
                     Vec::new()
                 };
+                let slot_engram = self.effective_slot_engram_alpha(slot);
+                let prompt_engram_alphas = if slot_engram != 0.0 {
+                    vec![slot_engram; n]
+                } else {
+                    Vec::new()
+                };
+                let slot_steer = self.effective_slot_steer_strength(slot);
+                let prompt_steer_strengths = if slot_steer != 0.0 {
+                    vec![slot_steer; n]
+                } else {
+                    Vec::new()
+                };
                 let mut logit_slots = vec![None; 1];
                 self.run_gpu_single_seq_prefill_run(
                     slot,
                     prompt_tokens,
                     &prompt_scales,
                     &prompt_proj_scales,
+                    &prompt_engram_alphas,
+                    &prompt_steer_strengths,
+                    &[],
                     0,
                     0,
                     &[n - 1],
+                    None,
                     &mut logit_slots,
                     use_mtp,
                 )?;
-                let logits = logit_slots[0]
-                    .take()
-                    .ok_or_else(|| "batched prompt prefill produced no logits".to_string())?;
+                let logits = match logit_slots[0].take() {
+                    Some(LogitRow::Full(v)) => v,
+                    _ => return Err("batched prompt prefill produced no full logits".to_string()),
+                };
                 let last_h = match &self.backend {
                     RuntimeBackend::Gpu(g) => g.slot_pool.last_h_final[slot].clone(),
                     RuntimeBackend::Cpu(_) => vec![0.0f32; d],
@@ -3973,6 +5295,14 @@ impl NemoChonkRuntime {
                 } else {
                     Vec::new()
                 };
+                let slot_engram = self.effective_slot_engram_alpha(slot);
+                let slot_steer = self.effective_slot_steer_strength(slot);
+                let verify_steer_strengths = if slot_steer != 0.0 {
+                    vec![slot_steer; verify_u32.len()]
+                } else {
+                    Vec::new()
+                };
+                let zero_inv = vec![0.0f32; verify_u32.len()];
                 let logit_rows: Vec<usize> = (0..=k).collect();
                 let prec = self.cpu_precision();
                 let out = {
@@ -3980,7 +5310,25 @@ impl NemoChonkRuntime {
                     let RuntimeBackend::Gpu(g) = &mut self.backend else {
                         return Err("SpecVerify backend mismatch".to_string());
                     };
-                    forward_batch_gpu_with_adapters(
+                    let engram_active = if slot_engram != 0.0 {
+                        if let (Some(he), Some(graft)) =
+                            (self.host_engram.as_mut(), g.weights.engram_graft.as_ref())
+                        {
+                            let slot_prefix = &self.slot_tokens[slot];
+                            he.prepare_and_upload_gpu(
+                                graft,
+                                verify_inputs.len(),
+                                |r| (slot_prefix.as_slice(), &verify_inputs, r, slot, slot_engram),
+                                &g.stream,
+                                &mut self.telemetry,
+                            )?
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    forward_batch_gpu_with_adapters_ext(
                         &g.ptx,
                         g.cublas.as_ref(),
                         &g.weights,
@@ -3998,6 +5346,12 @@ impl NemoChonkRuntime {
                         &verify_u32,
                         &verify_scales,
                         &verify_proj_scales,
+                        &verify_steer_strengths,
+                        engram_active,
+                        GpuLogitReadout::CompactWithZ {
+                            inv_temps: &zero_inv,
+                            top_k: 1,
+                        },
                         GpuBatchMode::SpecVerify {
                             slot,
                             start_pos: base_seq_len,
@@ -4013,7 +5367,17 @@ impl NemoChonkRuntime {
                 self.record_gpu_timings(&out.timings);
                 for r in 0..=k {
                     self.slot_tokens[slot].push(verify_inputs[r]);
-                    target_preds.push(argmax_f32(&out.logits[r * vocab..(r + 1) * vocab])?);
+                    let pred = out
+                        .compact_wires
+                        .get(r)
+                        .and_then(|w| w.ids.first().copied())
+                        .ok_or_else(|| format!("SpecVerify missing compact argmax for row {r}"))?;
+                    if pred < 0 || (pred as usize) >= vocab {
+                        return Err(format!(
+                            "SpecVerify compact argmax id {pred} out of vocab 0..{vocab}"
+                        ));
+                    }
+                    target_preds.push(pred);
                     step_hs.push(out.h_finals[r * d..(r + 1) * d].to_vec());
                 }
                 self.telemetry.decode_tokens =
@@ -4087,5 +5451,15 @@ impl NemoChonkRuntime {
             accepted_tokens,
             rollbacks,
         })
+    }
+}
+
+impl Drop for NemoChonkRuntime {
+    fn drop(&mut self) {
+        if let RuntimeBackend::Gpu(g) = &self.backend {
+            let _ = g.ctx.set_current();
+            let _ = g.stream.synchronize();
+        }
+        let _ = self.host_engram.take();
     }
 }
