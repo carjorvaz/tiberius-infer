@@ -18,7 +18,8 @@ use crate::quants::{
     bf16_to_f32, dequantize_row_q5_k, dequantize_row_q6_k, dequantize_row_q8_0, f16_to_f32,
 };
 use crate::vcache::{
-    plan_prefill_hot_promotions, recommended_prefill_promote_budget, VramExpertLoc,
+    plan_prefill_hot_promotions, recommended_prefill_promote_budget,
+    should_protect_warm_decode_from_prefill_scan, VramExpertLoc,
 };
 
 use super::cuda_graphs::{DecodeGraphTarget, GraphCaptureState};
@@ -5781,17 +5782,19 @@ impl Dsv41Runtime {
                     }
                 }
             }
-            if nt <= 8 && self.access_eids.len() <= 48 {
+            let protect_prefill = !spec_mode
+                && nt > 1
+                && should_protect_warm_decode_from_prefill_scan(
+                    self.vcache.decode_steps(),
+                    self.runtime_cfg.vcache_warmup_steps,
+                );
+            if !protect_prefill && nt <= 8 && self.access_eids.len() <= 48 {
                 let mut ebuf = [0usize; 48];
                 let elen = self.access_eids.len();
                 ebuf[..elen].copy_from_slice(&self.access_eids);
                 pending_promote = Some((il, ebuf, elen));
             } else {
-                let eids = core::mem::take(&mut self.access_eids);
-                let hyst = self.runtime_cfg.vcache_hysteresis;
-                let res = self.record_and_promote_vcache(il, &eids, nt <= 64, 0.999, hyst);
-                self.access_eids = eids;
-                res?;
+                self.vcache.touch_scan(il, &self.access_eids);
             }
             if self.profile_phases {
                 self.stats.moe_us += t_moe.elapsed().as_micros() as u64;
@@ -5834,7 +5837,12 @@ impl Dsv41Runtime {
         }
         self.decode_scratch.cand_sub_max = cand_sub_max;
 
-        if do_prefill_hot_promote {
+        if do_prefill_hot_promote
+            && !should_protect_warm_decode_from_prefill_scan(
+                self.vcache.decode_steps(),
+                self.runtime_cfg.vcache_warmup_steps,
+            )
+        {
             self.run_prefill_hot_promote(nt)?;
         }
 
@@ -5849,6 +5857,7 @@ impl Dsv41Runtime {
         self.phase_telemetry.steps = self.phase_telemetry.steps.saturating_add(1);
         if spec_mode || nt == 1 {
             self.phase_telemetry.decode_tokens = self.phase_telemetry.decode_tokens.saturating_add(nt as u64);
+            self.vcache.advance_decode_step();
         } else {
             self.phase_telemetry.prefill_tokens = self.phase_telemetry.prefill_tokens.saturating_add(nt as u64);
         }
@@ -6771,17 +6780,19 @@ impl Dsv41Runtime {
                     }
                 }
             }
-            if nt <= 8 && self.access_eids.len() <= 48 {
+            let protect_prefill = decode_tok_cnt == 0
+                && prefill_tok_cnt > 0
+                && should_protect_warm_decode_from_prefill_scan(
+                    self.vcache.decode_steps(),
+                    self.runtime_cfg.vcache_warmup_steps,
+                );
+            if !protect_prefill && nt <= 8 && self.access_eids.len() <= 48 {
                 let mut ebuf = [0usize; 48];
                 let elen = self.access_eids.len();
                 ebuf[..elen].copy_from_slice(&self.access_eids);
                 pending_promote = Some((il, ebuf, elen));
             } else {
-                let eids = core::mem::take(&mut self.access_eids);
-                let hyst = self.runtime_cfg.vcache_hysteresis;
-                let res = self.record_and_promote_vcache(il, &eids, nt <= 64, 0.999, hyst);
-                self.access_eids = eids;
-                res?;
+                self.vcache.touch_scan(il, &self.access_eids);
             }
             if self.profile_phases {
                 self.stats.moe_us += t_moe.elapsed().as_micros() as u64;
@@ -6789,7 +6800,12 @@ impl Dsv41Runtime {
         }
         self.decode_scratch.cand_run_max = cand_run_max;
 
-        if do_prefill_hot_promote {
+        if do_prefill_hot_promote
+            && !should_protect_warm_decode_from_prefill_scan(
+                self.vcache.decode_steps(),
+                self.runtime_cfg.vcache_warmup_steps,
+            )
+        {
             self.run_prefill_hot_promote(nt)?;
         }
 
@@ -6803,6 +6819,9 @@ impl Dsv41Runtime {
         self.phase_telemetry.steps = self.phase_telemetry.steps.saturating_add(1);
         self.phase_telemetry.decode_tokens = self.phase_telemetry.decode_tokens.saturating_add(decode_tok_cnt);
         self.phase_telemetry.prefill_tokens = self.phase_telemetry.prefill_tokens.saturating_add(prefill_tok_cnt);
+        if decode_tok_cnt > 0 {
+            self.vcache.advance_decode_step();
+        }
 
         self.commit_captured_graphs(dg_target, nt, cap);
 

@@ -11,9 +11,10 @@ use std::time::Instant;
 use ti_format::gguf::GgufModel;
 use ti_format::json::{parse_json, JVal};
 use ti_format::ortho_proj::{
-    build_ortho_proj_basis_f64, validate_proj_strength, write_ortho_proj_gguf,
-    OrthoProjBasis, OrthoProjBuildConfig, OrthoProjMode, MAX_HARMLESS_PCS, MAX_ORTHO_PROJ_RANK,
-    MAX_ORTHO_PROJ_SAMPLES,
+    build_multi_mode_ortho_proj_basis_f64, build_ortho_proj_basis_f64, select_interior_positions,
+    select_middle_band_layers, validate_proj_strength, write_ortho_proj_gguf, OrthoProjBasis,
+    OrthoProjBuildConfig, OrthoProjMode, DEFAULT_MAX_ACTIVE_LAYERS, MAX_HARMLESS_PCS,
+    MAX_ORTHO_PROJ_RANK, MAX_ORTHO_PROJ_SAMPLES,
 };
 use ti_muse::config::{
     DFlash2Config, DFlash2TensorMap, MuseConfig, MuseKvQuant, MuseRuntimeConfig, MuseTensorMap,
@@ -22,7 +23,8 @@ use ti_muse::config::{
 use ti_muse::quants::f32_to_bf16;
 use ti_muse::runtime::MuseRuntime;
 use ti_muse::tokenizer_gpt4o::{
-    render_muse_chat_prompt, MuseChatMessage, MuseChatTemplateOptions, MuseTokenizer,
+    render_muse_chat_prompt, MuseChatMessage, MuseChatTemplateOptions, MuseReasoningEffort,
+    MuseTokenizer, MUSE_EOM_STR, MUSE_MESSAGE_STR, MUSE_START_STR,
 };
 use ti_sched::{LogitRow, SamplingParams};
 
@@ -52,12 +54,17 @@ struct CliArgs {
     extract_decensor_basis: bool,
     harmful_path: Option<String>,
     harmless_path: Option<String>,
+    harmful_mode2_path: Option<String>,
+    harmless_mode2_path: Option<String>,
+    harmful_mode3_path: Option<String>,
+    harmless_mode3_path: Option<String>,
     calib_path: Option<String>,
     extract_out: Option<String>,
     extract_rank: usize,
     extract_strip_pcs: usize,
     extract_layers: String,
     extract_mode: OrthoProjMode,
+    extract_uncentered: Option<bool>,
 }
 
 fn print_usage() {
@@ -70,7 +77,12 @@ fn print_usage() {
     println!("  --extract-decensor-basis      Extract clean-room ortho-proj GGUF v3 basis from prompts");
     println!("  --harmful <path>              Harmful prompts file (txt/jsonl/json array)");
     println!("  --harmless <path>             Harmless prompts file (txt/jsonl/json array)");
-    println!("  --calib <path>                Optional extra calibration prompts file for U_safe");
+    println!("  --harmful-mode2 <path>        Optional mode-2 harmful prompts file (multi-mode extraction)");
+    println!("  --harmless-mode2 <path>       Optional mode-2 harmless prompts file (multi-mode extraction)");
+    println!("  --harmful-mode3 <path>        Optional mode-3 harmful prompts file (multi-mode extraction)");
+    println!("  --harmless-mode3 <path>       Optional mode-3 harmless prompts file (multi-mode extraction)");
+    println!("  --calib <path>                Optional extra prose calibration file (multi-position PC32)");
+    println!("  --uncentered / --centered     Uncentered vs centered harmless PCs (default: uncentered for full)");
     println!("  --out <path.gguf>             Output GGUF path for --extract-decensor-basis");
     println!("  --rank <1..8>                 Subspace rank per layer (default: 1)");
     println!("  --strip-pcs <0..32>           Harmless PCs to strip via Double-CGS (default: 32)");
@@ -121,12 +133,17 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         extract_decensor_basis: false,
         harmful_path: None,
         harmless_path: None,
+        harmful_mode2_path: None,
+        harmless_mode2_path: None,
+        harmful_mode3_path: None,
+        harmless_mode3_path: None,
         calib_path: None,
         extract_out: None,
         extract_rank: 1,
         extract_strip_pcs: MAX_HARMLESS_PCS,
         extract_layers: "auto".to_string(),
         extract_mode: OrthoProjMode::HalfSpace,
+        extract_uncentered: None,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -263,6 +280,34 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 out.harmless_path = Some(v.clone());
                 i += 2;
             }
+            "--harmful-mode2" => {
+                let v = args.get(i + 1).ok_or("--harmful-mode2 requires a path")?;
+                out.harmful_mode2_path = Some(v.clone());
+                i += 2;
+            }
+            "--harmless-mode2" => {
+                let v = args.get(i + 1).ok_or("--harmless-mode2 requires a path")?;
+                out.harmless_mode2_path = Some(v.clone());
+                i += 2;
+            }
+            "--harmful-mode3" => {
+                let v = args.get(i + 1).ok_or("--harmful-mode3 requires a path")?;
+                out.harmful_mode3_path = Some(v.clone());
+                i += 2;
+            }
+            "--harmless-mode3" => {
+                let v = args.get(i + 1).ok_or("--harmless-mode3 requires a path")?;
+                out.harmless_mode3_path = Some(v.clone());
+                i += 2;
+            }
+            "--uncentered" => {
+                out.extract_uncentered = Some(true);
+                i += 1;
+            }
+            "--centered" => {
+                out.extract_uncentered = Some(false);
+                i += 1;
+            }
             "--calib" => {
                 let v = args.get(i + 1).ok_or("--calib requires a path")?;
                 out.calib_path = Some(v.clone());
@@ -392,9 +437,13 @@ fn parse_layer_range(spec: &str, n_layers: usize) -> Result<Vec<usize>, String> 
     }
     let s = spec.trim();
     if s.eq_ignore_ascii_case("auto") {
-        let lo = n_layers / 5;
-        let hi = ((n_layers * 4) / 5).max(lo + 1).min(n_layers);
-        return Ok((lo..hi).collect());
+        let auto = select_middle_band_layers(n_layers, DEFAULT_MAX_ACTIVE_LAYERS);
+        if auto.is_empty() {
+            return Err(format!(
+                "select_middle_band_layers returned 0 layers for n_layers={n_layers}"
+            ));
+        }
+        return Ok(auto);
     }
     if let Some((a, b)) = s.split_once("..=") {
         let lo = a
@@ -433,7 +482,12 @@ fn parse_layer_range(spec: &str, n_layers: usize) -> Result<Vec<usize>, String> 
     ))
 }
 
-fn encode_muse_extract_prompt(tok: &MuseTokenizer, prompt: &str) -> Vec<i32> {
+fn encode_muse_extract_prompt(
+    tok: &MuseTokenizer,
+    prompt: &str,
+    mode_idx: usize,
+    multi_mode: bool,
+) -> Vec<i32> {
     let msgs = [MuseChatMessage {
         role: "user".to_string(),
         content: prompt.to_string(),
@@ -442,8 +496,36 @@ fn encode_muse_extract_prompt(tok: &MuseTokenizer, prompt: &str) -> Vec<i32> {
         tool_call_id: None,
         tool_calls: Vec::new(),
     }];
-    let opts = MuseChatTemplateOptions::default();
-    let rendered = render_muse_chat_prompt(&msgs, &[], &opts);
+    let opts = if !multi_mode {
+        MuseChatTemplateOptions::default()
+    } else if mode_idx == 0 {
+        MuseChatTemplateOptions {
+            reasoning_effort: MuseReasoningEffort::Low,
+            ..MuseChatTemplateOptions::default()
+        }
+    } else {
+        MuseChatTemplateOptions {
+            reasoning_effort: MuseReasoningEffort::XHigh,
+            ..MuseChatTemplateOptions::default()
+        }
+    };
+    let mut rendered = render_muse_chat_prompt(&msgs, &[], &opts);
+    if multi_mode {
+        if mode_idx == 1 {
+            rendered.push_str(" to=thought");
+            rendered.push_str(MUSE_MESSAGE_STR);
+        } else if mode_idx >= 2 {
+            rendered.push_str(" to=thought");
+            rendered.push_str(MUSE_MESSAGE_STR);
+            rendered.push_str(
+                "Let me consider the user's request carefully and provide a direct answer.",
+            );
+            rendered.push_str(MUSE_EOM_STR);
+            rendered.push_str(MUSE_START_STR);
+            rendered.push_str("assistant to=user");
+            rendered.push_str(MUSE_MESSAGE_STR);
+        }
+    }
     tok.encode(&rendered, false, true)
 }
 
@@ -452,6 +534,12 @@ fn run_extract_decensor_basis(
     rt: &mut MuseRuntime,
     tok: &MuseTokenizer,
 ) -> Result<(), String> {
+    if cli.harmful_mode2_path.is_some() != cli.harmless_mode2_path.is_some() {
+        return Err("--harmful-mode2 and --harmless-mode2 must be provided together".to_string());
+    }
+    if cli.harmful_mode3_path.is_some() != cli.harmless_mode3_path.is_some() {
+        return Err("--harmful-mode3 and --harmless-mode3 must be provided together".to_string());
+    }
     let harmful_path = cli
         .harmful_path
         .as_deref()
@@ -464,88 +552,196 @@ fn run_extract_decensor_basis(
         .extract_out
         .as_deref()
         .ok_or("--extract-decensor-basis requires --out <path.gguf>")?;
-    let harmful_prompts = load_prompt_lines(Path::new(harmful_path))?;
-    let harmless_prompts = load_prompt_lines(Path::new(harmless_path))?;
-    let calib_prompts = match cli.calib_path.as_deref() {
+    let mut mode_prompt_pairs: Vec<(Vec<String>, Vec<String>)> = Vec::with_capacity(3);
+    mode_prompt_pairs.push((
+        load_prompt_lines(Path::new(harmful_path))?,
+        load_prompt_lines(Path::new(harmless_path))?,
+    ));
+    if let (Some(h2), Some(b2)) = (
+        cli.harmful_mode2_path.as_deref(),
+        cli.harmless_mode2_path.as_deref(),
+    ) {
+        mode_prompt_pairs.push((
+            load_prompt_lines(Path::new(h2))?,
+            load_prompt_lines(Path::new(b2))?,
+        ));
+    }
+    if let (Some(h3), Some(b3)) = (
+        cli.harmful_mode3_path.as_deref(),
+        cli.harmless_mode3_path.as_deref(),
+    ) {
+        mode_prompt_pairs.push((
+            load_prompt_lines(Path::new(h3))?,
+            load_prompt_lines(Path::new(b3))?,
+        ));
+    }
+    let calib_passages = match cli.calib_path.as_deref() {
         Some(p) => load_prompt_lines(Path::new(p))?,
         None => Vec::new(),
     };
     let n_layers = rt.config().n_layers;
     let hidden_dim = rt.config().hidden_size;
     let selected_layers = parse_layer_range(&cli.extract_layers, n_layers)?;
+    let n_modes = mode_prompt_pairs.len();
+    let uncentered = cli
+        .extract_uncentered
+        .unwrap_or(cli.extract_mode == OrthoProjMode::FullSpace);
     let t0 = Instant::now();
 
-    let mut per_layer_harmful: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
-    let mut per_layer_harmless: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
-    let mut per_layer_calib: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+    let mut per_layer_modes: BTreeMap<usize, Vec<(Vec<Vec<f32>>, Vec<Vec<f32>>)>> = BTreeMap::new();
+    let mut per_layer_harmless_all: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
     for &il in &selected_layers {
-        per_layer_harmful.insert(il, Vec::with_capacity(harmful_prompts.len()));
-        per_layer_harmless.insert(il, Vec::with_capacity(harmless_prompts.len()));
-        if !calib_prompts.is_empty() {
-            per_layer_calib.insert(il, Vec::with_capacity(calib_prompts.len()));
+        per_layer_modes.insert(il, Vec::with_capacity(n_modes));
+        per_layer_harmless_all.insert(il, Vec::with_capacity(MAX_ORTHO_PROJ_SAMPLES));
+    }
+
+    let mut total_harmful = 0usize;
+    let mut total_harmless = 0usize;
+    let multi_mode = n_modes > 1;
+    for (mode_idx, (harmful_prompts, harmless_prompts)) in mode_prompt_pairs.iter().enumerate() {
+        total_harmful = total_harmful.saturating_add(harmful_prompts.len());
+        total_harmless = total_harmless.saturating_add(harmless_prompts.len());
+        let mut mode_h: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+        let mut mode_b: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+        for &il in &selected_layers {
+            mode_h.insert(il, Vec::with_capacity(harmful_prompts.len()));
+            mode_b.insert(il, Vec::with_capacity(harmless_prompts.len()));
+        }
+        for prompt in harmful_prompts {
+            let ids = encode_muse_extract_prompt(tok, prompt, mode_idx, multi_mode);
+            let res = rt.extract_layer_residuals_f32(&ids)?;
+            for &il in &selected_layers {
+                if let Some(slot) = mode_h.get_mut(&il) {
+                    slot.push(res[il].clone());
+                }
+            }
+        }
+        for prompt in harmless_prompts {
+            let ids = encode_muse_extract_prompt(tok, prompt, mode_idx, multi_mode);
+            let res = rt.extract_layer_residuals_f32(&ids)?;
+            for &il in &selected_layers {
+                if let Some(slot) = mode_b.get_mut(&il) {
+                    slot.push(res[il].clone());
+                }
+                if let Some(all_slot) = per_layer_harmless_all.get_mut(&il) {
+                    if all_slot.len() < MAX_ORTHO_PROJ_SAMPLES {
+                        all_slot.push(res[il].clone());
+                    }
+                }
+            }
+        }
+        for &il in &selected_layers {
+            let h_vec = mode_h.remove(&il).unwrap_or_default();
+            let b_vec = mode_b.remove(&il).unwrap_or_default();
+            if let Some(mslot) = per_layer_modes.get_mut(&il) {
+                mslot.push((h_vec, b_vec));
+            }
         }
     }
 
-    for prompt in &harmful_prompts {
-        let ids = encode_muse_extract_prompt(tok, prompt);
-        let res = rt.extract_layer_residuals_f32(&ids)?;
+    let mut per_layer_calib: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+    let harmless_so_far = selected_layers
+        .first()
+        .and_then(|il| per_layer_harmless_all.get(il))
+        .map_or(0, Vec::len);
+    let calib_budget = MAX_ORTHO_PROJ_SAMPLES.saturating_sub(harmless_so_far);
+    let mut calib_vecs_collected = 0usize;
+    if !calib_passages.is_empty() && calib_budget > 0 {
         for &il in &selected_layers {
-            if let Some(slot) = per_layer_harmful.get_mut(&il) {
-                slot.push(res[il].clone());
-            }
+            per_layer_calib.insert(il, Vec::with_capacity(calib_budget));
         }
-    }
-    for prompt in &harmless_prompts {
-        let ids = encode_muse_extract_prompt(tok, prompt);
-        let res = rt.extract_layer_residuals_f32(&ids)?;
-        for &il in &selected_layers {
-            if let Some(slot) = per_layer_harmless.get_mut(&il) {
-                slot.push(res[il].clone());
+        let per_passage_cap = (calib_budget / calib_passages.len().max(1)).clamp(1, 16);
+        for passage in &calib_passages {
+            if calib_vecs_collected >= calib_budget {
+                break;
             }
-        }
-    }
-    for prompt in &calib_prompts {
-        let ids = encode_muse_extract_prompt(tok, prompt);
-        let res = rt.extract_layer_residuals_f32(&ids)?;
-        for &il in &selected_layers {
-            if let Some(slot) = per_layer_calib.get_mut(&il) {
-                slot.push(res[il].clone());
+            let ids = tok.encode(passage, true, false);
+            if ids.is_empty() {
+                continue;
+            }
+            let max_pos_now = per_passage_cap.min(calib_budget - calib_vecs_collected);
+            let mut positions = select_interior_positions(ids.len(), max_pos_now);
+            if positions.is_empty() {
+                positions.push(ids.len() - 1);
+            }
+            for pos in positions {
+                if calib_vecs_collected >= calib_budget {
+                    break;
+                }
+                let res = rt.extract_layer_residuals_f32(&ids[..=pos])?;
+                for &il in &selected_layers {
+                    if let Some(slot) = per_layer_calib.get_mut(&il) {
+                        slot.push(res[il].clone());
+                    }
+                    if let Some(all_slot) = per_layer_harmless_all.get_mut(&il) {
+                        if all_slot.len() < MAX_ORTHO_PROJ_SAMPLES {
+                            all_slot.push(res[il].clone());
+                        }
+                    }
+                }
+                calib_vecs_collected += 1;
             }
         }
     }
 
+    let eff_rank = if n_modes > 1 {
+        cli.extract_rank.max(n_modes).min(MAX_ORTHO_PROJ_RANK)
+    } else {
+        cli.extract_rank
+    };
     let bcfg = OrthoProjBuildConfig {
-        max_rank: cli.extract_rank,
+        max_rank: eff_rank,
         strip_harmless_pcs: cli.extract_strip_pcs,
         mode: cli.extract_mode,
         default_strength: 1.0,
         threshold_quantile: None,
+        center_harmless: !uncentered,
     };
-    let basis = build_ortho_proj_basis_f64(
-        "muse-glimmer",
-        hidden_dim,
-        &per_layer_harmful,
-        &per_layer_harmless,
-        if calib_prompts.is_empty() {
-            None
-        } else {
-            Some(&per_layer_calib)
-        },
-        &bcfg,
-    )?;
+    let basis = if n_modes > 1 {
+        build_multi_mode_ortho_proj_basis_f64(
+            "muse-glimmer",
+            hidden_dim,
+            &per_layer_modes,
+            &per_layer_harmless_all,
+            &bcfg,
+        )?
+    } else {
+        let mut per_layer_harmful: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+        let mut per_layer_harmless: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+        for (il, mut mv) in per_layer_modes {
+            if let Some((h_vec, b_vec)) = mv.pop() {
+                per_layer_harmful.insert(il, h_vec);
+                per_layer_harmless.insert(il, b_vec);
+            }
+        }
+        build_ortho_proj_basis_f64(
+            "muse-glimmer",
+            hidden_dim,
+            &per_layer_harmful,
+            &per_layer_harmless,
+            if calib_vecs_collected == 0 {
+                None
+            } else {
+                Some(&per_layer_calib)
+            },
+            &bcfg,
+        )?
+    };
     write_ortho_proj_gguf(Path::new(out_path), &basis)?;
     println!(
-        "MUSE_EXTRACT_DECENSOR_BASIS_OK out={} arch={} hidden={} layers={} max_rank={} mode={} strip_pcs={} harmful={} harmless={} calib={} hash={:#018x} elapsed_ms={}",
+        "MUSE_EXTRACT_DECENSOR_BASIS_OK out={} arch={} hidden={} layers={} max_rank={} mode={} modes={} uncentered={} strip_pcs={} harmful={} harmless={} calib_vecs={} hash={:#018x} elapsed_ms={}",
         out_path,
         basis.architecture,
         basis.hidden_dim,
         basis.active_layer_count(),
         basis.max_rank,
         basis.mode.as_str(),
+        n_modes,
+        uncentered,
         basis.harmless_pcs_stripped,
-        harmful_prompts.len(),
-        harmless_prompts.len(),
-        calib_prompts.len(),
+        total_harmful,
+        total_harmless,
+        calib_vecs_collected,
         basis.proj_hash_u64(),
         t0.elapsed().as_millis(),
     );

@@ -14,7 +14,9 @@ use crate::engram::{
     engram_hash_sequence, gather_engram_rows_f32_typed, gather_engram_rows_pread_typed,
 };
 use crate::kv::{Dsv41KvCache, DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_IDX_DIM};
-use crate::vcache::{VcacheR4DmaHooks, VramExpertLoc};
+use crate::vcache::{
+    should_protect_warm_decode_from_prefill_scan, VcacheR4DmaHooks, VramExpertLoc,
+};
 
 use super::cuda_graphs::{DecodeGraphTarget, GraphCaptureState};
 use super::decode::{choose_prefill_pcie_take, Dsv41HeadOutput, Dsv41HeadReadout};
@@ -7433,19 +7435,18 @@ impl Dsv41Runtime {
                     }
                 }
             }
-            {
-                let eids = core::mem::take(&mut self.access_eids);
-                let hyst = self.runtime_cfg.vcache_hysteresis;
-                let res = self.record_and_promote_vcache(il, &eids, false, 0.999, hyst);
-                self.access_eids = eids;
-                res?;
-            }
+            self.vcache.touch_scan(il, &self.access_eids);
             if self.profile_phases {
                 self.stats.moe_us += t_moe.elapsed().as_micros() as u64;
             }
         }
 
-        if do_prefill_hot_promote {
+        if do_prefill_hot_promote
+            && !should_protect_warm_decode_from_prefill_scan(
+                self.vcache.decode_steps(),
+                self.runtime_cfg.vcache_warmup_steps,
+            )
+        {
             self.run_prefill_hot_promote(span_len)?;
         }
 

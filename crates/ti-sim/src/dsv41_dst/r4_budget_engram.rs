@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use ti_dsv41::config::{
     BackingStoragePolicy, Dsv41CachePriorMode, Dsv41Config, Dsv41RuntimeConfig,
-    DEFAULT_PMEM0_WEIGHT, DEFAULT_VCACHE_HYSTERESIS, DSV41_VRAM_HARD_CAP_MAX_MIB,
+    DEFAULT_PMEM0_WEIGHT, DEFAULT_VCACHE_HYSTERESIS, DEFAULT_VCACHE_WARMUP_HYSTERESIS,
+    DEFAULT_VCACHE_WARMUP_MAX_SWAPS, DEFAULT_VCACHE_WARMUP_STEPS, DSV41_VRAM_HARD_CAP_MAX_MIB,
     DSV41_VRAM_HARD_CAP_MIN_MIB, HARD_OPTANE_MAX_GB_S, MAX_VCACHE_HYSTERESIS,
-    MIN_VCACHE_HYSTERESIS,
+    MAX_VCACHE_WARMUP_STEPS, MIN_VCACHE_HYSTERESIS,
 };
 use ti_dsv41::cpu_iq::repack_r4::{
     build_r4_prewarm_vram_mask, choose_thp_slab_cap, compute_post_dspark_r4_budget_plan,
@@ -53,8 +54,10 @@ use ti_moe::dax_throttle::{
 use ti_dsv41::vcache::{
     build_unpinned_profile, compute_dynamic_floor_slots, compute_global_slot_allocation,
     compute_pinned_hot_allocation, effective_hysteresis, effective_r4_pin_cap_bytes,
-    plan_prefill_hot_promotions, recommended_prefill_promote_budget, Dsv41Vcache, VcacheMode,
-    VcachePolicy, VcachePolicyConfig, DSV41_VRAM_HARD_CAP_BYTES, R4_PIN_MEMLOCK_HEADROOM_BYTES,
+    effective_vcache_step_policy, effective_vcache_warmup_max_swaps, plan_prefill_hot_promotions,
+    recommended_prefill_promote_budget, should_protect_warm_decode_from_prefill_scan,
+    vcache_policy_touch_scan, Dsv41Vcache, VcacheMode, VcachePolicy, VcachePolicyConfig,
+    DSV41_VRAM_HARD_CAP_BYTES, R4_PIN_MEMLOCK_HEADROOM_BYTES,
 };
 use ti_format::gguf::{parse_mountinfo_is_dax, GgmlType, GgufModel, GGUF_MAGIC};
 use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, inward_align_4k_range, MoeRawWeights};
@@ -6031,6 +6034,160 @@ pub(super) fn run_dsv41_wave_a8_speed_squeeze_dst(seed: u64) -> Result<(u64, u64
         "exact dynamic DSpark host reserve frees ~3.5 GiB Zone-A on FSDAX DSpark-Q8_0 and matches exact R4 shape formula for IQ2_XXS/Q2_K/MXFP4",
         || format!("q8_dax={res_q8_dax} q8_ram={res_q8_ram} iq2={res_iq2} q2k={res_q2k} mxfp4={res_mxfp4} formula={formula_ok}"),
     )?;
+    checks += 1;
+
+    let wu_cfg0 = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_VCACHE_WARMUP_STEPS").then(|| "0".to_string())
+    });
+    let wu_cfg_max = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_VCACHE_WARMUP_STEPS").then(|| "65536".to_string())
+    });
+    let wu_cfg_bad_hi = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_VCACHE_WARMUP_STEPS").then(|| "65537".to_string())
+    });
+    let wu_cfg_bad_neg = Dsv41RuntimeConfig::parse_from(|k| {
+        (k == "TI_DSV41_VCACHE_WARMUP_STEPS").then(|| "-1".to_string())
+    });
+    let mut wu_matrix_ok = DEFAULT_VCACHE_WARMUP_STEPS == 64
+        && MAX_VCACHE_WARMUP_STEPS == 65_536
+        && (DEFAULT_VCACHE_WARMUP_HYSTERESIS - 1.15).abs() < 1e-6
+        && DEFAULT_VCACHE_WARMUP_MAX_SWAPS == 4
+        && def_cfg.vcache_warmup_steps == 64
+        && wu_cfg0.as_ref().is_ok_and(|c| c.vcache_warmup_steps == 0)
+        && wu_cfg_max.as_ref().is_ok_and(|c| c.vcache_warmup_steps == 65_536)
+        && wu_cfg_bad_hi.is_err()
+        && wu_cfg_bad_neg.is_err();
+    for &wu in &[0u64, 1, 64, 256] {
+        for &st_sw in &[0usize, 1, 2, 4, 6, 9] {
+            let exp_wu_sw = if st_sw == 0 || wu == 0 {
+                st_sw.min(6)
+            } else {
+                st_sw.min(6).max(4)
+            };
+            if effective_vcache_warmup_max_swaps(st_sw, wu) != exp_wu_sw {
+                wu_matrix_ok = false;
+            }
+            for &st_h in &[1.0f32, 1.10, 1.15, 1.25, 1.50, 2.50] {
+                for &step in &[0u64, 1, 63, 64, 255, 256] {
+                    let (gh, gsw) = effective_vcache_step_policy(step, wu, st_h, st_sw);
+                    let (eh, esw) = if st_sw == 0 {
+                        (st_h, 0)
+                    } else if step < wu {
+                        (st_h.min(1.15), st_sw.min(6).max(4))
+                    } else {
+                        (st_h, st_sw.min(6))
+                    };
+                    if (gh - eh).abs() > 1e-6 || gsw != esw {
+                        wu_matrix_ok = false;
+                    }
+                    let prot = should_protect_warm_decode_from_prefill_scan(step, wu);
+                    if prot != (wu > 0 && step >= wu) {
+                        wu_matrix_ok = false;
+                    }
+                    mix(((gsw as u64) << 8) ^ (prot as u64) ^ step);
+                }
+            }
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        wu_matrix_ok,
+        "2-phase vcache warmup hysteresis smoothly transitions from fast warmup (<=1.15, swaps>=4) to steady policy and guards warm decode against prefill scans",
+        || format!("wu_matrix_ok={wu_matrix_ok}"),
+    )?;
+    checks += 1;
+
+    let n_layers_sc = 4usize;
+    let n_exp_sc = 16usize;
+    let strides_sc = [8_600_000usize; 4];
+    let target_sc = 16usize * 8_600_000;
+    let mut prof_sc = vec![0u64; n_layers_sc * n_exp_sc];
+    for il in 0..n_layers_sc {
+        for r in 0..n_exp_sc {
+            prof_sc[il * n_exp_sc + r] = 1_000 / ((r as u64) + 1);
+        }
+    }
+    let mut pol_sc = VcachePolicy::new(
+        &strides_sc,
+        n_exp_sc,
+        target_sc,
+        Some(&prof_sc),
+        VcachePolicyConfig::default(),
+    );
+    for step in 0..8usize {
+        let il = step % n_layers_sc;
+        let _ = pol_sc.record_and_plan_promotions(il, &[0, 1, 2, 3], true, 4, 0.985, 1.15);
+    }
+    let snap_slots: Vec<Vec<Option<(usize, usize)>>> = (0..n_layers_sc)
+        .map(|il| (0..n_exp_sc).map(|e| pol_sc.lookup_slot(il, e)).collect())
+        .collect();
+    let tick_before = pol_sc.tick();
+    let swaps_before = pol_sc.swaps;
+    let acc_before = pol_sc.accesses;
+    let hits_before = pol_sc.hits;
+    let mut expected_acc_delta = 0u64;
+    let mut expected_hits_delta = 0u64;
+    for scan_i in 0..32usize {
+        let il = scan_i % n_layers_sc;
+        let cold_eids = [
+            8 + ((scan_i + (seed as usize)) % 8),
+            9 + ((scan_i + 1) % 7),
+            0,
+            10 + (scan_i % 6),
+        ];
+        let touched = vcache_policy_touch_scan(&mut pol_sc, il, &cold_eids);
+        expected_acc_delta += cold_eids.len() as u64;
+        for &e in &cold_eids {
+            if snap_slots[il][e].is_some() {
+                expected_hits_delta += 1;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + scan_i as u64,
+            touched == cold_eids.len(),
+            "vcache_policy_touch_scan reports exact touched count",
+            || format!("touched={touched} expected={}", cold_eids.len()),
+        )?;
+    }
+    let oob_touch = vcache_policy_touch_scan(&mut pol_sc, n_layers_sc + 1, &[0, 1]);
+    let empty_touch = vcache_policy_touch_scan(&mut pol_sc, 0, &[]);
+    let slots_unchanged = (0..n_layers_sc)
+        .all(|il| (0..n_exp_sc).all(|e| pol_sc.lookup_slot(il, e) == snap_slots[il][e]));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        50,
+        oob_touch == 0
+            && empty_touch == 0
+            && slots_unchanged
+            && pol_sc.tick() == tick_before
+            && pol_sc.swaps == swaps_before
+            && pol_sc.accesses == acc_before + expected_acc_delta
+            && pol_sc.hits == hits_before + expected_hits_delta
+            && pol_sc.verify_invariants().is_ok(),
+        "vcache_policy_touch_scan records exact hits/accesses with 0 evictions, 0 tick advance, and 100% protected resident slots",
+        || {
+            format!(
+                "slots_unchanged={slots_unchanged} tick={}/{} swaps={}/{} acc={}/{} hits={}/{}",
+                pol_sc.tick(),
+                tick_before,
+                pol_sc.swaps,
+                swaps_before,
+                pol_sc.accesses,
+                acc_before + expected_acc_delta,
+                pol_sc.hits,
+                hits_before + expected_hits_delta
+            )
+        },
+    )?;
+    mix(pol_sc.hits ^ (pol_sc.accesses << 16));
     checks += 1;
 
     Ok((checks, trace_hash))

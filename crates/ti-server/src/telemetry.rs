@@ -750,6 +750,26 @@ pub fn append_prometheus_component_detail(
         return;
     }
     let eng = engine.as_str();
+    if engine == EngineKind::Dsv41 {
+        let _ = writeln!(out, "# TYPE tiberius_infer_component_us_total counter");
+        let _ = writeln!(
+            out,
+            "tiberius_infer_component_us_total{{engine=\"{eng}\",component=\"prefill_gpu_trunk\"}} {}",
+            detail.gdp_us
+        );
+        let _ = writeln!(
+            out,
+            "tiberius_infer_component_us_total{{engine=\"{eng}\",component=\"decode_gpu_trunk\"}} {}",
+            detail.attn_dsa_us
+        );
+        let _ = writeln!(out, "# TYPE tiberius_infer_vcache_promotes_total counter");
+        let _ = writeln!(
+            out,
+            "tiberius_infer_vcache_promotes_total{{engine=\"{eng}\"}} {}",
+            detail.vcache_promotes
+        );
+        return;
+    }
     if engine == EngineKind::Muse {
         let _ = writeln!(out, "# TYPE tiberius_infer_component_us_total counter");
         let _ = writeln!(

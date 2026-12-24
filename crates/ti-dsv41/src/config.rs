@@ -25,6 +25,10 @@ pub const MAX_PREFILL_SPAN_TOKENS: usize = 32_768;
 pub const DEFAULT_VCACHE_HYSTERESIS: f32 = 1.25;
 pub const MIN_VCACHE_HYSTERESIS: f32 = 1.0;
 pub const MAX_VCACHE_HYSTERESIS: f32 = 4.0;
+pub const DEFAULT_VCACHE_WARMUP_STEPS: u64 = 64;
+pub const MAX_VCACHE_WARMUP_STEPS: u64 = 65_536;
+pub const DEFAULT_VCACHE_WARMUP_HYSTERESIS: f32 = 1.15;
+pub const DEFAULT_VCACHE_WARMUP_MAX_SWAPS: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct Dsv41Config {
@@ -507,6 +511,7 @@ pub struct Dsv41RuntimeConfig {
     pub vcache_max_swaps: usize,
     pub vcache_admit_min_score: f32,
     pub vcache_hysteresis: f32,
+    pub vcache_warmup_steps: u64,
     pub vcache_ema_decay_override: Option<f32>,
     pub vcache_pin_dma: bool,
     pub vcache_pin_mib: Option<usize>,
@@ -599,6 +604,7 @@ impl Default for Dsv41RuntimeConfig {
             vcache_max_swaps: 2,
             vcache_admit_min_score: 1.5,
             vcache_hysteresis: DEFAULT_VCACHE_HYSTERESIS,
+            vcache_warmup_steps: DEFAULT_VCACHE_WARMUP_STEPS,
             vcache_ema_decay_override: None,
             vcache_pin_dma: false,
             vcache_pin_mib: None,
@@ -925,6 +931,9 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_VCACHE_HYSTERESIS") {
             cfg.vcache_hysteresis = parse_env_f32("TI_DSV41_VCACHE_HYSTERESIS", &v)?;
         }
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_WARMUP_STEPS") {
+            cfg.vcache_warmup_steps = parse_env_u64("TI_DSV41_VCACHE_WARMUP_STEPS", &v)?;
+        }
         if let Some(v) = get_ne("TI_DSV41_VCACHE_EMA_DECAY") {
             cfg.vcache_ema_decay_override = Some(parse_env_f32("TI_DSV41_VCACHE_EMA_DECAY", &v)?);
         }
@@ -1126,6 +1135,12 @@ impl Dsv41RuntimeConfig {
             return Err(format!(
                 "TI_DSV41_VCACHE_HYSTERESIS ({}) must be in {MIN_VCACHE_HYSTERESIS}..={MAX_VCACHE_HYSTERESIS}",
                 self.vcache_hysteresis
+            ));
+        }
+        if self.vcache_warmup_steps > MAX_VCACHE_WARMUP_STEPS {
+            return Err(format!(
+                "TI_DSV41_VCACHE_WARMUP_STEPS ({}) must be <= {MAX_VCACHE_WARMUP_STEPS}",
+                self.vcache_warmup_steps
             ));
         }
         if let Some(d) = self.vcache_ema_decay_override {

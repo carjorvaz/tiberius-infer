@@ -21,7 +21,7 @@ use ti_sched::{
     SamplingParams,
 };
 
-use crate::telemetry::{EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData};
+use crate::telemetry::{ComponentDetailData, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData};
 
 const RUNTIME_MULTI_LOGIT_SPEC_READY: bool = true;
 
@@ -1503,6 +1503,21 @@ impl Dsv41ModelRunner {
 impl PhaseMetricsSnapshot for Dsv41ModelRunner {
     fn engine_kind(&self) -> EngineKind {
         EngineKind::Dsv41
+    }
+
+    fn component_detail_snapshot(&self) -> Option<ComponentDetailData> {
+        let t = self.rt.phase_telemetry();
+        Some(ComponentDetailData {
+            valid: true,
+            gdp_us: t.prefill_gpu_trunk_us,
+            attn_dsa_us: t.decode_gpu_trunk_us,
+            gpu_moe_us: 0,
+            overlap_saved_us: 0,
+            wdown_skipped_cols: 0,
+            wdown_total_cols: 0,
+            startup_ms: 0,
+            vcache_promotes: self.rt.vcache.swaps,
+        })
     }
 
     fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {

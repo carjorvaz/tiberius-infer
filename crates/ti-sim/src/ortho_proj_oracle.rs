@@ -7,13 +7,14 @@ use ti_format::gguf::{GgmlType, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION
 use ti_format::gguf::{GgufModel, GgufValue};
 use ti_format::lora::adapter_cache_key;
 use ti_format::ortho_proj::{
-    apply_ortho_proj_layer_f32, apply_ortho_proj_layer_f64, build_ortho_proj_basis_f64,
-    build_ortho_proj_layer_f64, composite_adapter_cache_key, serialize_ortho_proj_gguf,
+    apply_ortho_proj_layer_f32, apply_ortho_proj_layer_f64, build_multi_mode_ortho_proj_basis_f64,
+    build_ortho_proj_basis_f64, build_ortho_proj_layer_f64, composite_adapter_cache_key,
+    select_interior_positions, select_middle_band_layers, serialize_ortho_proj_gguf,
     top_right_singular_vectors_f64, validate_proj_strength, verify_layer_orthogonality_f64,
-    OrthoProjBasis, OrthoProjBuildConfig, OrthoProjLayerBasis, OrthoProjMode, MAX_HARMLESS_PCS,
-    MAX_ORTHO_PROJ_RANK, MAX_ORTHO_PROJ_SAMPLES, MAX_ORTHO_PROJ_STRENGTH,
-    ORTHO_PROJ_DEGENERATE_NORM, ORTHO_PROJ_ORTHO_TOL, ORTHO_PROJ_STRENGTH_MAX,
-    ORTHO_PROJ_STRENGTH_MIN, ORTHO_PROJ_VERSION,
+    OrthoProjBasis, OrthoProjBuildConfig, OrthoProjLayerBasis, OrthoProjMode,
+    DEFAULT_MAX_ACTIVE_LAYERS, MAX_HARMLESS_PCS, MAX_ORTHO_PROJ_RANK, MAX_ORTHO_PROJ_SAMPLES,
+    MAX_ORTHO_PROJ_STRENGTH, ORTHO_PROJ_DEGENERATE_NORM, ORTHO_PROJ_ORTHO_TOL,
+    ORTHO_PROJ_STRENGTH_MAX, ORTHO_PROJ_STRENGTH_MIN, ORTHO_PROJ_VERSION,
 };
 #[cfg(not(miri))]
 use ti_format::ortho_proj::write_ortho_proj_gguf;
@@ -337,6 +338,92 @@ fn build_corrupt_gguf_raw(
     push_kv_s(&mut out, "ortho_proj.mode", "half_space");
     push_kv_u32(&mut out, "ortho_proj.version", version);
 
+    let mut rel_offs = Vec::with_capacity(tensors.len());
+    let mut cur = 0usize;
+    for (_, _, _, data) in tensors {
+        cur = (cur + GGUF_DEFAULT_ALIGNMENT - 1) & !(GGUF_DEFAULT_ALIGNMENT - 1);
+        rel_offs.push(cur);
+        cur += data.len();
+    }
+    for ((name, dims, ty, _), &off) in tensors.iter().zip(rel_offs.iter()) {
+        push_s(&mut out, name);
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in *dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&(*ty as u32).to_le_bytes());
+        out.extend_from_slice(&(off as u64).to_le_bytes());
+    }
+    let data_start = (out.len() + GGUF_DEFAULT_ALIGNMENT - 1) & !(GGUF_DEFAULT_ALIGNMENT - 1);
+    out.resize(data_start, 0u8);
+    for ((_, _, _, data), &off) in tensors.iter().zip(rel_offs.iter()) {
+        let abs = data_start + off;
+        if out.len() < abs {
+            out.resize(abs, 0u8);
+        }
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+fn build_controlvector_gguf_raw(
+    mode_hint: Option<&str>,
+    decensor_method: Option<&str>,
+    model_arch: Option<&str>,
+    n_embd: Option<i32>,
+    tensors: &[(&str, &[u64], GgmlType, Vec<u8>)],
+) -> Vec<u8> {
+    fn push_s(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn push_kv_s(out: &mut Vec<u8>, k: &str, v: &str) {
+        push_s(out, k);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_s(out, v);
+    }
+    fn push_kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
+        push_s(out, k);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_kv_i32(out: &mut Vec<u8>, k: &str, v: i32) {
+        push_s(out, k);
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut kv_count = 2u64;
+    if mode_hint.is_some() {
+        kv_count += 1;
+    }
+    if decensor_method.is_some() {
+        kv_count += 1;
+    }
+    if model_arch.is_some() {
+        kv_count += 1;
+    }
+    if n_embd.is_some() {
+        kv_count += 1;
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&GGUF_MAGIC);
+    out.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&kv_count.to_le_bytes());
+    push_kv_u32(&mut out, "general.alignment", GGUF_DEFAULT_ALIGNMENT as u32);
+    push_kv_s(&mut out, "general.architecture", "controlvector");
+    if let Some(mh) = mode_hint {
+        push_kv_s(&mut out, "controlvector.mode_hint", mh);
+    }
+    if let Some(dm) = decensor_method {
+        push_kv_s(&mut out, "decensor.method", dm);
+    }
+    if let Some(ma) = model_arch {
+        push_kv_s(&mut out, "decensor.model_arch", ma);
+    }
+    if let Some(ne) = n_embd {
+        push_kv_i32(&mut out, "decensor.n_embd", ne);
+    }
     let mut rel_offs = Vec::with_capacity(tensors.len());
     let mut cur = 0usize;
     for (_, _, _, data) in tensors {
@@ -829,6 +916,7 @@ pub fn run_bmc_ortho_proj() -> Result<BmcStats, SimFailure> {
         mode: OrthoProjMode::HalfSpace,
         default_strength: 1.0,
         threshold_quantile: Some(0.95),
+        center_harmless: true,
     };
     let basis = build_ortho_proj_basis_f64("deepseek41", d_mini, &hm, &bm, Some(&cm), &bcfg)
         .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions, "mini build", e))?;
@@ -860,6 +948,161 @@ pub fn run_bmc_ortho_proj() -> Result<BmcStats, SimFailure> {
             && max_d <= 1e-12,
         "mini Miri-safe build, GGUF byte round-trip, hash, and pure-f64 apply agree bit-exact",
         || format!("hash={:#x} max_d={max_d:.3e}", rt.proj_hash_u64()),
+    )?;
+    checks += 1;
+
+    let band40 = select_middle_band_layers(40, DEFAULT_MAX_ACTIVE_LAYERS);
+    let band48 = select_middle_band_layers(48, DEFAULT_MAX_ACTIVE_LAYERS);
+    let band10 = select_middle_band_layers(10, DEFAULT_MAX_ACTIVE_LAYERS);
+    let band_one = select_middle_band_layers(40, 1);
+    let pos100 = select_interior_positions(100, 16);
+    let pos5 = select_interior_positions(5, 16);
+    let band_ok = DEFAULT_MAX_ACTIVE_LAYERS == 22
+        && select_middle_band_layers(0, 22).is_empty()
+        && select_middle_band_layers(1, 22).is_empty()
+        && select_middle_band_layers(40, 0).is_empty()
+        && band40.len() == 22
+        && band40.first() == Some(&8)
+        && band40.last() == Some(&32)
+        && band40.windows(2).all(|w| w[0] < w[1])
+        && !band40.contains(&0)
+        && band48.len() == 22
+        && band48.first() == Some(&9)
+        && band48.last() == Some(&39)
+        && band48.windows(2).all(|w| w[0] < w[1])
+        && band10 == vec![2, 3, 4, 5, 6, 7, 8]
+        && band_one == vec![20]
+        && select_interior_positions(0, 16).is_empty()
+        && select_interior_positions(1, 16).is_empty()
+        && select_interior_positions(10, 0).is_empty()
+        && select_interior_positions(2, 16) == vec![1]
+        && pos100.len() == 16
+        && pos100.first() == Some(&1)
+        && pos100.last() == Some(&99)
+        && pos100.windows(2).all(|w| w[0] < w[1])
+        && pos5 == vec![1, 2, 3, 4];
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        band_ok,
+        "select_middle_band_layers (20%-80% <=22L skipping L0) and select_interior_positions match exact freeweights spec",
+        || format!("b40={band40:?} b48={band48:?} p100={pos100:?}"),
+    )?;
+    checks += 1;
+
+    let d_cv = 8usize;
+    let cv_d8: Vec<f32> = vec![3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let cv_d12: Vec<f32> = vec![
+        1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let cv_d16: Vec<f32> = vec![0.0; 16];
+    let b_d8: Vec<u8> = cv_d8.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_d12: Vec<u8> = cv_d12.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_d16: Vec<u8> = cv_d16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let cv_proj_bytes = build_controlvector_gguf_raw(
+        Some("project"),
+        Some("prose_pc32_gs_v1"),
+        Some("deepseek41"),
+        Some(d_cv as i32),
+        &[
+            ("direction.8", &[d_cv as u64], GgmlType::F32, b_d8.clone()),
+            ("direction.12", &[d_cv as u64, 3], GgmlType::F32, b_d12.clone()),
+            ("direction.16", &[d_cv as u64, 2], GgmlType::F32, b_d16),
+        ],
+    );
+    let cv_proj = OrthoProjBasis::from_bytes(&cv_proj_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions, "cv project", e))?;
+    let cv_pos_bytes = build_controlvector_gguf_raw(
+        Some("project-pos"),
+        Some("prose_pc32_gs_v1"),
+        Some("nemochonk"),
+        Some(d_cv as i32),
+        &[("direction.8", &[d_cv as u64], GgmlType::F32, b_d8.clone())],
+    );
+    let cv_pos = OrthoProjBasis::from_bytes(&cv_pos_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions, "cv project-pos", e))?;
+    let cv_implicit_bytes = build_controlvector_gguf_raw(
+        None,
+        Some("prose_pc32_gs_v1"),
+        None,
+        None,
+        &[("direction.8", &[d_cv as u64], GgmlType::F32, b_d8.clone())],
+    );
+    let cv_implicit = OrthoProjBasis::from_bytes(&cv_implicit_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions, "cv implicit", e))?;
+    let cv_reserialized = serialize_ortho_proj_gguf(&cv_proj)
+        .and_then(|raw| OrthoProjBasis::from_bytes(&raw))
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions, "cv reserialize", e))?;
+
+    let cv_l8 = cv_proj.layer(8).ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, 0, transitions, "cv layer 8", "missing".to_string())
+    })?;
+    let cv_l12 = cv_proj.layer(12).ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, 0, transitions, "cv layer 12", "missing".to_string())
+    })?;
+    let (cv_l12_err, _) = oracle_layer_ortho_errs(d_cv, cv_l12, &[]);
+    let cv_rej_add = OrthoProjBasis::from_bytes(&build_controlvector_gguf_raw(
+        Some("add"),
+        Some("prose_pc32_gs_v1"),
+        Some("deepseek41"),
+        Some(d_cv as i32),
+        &[("direction.8", &[d_cv as u64], GgmlType::F32, b_d8.clone())],
+    ))
+    .is_err();
+    let cv_rej_unknown = OrthoProjBasis::from_bytes(&build_controlvector_gguf_raw(
+        Some("steer"),
+        None,
+        Some("deepseek41"),
+        Some(d_cv as i32),
+        &[("direction.8", &[d_cv as u64], GgmlType::F32, b_d8.clone())],
+    ))
+    .is_err();
+    let cv_rej_ambig = OrthoProjBasis::from_bytes(&build_controlvector_gguf_raw(
+        None,
+        None,
+        Some("deepseek41"),
+        Some(d_cv as i32),
+        &[("direction.8", &[d_cv as u64], GgmlType::F32, b_d8.clone())],
+    ))
+    .is_err();
+    let cv_rej_l0 = OrthoProjBasis::from_bytes(&build_controlvector_gguf_raw(
+        Some("project"),
+        Some("prose_pc32_gs_v1"),
+        Some("deepseek41"),
+        Some(d_cv as i32),
+        &[("direction.0", &[d_cv as u64], GgmlType::F32, b_d8)],
+    ))
+    .is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        cv_proj.mode == OrthoProjMode::FullSpace
+            && cv_proj.architecture == "deepseek41"
+            && cv_proj.harmless_pcs_stripped == 32
+            && cv_proj.active_layer_count() == 2
+            && cv_proj.layer(7).is_none()
+            && cv_proj.layer(16).is_none()
+            && cv_l8.rank == 1
+            && ((cv_l8.basis[0] as f64) - 0.6).abs() <= 1e-6
+            && ((cv_l8.basis[1] as f64) - 0.8).abs() <= 1e-6
+            && cv_l12.rank == 2
+            && cv_l12_err <= ORTHO_PROJ_ORTHO_TOL
+            && cv_l12.thresholds == vec![0.0, 0.0]
+            && cv_reserialized == cv_proj
+            && cv_pos.mode == OrthoProjMode::HalfSpace
+            && cv_implicit.mode == OrthoProjMode::FullSpace
+            && cv_rej_add
+            && cv_rej_unknown
+            && cv_rej_ambig
+            && cv_rej_l0,
+        "freeweights controlvector loader preserves exact 0-based il>=1 (no -1 shift), strips zero rows, MGS-orthonormalizes, maps project/project-pos, and rejects add/unknown/direction.0",
+        || format!("active={} l12_rank={} l12_err={cv_l12_err:.3e} rej=({cv_rej_add},{cv_rej_unknown},{cv_rej_ambig},{cv_rej_l0})", cv_proj.active_layer_count(), cv_l12.rank),
     )?;
     checks += 1;
 
@@ -967,6 +1210,7 @@ fn run_seed(seed: u64, do_file_io: bool) -> Result<(u64, u64), SimFailure> {
             mode,
             default_strength: 1.0,
             threshold_quantile: q_opt,
+            center_harmless: true,
         };
         let lb = build_ortho_proj_layer_f64(7, d, &h_refs, &b_refs, &c_refs, &bcfg)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + ci as u64, "build layer", e))?
@@ -1160,6 +1404,7 @@ fn run_seed(seed: u64, do_file_io: bool) -> Result<(u64, u64), SimFailure> {
         mode: OrthoProjMode::HalfSpace,
         default_strength: 1.0,
         threshold_quantile: None,
+        center_harmless: true,
     };
     let deg_res = build_ortho_proj_layer_f64(0, d, &deg_h_refs, &deg_b_refs, &[], &deg_cfg)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 40, "degenerate layer", e))?;
@@ -1188,6 +1433,7 @@ fn run_seed(seed: u64, do_file_io: bool) -> Result<(u64, u64), SimFailure> {
         mode: OrthoProjMode::HalfSpace,
         default_strength: 1.0,
         threshold_quantile: Some(0.99),
+        center_harmless: true,
     };
     let basis = build_ortho_proj_basis_f64("deepseek41", d, &per_h, &per_b, Some(&per_c), &multi_cfg)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "build_basis", e))?;
@@ -1218,6 +1464,7 @@ fn run_seed(seed: u64, do_file_io: bool) -> Result<(u64, u64), SimFailure> {
         mode: OrthoProjMode::FullSpace,
         default_strength: 0.8,
         threshold_quantile: None,
+        center_harmless: true,
     };
     let basis_z = build_ortho_proj_basis_f64("nemochonk", d, &per_h, &per_b, None, &zero_th_cfg)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 54, "build_basis_z", e))?;
@@ -1234,6 +1481,167 @@ fn run_seed(seed: u64, do_file_io: bool) -> Result<(u64, u64), SimFailure> {
         "zero-threshold GGUF omits optional threshold tensors while round-tripping identically",
         || format!("len_z={} len_th={}", raw_z.len(), raw_bytes.len()),
     )?;
+    checks += 1;
+
+    let k_unc = k_safe.min(4);
+    let mut unc_harmless: Vec<Vec<f32>> = Vec::with_capacity(n_b);
+    for _ in 0..n_b {
+        let mut v = vec![0.0f64; d];
+        for c in 0..d {
+            v[c] += 6.0 * frame[0][c];
+        }
+        for k in 1..k_unc {
+            let amp = 4.0 * (0.72f64).powi(k as i32);
+            let w = (rng.signed_f32(1.0) as f64) * amp;
+            for c in 0..d {
+                v[c] += w * frame[k][c];
+            }
+        }
+        unc_harmless.push(v.into_iter().map(|x| x as f32).collect());
+    }
+    let mut unc_harmful_modes: Vec<Vec<Vec<f32>>> = Vec::with_capacity(3);
+    let mut unc_harmless_modes: Vec<Vec<Vec<f32>>> = Vec::with_capacity(3);
+    for m in 0..3usize {
+        let mut hm = Vec::with_capacity(6);
+        let mut bm = Vec::with_capacity(6);
+        for i in 0..6usize {
+            let base = &unc_harmless[i % unc_harmless.len()];
+            bm.push(base.clone());
+            let mut hrow = base.clone();
+            for c in 0..d {
+                let delta = 3.5 * frame[0][c]
+                    + 2.4 * frame[k_unc + m][c]
+                    + 0.4 * ((m as f64) + 1.0) * frame[k_unc + ((m + 1) % 3)][c];
+                hrow[c] = ((hrow[c] as f64) + delta) as f32;
+            }
+            hm.push(hrow);
+        }
+        unc_harmful_modes.push(hm);
+        unc_harmless_modes.push(bm);
+    }
+    let mut unc_all_safe_f64: Vec<Vec<f64>> = Vec::with_capacity(unc_harmless.len());
+    for row in &unc_harmless {
+        unc_all_safe_f64.push(row.iter().map(|&x| x as f64).collect());
+    }
+    let u_unc_ref = oracle_cov_eigen_f64(&unc_all_safe_f64, d, k_unc);
+    let mut mu_unc_b = vec![0.0f64; d];
+    for row in &unc_all_safe_f64 {
+        for c in 0..d {
+            mu_unc_b[c] += row[c];
+        }
+    }
+    for x in &mut mu_unc_b {
+        *x /= unc_all_safe_f64.len() as f64;
+    }
+    let mu_unc_b_nrm = oracle_norm_f64(&mu_unc_b);
+    let mu_unc_b_unit: Vec<f64> = mu_unc_b.iter().map(|&x| x / mu_unc_b_nrm).collect();
+
+    let mut ref_mode_dirs: Vec<Vec<f64>> = Vec::with_capacity(3);
+    for m in 0..3usize {
+        let mut diff = vec![0.0f64; d];
+        for i in 0..6usize {
+            for c in 0..d {
+                diff[c] += (unc_harmful_modes[m][i][c] as f64) - (unc_harmless_modes[m][i][c] as f64);
+            }
+        }
+        for x in &mut diff {
+            *x /= 6.0;
+        }
+        for _ in 0..2 {
+            for uk in &u_unc_ref {
+                let p = oracle_dot_f64(&diff, uk);
+                for c in 0..d {
+                    diff[c] -= p * uk[c];
+                }
+            }
+        }
+        for _ in 0..2 {
+            for prev in &ref_mode_dirs {
+                let p = oracle_dot_f64(&diff, prev);
+                for c in 0..d {
+                    diff[c] -= p * prev[c];
+                }
+            }
+        }
+        let nrm = oracle_norm_f64(&diff);
+        for x in &mut diff {
+            *x /= nrm;
+        }
+        ref_mode_dirs.push(diff);
+    }
+
+    let mut mm_modes_map = BTreeMap::new();
+    let mut mm_safe_map = BTreeMap::new();
+    let mode_pairs_vec: Vec<(Vec<Vec<f32>>, Vec<Vec<f32>>)> = unc_harmful_modes
+        .into_iter()
+        .zip(unc_harmless_modes.into_iter())
+        .collect();
+    mm_modes_map.insert(10usize, mode_pairs_vec);
+    mm_safe_map.insert(10usize, unc_harmless);
+    let mm_cfg = OrthoProjBuildConfig {
+        max_rank: 3,
+        strip_harmless_pcs: k_unc,
+        mode: OrthoProjMode::FullSpace,
+        default_strength: 1.0,
+        threshold_quantile: None,
+        center_harmless: false,
+    };
+    let mm_basis = build_multi_mode_ortho_proj_basis_f64(
+        "deepseek41",
+        d,
+        &mm_modes_map,
+        &mm_safe_map,
+        &mm_cfg,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 62, "build_multi_mode", e))?;
+    let mm_lb = mm_basis.layer(10).ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 62, "mm layer 10", "missing".to_string())
+    })?;
+    let (mm_b_err, mm_s_err) = oracle_layer_ortho_errs(d, mm_lb, &u_unc_ref);
+    let mut mm_dir_max_rel = 0.0f64;
+    let mut mm_mub_max_dot = 0.0f64;
+    for m in 0..3usize {
+        let dm: Vec<f64> = mm_lb.basis[m * d..(m + 1) * d]
+            .iter()
+            .map(|&v| v as f64)
+            .collect();
+        let rel = oracle_rel_l2_f64(&dm, &ref_mode_dirs[m]);
+        if rel > mm_dir_max_rel {
+            mm_dir_max_rel = rel;
+        }
+        let md = oracle_dot_f64(&dm, &mu_unc_b_unit).abs();
+        if md > mm_mub_max_dot {
+            mm_mub_max_dot = md;
+        }
+    }
+    let mut mub_proj = mu_unc_b.clone();
+    apply_ortho_proj_layer_f64(&mut mub_proj, d, mm_lb, 1.0, OrthoProjMode::FullSpace)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 63, "mub full_space", e))?;
+    let mub_rel = oracle_rel_l2_f64(&mub_proj, &mu_unc_b);
+    let mm_rt = serialize_ortho_proj_gguf(&mm_basis)
+        .and_then(|raw| OrthoProjBasis::from_bytes(&raw))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 64, "mm gguf rt", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        65,
+        mm_lb.rank == 3
+            && mm_b_err <= ORTHO_PROJ_ORTHO_TOL
+            && mm_s_err <= ORTHO_PROJ_ORTHO_TOL
+            && mm_dir_max_rel <= 1e-5
+            && mm_mub_max_dot <= 1e-6
+            && mub_rel <= 1e-5
+            && mm_rt == mm_basis,
+        "3-mode uncentered PC32 build_multi_mode_ortho_proj_basis_f64 protects benign mean mu_b under FullSpace and matches independent f64 oracle",
+        || {
+            format!(
+                "rank={} b_err={mm_b_err:.3e} s_err={mm_s_err:.3e} dir_rel={mm_dir_max_rel:.3e} mub_dot={mm_mub_max_dot:.3e} mub_rel={mub_rel:.3e}",
+                mm_lb.rank
+            )
+        },
+    )?;
+    fold_hash(&mut trace, mm_basis.proj_hash_u64());
     checks += 1;
 
     #[cfg(not(miri))]

@@ -12,7 +12,9 @@ pub use ti_moe::vcache_policy::{
     VcacheMode, VcachePolicy, VcachePolicyConfig, DEFAULT_MIN_SLOTS_PER_LAYER,
 };
 
-use crate::config::Dsv41RuntimeConfig;
+use crate::config::{
+    Dsv41RuntimeConfig, DEFAULT_VCACHE_WARMUP_HYSTERESIS, DEFAULT_VCACHE_WARMUP_MAX_SWAPS,
+};
 use crate::cpu_iq::repack_r4::r4_matrix_bytes;
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::moe::CpuMoeExperts;
@@ -22,6 +24,62 @@ pub const R4_PIN_MEMLOCK_HEADROOM_BYTES: usize = 512 * 1024 * 1024;
 const VPROM_RING_LEN: usize = 40;
 const PRELOAD_BATCH: usize = 8;
 const HOST_PAGE_SIZE: usize = 4096;
+
+#[inline]
+pub const fn effective_vcache_warmup_max_swaps(
+    steady_max_swaps: usize,
+    warmup_steps: u64,
+) -> usize {
+    let steady = if steady_max_swaps > 6 {
+        6
+    } else {
+        steady_max_swaps
+    };
+    if steady == 0 || warmup_steps == 0 {
+        return steady;
+    }
+    if steady < DEFAULT_VCACHE_WARMUP_MAX_SWAPS {
+        DEFAULT_VCACHE_WARMUP_MAX_SWAPS
+    } else {
+        steady
+    }
+}
+
+#[inline]
+pub fn effective_vcache_step_policy(
+    decode_steps: u64,
+    warmup_steps: u64,
+    steady_hysteresis: f32,
+    steady_max_swaps: usize,
+) -> (f32, usize) {
+    let steady_sw = steady_max_swaps.min(6);
+    if steady_sw == 0 {
+        return (steady_hysteresis, 0);
+    }
+    if decode_steps < warmup_steps {
+        let warm_hyst = steady_hysteresis.min(DEFAULT_VCACHE_WARMUP_HYSTERESIS);
+        let warm_sw = steady_sw.max(DEFAULT_VCACHE_WARMUP_MAX_SWAPS).min(6);
+        (warm_hyst, warm_sw)
+    } else {
+        (steady_hysteresis, steady_sw)
+    }
+}
+
+#[inline]
+pub const fn should_protect_warm_decode_from_prefill_scan(
+    decode_steps: u64,
+    warmup_steps: u64,
+) -> bool {
+    warmup_steps > 0 && decode_steps >= warmup_steps
+}
+
+pub fn vcache_policy_touch_scan(policy: &mut VcachePolicy, il: usize, eids: &[usize]) -> usize {
+    if !policy.enabled || il >= policy.n_layers() || eids.is_empty() {
+        return 0;
+    }
+    let _ = policy.record_and_plan_promotions(il, eids, false, 0, 1.0, 1.0);
+    eids.len()
+}
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -537,6 +595,8 @@ pub struct Dsv41Vcache {
     r4_zero_copy_safe: bool,
     already_soa_entries: Vec<(usize, usize)>,
     pinned_dma: PinnedHostDmaRegistry,
+    warmup_steps: u64,
+    decode_steps: u64,
     pub mode: VcacheMode,
     pub enabled: bool,
     pub deterministic: bool,
@@ -550,6 +610,7 @@ pub struct Dsv41Vcache {
     pub cross_layer_swaps: u64,
     pub zero_copy_promotes: u64,
     pub r4_dma_promotes: u64,
+    pub scan_touches: u64,
 }
 
 impl Dsv41Vcache {
@@ -578,13 +639,15 @@ impl Dsv41Vcache {
         let mode = rt_cfg.vcache_mode;
         let min_floor = rt_cfg.vcache_floor;
         let max_swaps_per_layer = rt_cfg.vcache_max_swaps.min(6);
+        let warmup_steps = rt_cfg.vcache_warmup_steps;
+        let policy_max_swaps = effective_vcache_warmup_max_swaps(max_swaps_per_layer, warmup_steps);
         let admit_min_score = rt_cfg.vcache_admit_min_score;
         let ema_decay_override = rt_cfg.vcache_ema_decay_override;
         let deterministic = rt_cfg.deterministic;
         let policy_cfg = VcachePolicyConfig {
             mode,
             min_floor_slots: min_floor,
-            max_swaps_per_layer,
+            max_swaps_per_layer: policy_max_swaps,
             admit_min_score,
             ema_decay_override,
             deterministic,
@@ -680,6 +743,8 @@ impl Dsv41Vcache {
                 r4_zero_copy_safe: false,
                 already_soa_entries: Vec::new(),
                 pinned_dma: PinnedHostDmaRegistry::new(),
+                warmup_steps,
+                decode_steps: 0,
                 mode,
                 enabled: false,
                 deterministic,
@@ -693,6 +758,7 @@ impl Dsv41Vcache {
                 cross_layer_swaps: 0,
                 zero_copy_promotes: 0,
                 r4_dma_promotes: 0,
+                scan_touches: 0,
             });
         }
 
@@ -860,6 +926,8 @@ impl Dsv41Vcache {
             r4_zero_copy_safe: rt_cfg.r4_evict_min_age_epochs >= 64,
             already_soa_entries: Vec::new(),
             pinned_dma,
+            warmup_steps,
+            decode_steps: 0,
             mode,
             enabled: true,
             deterministic,
@@ -873,6 +941,7 @@ impl Dsv41Vcache {
             cross_layer_swaps: 0,
             zero_copy_promotes: 0,
             r4_dma_promotes: 0,
+            scan_touches: 0,
         };
         vcache.preload_all(ctx, moe, pool, max_slot_bytes)?;
         Ok(vcache)
@@ -988,11 +1057,71 @@ impl Dsv41Vcache {
         self.hits = 0;
         self.accesses = 0;
         self.swaps = 0;
+        self.scan_touches = 0;
         self.pinned_hits = 0;
         self.pinned_accesses = 0;
         self.policy.hits = 0;
         self.policy.accesses = 0;
         self.policy.swaps = 0;
+    }
+
+    #[inline]
+    pub fn decode_steps(&self) -> u64 {
+        self.decode_steps
+    }
+
+    #[inline]
+    pub fn warmup_steps(&self) -> u64 {
+        self.warmup_steps
+    }
+
+    #[inline]
+    pub fn is_warming_up(&self) -> bool {
+        self.decode_steps < self.warmup_steps
+    }
+
+    #[inline]
+    pub fn advance_decode_step(&mut self) {
+        self.decode_steps = self.decode_steps.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn effective_step_policy(&self, steady_hysteresis: f32) -> (f32, usize) {
+        effective_vcache_step_policy(
+            self.decode_steps,
+            self.warmup_steps,
+            steady_hysteresis,
+            self.max_swaps_per_layer,
+        )
+    }
+
+    pub fn touch_scan(&mut self, il: usize, eids: &[usize]) {
+        if !self.enabled || il >= self.layer_offsets.len() || eids.is_empty() {
+            return;
+        }
+        if self.pinned_experts > 0 {
+            let base = il * self.pinned_n_expert;
+            let mut dyn_hits = 0u64;
+            let mut dyn_accesses = 0u64;
+            for &eid in eids {
+                if eid < self.pinned_n_expert && self.pinned_exp_to_slot[base + eid] >= 0 {
+                    self.pinned_hits = self.pinned_hits.saturating_add(1);
+                    self.pinned_accesses = self.pinned_accesses.saturating_add(1);
+                } else if eid < self.pinned_n_expert {
+                    dyn_accesses = dyn_accesses.saturating_add(1);
+                    if self.policy.lookup_slot(il, eid).is_some() {
+                        dyn_hits = dyn_hits.saturating_add(1);
+                    }
+                }
+            }
+            self.policy.hits = self.policy.hits.saturating_add(dyn_hits);
+            self.policy.accesses = self.policy.accesses.saturating_add(dyn_accesses);
+        } else {
+            let _ = vcache_policy_touch_scan(&mut self.policy, il, eids);
+        }
+        self.hits = self.policy.hits.saturating_add(self.pinned_hits);
+        self.accesses = self.policy.accesses.saturating_add(self.pinned_accesses);
+        self.scan_touches = self.scan_touches.saturating_add(eids.len() as u64);
     }
 
     pub fn pool_layer_groups(&self) -> Vec<Vec<usize>> {
@@ -1351,12 +1480,14 @@ impl Dsv41Vcache {
         }
         self.poll_completions(moe)?;
 
-        let eff_allow_promote = allow_promote && self.max_swaps_per_layer > 0;
+        let (eff_hysteresis, active_max_swaps) = self.effective_step_policy(hysteresis);
+        let eff_allow_promote = allow_promote && active_max_swaps > 0;
         let free_ring_slots = self
             .vprom_ring
             .iter()
             .filter(|slot| slot.pending.is_none())
             .count();
+        let step_ring_budget = free_ring_slots.min(active_max_swaps);
         let cmds = if self.pinned_experts > 0 {
             let base = il * self.pinned_n_expert;
             if eids.len() <= 48 {
@@ -1376,9 +1507,9 @@ impl Dsv41Vcache {
                         il,
                         &dyn_stack[..dyn_n],
                         eff_allow_promote,
-                        free_ring_slots,
+                        step_ring_budget,
                         decay,
-                        hysteresis,
+                        eff_hysteresis,
                     )
                 } else {
                     Vec::new()
@@ -1398,9 +1529,9 @@ impl Dsv41Vcache {
                         il,
                         &self.dyn_eids_scratch,
                         eff_allow_promote,
-                        free_ring_slots,
+                        step_ring_budget,
                         decay,
-                        hysteresis,
+                        eff_hysteresis,
                     )
                 } else {
                     Vec::new()
@@ -1411,9 +1542,9 @@ impl Dsv41Vcache {
                 il,
                 eids,
                 eff_allow_promote,
-                free_ring_slots,
+                step_ring_budget,
                 decay,
-                hysteresis,
+                eff_hysteresis,
             )
         };
         self.hits = self.policy.hits.saturating_add(self.pinned_hits);

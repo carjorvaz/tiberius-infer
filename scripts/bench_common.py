@@ -568,6 +568,12 @@ def metrics_delta(
             ph_lbl = labels.get("phase")
             if ph_lbl:
                 phase_us_delta[ph_lbl] = phase_us_delta.get(ph_lbl, 0.0) + d(k)
+        elif mname == "tiberius_infer_component_us_total":
+            comp_lbl = labels.get("component")
+            if comp_lbl == "prefill_gpu_trunk":
+                out["prefill_gpu_trunk_s"] = round(d(k) / 1e6, 4)
+            elif comp_lbl == "decode_gpu_trunk":
+                out["decode_gpu_trunk_s"] = round(d(k) / 1e6, 4)
         elif mname == "tiberius_infer_r4_events_total":
             kind_lbl = labels.get("kind")
             if kind_lbl:

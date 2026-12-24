@@ -10,11 +10,13 @@ pub const ORTHO_PROJ_VERSION: u32 = 1;
 pub const MAX_ORTHO_PROJ_RANK: usize = 8;
 pub const MAX_HARMLESS_PCS: usize = 32;
 pub const MAX_ORTHO_PROJ_SAMPLES: usize = 256;
+pub const DEFAULT_MAX_ACTIVE_LAYERS: usize = 22;
 pub const MAX_ORTHO_PROJ_STRENGTH: f32 = 2.0;
 pub const ORTHO_PROJ_STRENGTH_MIN: f32 = 0.0;
 pub const ORTHO_PROJ_STRENGTH_MAX: f32 = MAX_ORTHO_PROJ_STRENGTH;
 pub const ORTHO_PROJ_ORTHO_TOL: f64 = 1e-6;
 pub const ORTHO_PROJ_DEGENERATE_NORM: f64 = 1e-6;
+const CONTROLVECTOR_ZERO_NORM2: f64 = 1e-12;
 const MAX_JACOBI_SWEEPS: usize = 64;
 const JACOBI_TOL_SCALE: f64 = 1e-14;
 const SINGULAR_REL_TOL: f64 = 1e-12;
@@ -60,6 +62,7 @@ pub struct OrthoProjBuildConfig {
     pub mode: OrthoProjMode,
     pub default_strength: f32,
     pub threshold_quantile: Option<f64>,
+    pub center_harmless: bool,
 }
 
 impl Default for OrthoProjBuildConfig {
@@ -70,8 +73,59 @@ impl Default for OrthoProjBuildConfig {
             mode: OrthoProjMode::HalfSpace,
             default_strength: 1.0,
             threshold_quantile: None,
+            center_harmless: true,
         }
     }
+}
+
+pub fn select_middle_band_layers(n_layer: usize, max_active: usize) -> Vec<usize> {
+    if n_layer <= 1 || max_active == 0 {
+        return Vec::new();
+    }
+    let step_start = ((0.20 * (n_layer as f64)).floor() as usize).max(1);
+    let step_end = ((0.80 * (n_layer as f64)).ceil() as usize).min(n_layer - 1);
+    if step_start > step_end {
+        return Vec::new();
+    }
+    let band: Vec<usize> = (step_start..=step_end)
+        .filter(|&il| il >= 1 && il < n_layer)
+        .collect();
+    if band.len() <= max_active {
+        return band;
+    }
+    if max_active == 1 {
+        return vec![band[band.len() / 2]];
+    }
+    let mut out = Vec::with_capacity(max_active);
+    let denom = max_active - 1;
+    let span = band.len() - 1;
+    for i in 0..max_active {
+        let idx = (i * span) / denom;
+        out.push(band[idx]);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub fn select_interior_positions(n_tokens: usize, max_positions: usize) -> Vec<usize> {
+    if n_tokens < 2 || max_positions == 0 {
+        return Vec::new();
+    }
+    if n_tokens == 2 {
+        return vec![1];
+    }
+    let ns = max_positions.min(n_tokens - 1);
+    let denom = (ns - 1).max(1);
+    let span = n_tokens - 2;
+    let mut out = Vec::with_capacity(ns);
+    for si in 0..ns {
+        let pos = 1 + (si * span) / denom;
+        out.push(pos);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -518,127 +572,73 @@ fn double_cgs_strip_f64(v: &mut [f64], u_safe: &[Vec<f64>]) {
     }
 }
 
-pub fn build_ortho_proj_layer_f64(
-    layer_idx: usize,
+fn compute_mean_f64(rows: &[&[f32]], hidden_dim: usize) -> Vec<f64> {
+    let mut mu = vec![0.0f64; hidden_dim];
+    if rows.is_empty() {
+        return mu;
+    }
+    for row in rows {
+        for (c, &v) in row.iter().enumerate() {
+            mu[c] += v as f64;
+        }
+    }
+    let inv_n = 1.0 / (rows.len() as f64);
+    for x in &mut mu {
+        *x *= inv_n;
+    }
+    mu
+}
+
+fn compute_harmless_subspace_f64(
+    safe_rows: &[&[f32]],
     hidden_dim: usize,
-    harmful: &[&[f32]],
-    harmless: &[&[f32]],
-    calib: &[&[f32]],
-    cfg: &OrthoProjBuildConfig,
-) -> Result<Option<OrthoProjLayerBasis>, String> {
-    if hidden_dim == 0 {
-        return Err("ortho_proj hidden_dim must be > 0".to_string());
+    strip_harmless_pcs: usize,
+    center_harmless: bool,
+) -> Result<Vec<Vec<f64>>, String> {
+    if strip_harmless_pcs == 0 || safe_rows.is_empty() {
+        return Ok(Vec::new());
     }
-    if cfg.max_rank == 0 || cfg.max_rank > MAX_ORTHO_PROJ_RANK {
-        return Err(format!(
-            "ortho_proj max_rank={} out of 1..={MAX_ORTHO_PROJ_RANK}",
-            cfg.max_rank
-        ));
-    }
-    if cfg.strip_harmless_pcs > MAX_HARMLESS_PCS {
-        return Err(format!(
-            "ortho_proj strip_harmless_pcs={} exceeds max {MAX_HARMLESS_PCS}",
-            cfg.strip_harmless_pcs
-        ));
-    }
-    let _ = validate_proj_strength(cfg.default_strength)?;
-    if let Some(q) = cfg.threshold_quantile {
-        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
-            return Err(format!(
-                "ortho_proj threshold_quantile={q} must be finite in 0.0..=1.0"
-            ));
+    if center_harmless {
+        if safe_rows.len() < 2 {
+            return Ok(Vec::new());
         }
-    }
-    if harmful.is_empty() {
-        return Err(format!("ortho_proj layer {layer_idx}: harmful set is empty"));
-    }
-    if harmful.len() > MAX_ORTHO_PROJ_SAMPLES {
-        return Err(format!(
-            "ortho_proj layer {layer_idx}: harmful count {} exceeds max {MAX_ORTHO_PROJ_SAMPLES}",
-            harmful.len()
-        ));
-    }
-    if harmless.is_empty() {
-        return Err(format!("ortho_proj layer {layer_idx}: harmless set is empty"));
-    }
-    let safe_n = harmless
-        .len()
-        .checked_add(calib.len())
-        .ok_or_else(|| "ortho_proj safe sample count overflow".to_string())?;
-    if safe_n > MAX_ORTHO_PROJ_SAMPLES {
-        return Err(format!(
-            "ortho_proj layer {layer_idx}: harmless+calib count {safe_n} exceeds max {MAX_ORTHO_PROJ_SAMPLES}"
-        ));
-    }
-    validate_sample_slice("harmful", harmful, hidden_dim)?;
-    validate_sample_slice("harmless", harmless, hidden_dim)?;
-    validate_sample_slice("calib", calib, hidden_dim)?;
-
-    let mut mu_h = vec![0.0f64; hidden_dim];
-    for row in harmful {
-        for (c, &v) in row.iter().enumerate() {
-            mu_h[c] += v as f64;
-        }
-    }
-    let inv_nh = 1.0 / (harmful.len() as f64);
-    for x in &mut mu_h {
-        *x *= inv_nh;
-    }
-
-    let mut safe_rows: Vec<&[f32]> = Vec::with_capacity(safe_n);
-    safe_rows.extend_from_slice(harmless);
-    safe_rows.extend_from_slice(calib);
-    let mut mu_b = vec![0.0f64; hidden_dim];
-    for row in &safe_rows {
-        for (c, &v) in row.iter().enumerate() {
-            mu_b[c] += v as f64;
-        }
-    }
-    let inv_nb = 1.0 / (safe_rows.len() as f64);
-    for x in &mut mu_b {
-        *x *= inv_nb;
-    }
-
-    let u_safe = if cfg.strip_harmless_pcs > 0 && safe_rows.len() >= 2 {
+        let mu_b = compute_mean_f64(safe_rows, hidden_dim);
         let mut centered_b: Vec<Vec<f64>> = Vec::with_capacity(safe_rows.len());
-        for row in &safe_rows {
+        for row in safe_rows {
             let mut cr = vec![0.0f64; hidden_dim];
             for c in 0..hidden_dim {
                 cr[c] = (row[c] as f64) - mu_b[c];
             }
             centered_b.push(cr);
         }
-        top_right_singular_vectors_f64(&centered_b, hidden_dim, cfg.strip_harmless_pcs)?
+        top_right_singular_vectors_f64(&centered_b, hidden_dim, strip_harmless_pcs)
     } else {
-        Vec::new()
-    };
-
-    let mut candidates: Vec<Vec<f64>> = Vec::with_capacity(cfg.max_rank);
-    let mut v1 = vec![0.0f64; hidden_dim];
-    for c in 0..hidden_dim {
-        v1[c] = mu_h[c] - mu_b[c];
-    }
-    candidates.push(v1);
-
-    if cfg.max_rank > 1 && harmful.len() >= 2 {
-        let mut centered_h: Vec<Vec<f64>> = Vec::with_capacity(harmful.len());
-        for row in harmful {
-            let mut cr = vec![0.0f64; hidden_dim];
+        let mut raw_b: Vec<Vec<f64>> = Vec::with_capacity(safe_rows.len());
+        for row in safe_rows {
+            let mut r = vec![0.0f64; hidden_dim];
             for c in 0..hidden_dim {
-                cr[c] = (row[c] as f64) - mu_h[c];
+                r[c] = row[c] as f64;
             }
-            centered_h.push(cr);
+            raw_b.push(r);
         }
-        let extra = top_right_singular_vectors_f64(&centered_h, hidden_dim, cfg.max_rank - 1)?;
-        candidates.extend(extra);
+        top_right_singular_vectors_f64(&raw_b, hidden_dim, strip_harmless_pcs)
     }
+}
 
+fn orthonormalize_and_finalize_layer_f64(
+    layer_idx: usize,
+    hidden_dim: usize,
+    candidates: Vec<Vec<f64>>,
+    u_safe: &[Vec<f64>],
+    safe_rows: &[&[f32]],
+    cfg: &OrthoProjBuildConfig,
+) -> Result<Option<OrthoProjLayerBasis>, String> {
     let mut accepted_f64: Vec<Vec<f64>> = Vec::with_capacity(cfg.max_rank);
     for mut v in candidates {
         if accepted_f64.len() >= cfg.max_rank {
             break;
         }
-        double_cgs_strip_f64(&mut v, &u_safe);
+        double_cgs_strip_f64(&mut v, u_safe);
         for _pass in 0..2 {
             for prev in &accepted_f64 {
                 let p = dot_f64(&v, prev);
@@ -648,7 +648,7 @@ pub fn build_ortho_proj_layer_f64(
             }
         }
         if !accepted_f64.is_empty() && !u_safe.is_empty() {
-            double_cgs_strip_f64(&mut v, &u_safe);
+            double_cgs_strip_f64(&mut v, u_safe);
             for prev in &accepted_f64 {
                 let p = dot_f64(&v, prev);
                 for c in 0..hidden_dim {
@@ -684,7 +684,7 @@ pub fn build_ortho_proj_layer_f64(
         for (j, th) in thresholds.iter_mut().enumerate() {
             projs.clear();
             let dj = &basis_f32[j * hidden_dim..(j + 1) * hidden_dim];
-            for row in &safe_rows {
+            for row in safe_rows {
                 projs.push(dot_f32_as_f64(row, dj));
             }
             projs.sort_by(f64::total_cmp);
@@ -700,7 +700,7 @@ pub fn build_ortho_proj_layer_f64(
         basis: basis_f32,
         thresholds,
     };
-    let (max_basis_err, max_safe_dot) = verify_layer_orthogonality_f64(hidden_dim, &layer, &u_safe)?;
+    let (max_basis_err, max_safe_dot) = verify_layer_orthogonality_f64(hidden_dim, &layer, u_safe)?;
     if max_basis_err > ORTHO_PROJ_ORTHO_TOL {
         return Err(format!(
             "ortho_proj layer {layer_idx} basis orthonormality postcondition failed: {max_basis_err:.3e} > {ORTHO_PROJ_ORTHO_TOL:.1e}"
@@ -712,6 +712,251 @@ pub fn build_ortho_proj_layer_f64(
         ));
     }
     Ok(Some(layer))
+}
+
+fn validate_build_config(hidden_dim: usize, cfg: &OrthoProjBuildConfig) -> Result<(), String> {
+    if hidden_dim == 0 {
+        return Err("ortho_proj hidden_dim must be > 0".to_string());
+    }
+    if cfg.max_rank == 0 || cfg.max_rank > MAX_ORTHO_PROJ_RANK {
+        return Err(format!(
+            "ortho_proj max_rank={} out of 1..={MAX_ORTHO_PROJ_RANK}",
+            cfg.max_rank
+        ));
+    }
+    if cfg.strip_harmless_pcs > MAX_HARMLESS_PCS {
+        return Err(format!(
+            "ortho_proj strip_harmless_pcs={} exceeds max {MAX_HARMLESS_PCS}",
+            cfg.strip_harmless_pcs
+        ));
+    }
+    let _ = validate_proj_strength(cfg.default_strength)?;
+    if let Some(q) = cfg.threshold_quantile {
+        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+            return Err(format!(
+                "ortho_proj threshold_quantile={q} must be finite in 0.0..=1.0"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn build_ortho_proj_layer_f64(
+    layer_idx: usize,
+    hidden_dim: usize,
+    harmful: &[&[f32]],
+    harmless: &[&[f32]],
+    calib: &[&[f32]],
+    cfg: &OrthoProjBuildConfig,
+) -> Result<Option<OrthoProjLayerBasis>, String> {
+    validate_build_config(hidden_dim, cfg)?;
+    if harmful.is_empty() {
+        return Err(format!("ortho_proj layer {layer_idx}: harmful set is empty"));
+    }
+    if harmful.len() > MAX_ORTHO_PROJ_SAMPLES {
+        return Err(format!(
+            "ortho_proj layer {layer_idx}: harmful count {} exceeds max {MAX_ORTHO_PROJ_SAMPLES}",
+            harmful.len()
+        ));
+    }
+    if harmless.is_empty() {
+        return Err(format!("ortho_proj layer {layer_idx}: harmless set is empty"));
+    }
+    let safe_n = harmless
+        .len()
+        .checked_add(calib.len())
+        .ok_or_else(|| "ortho_proj safe sample count overflow".to_string())?;
+    if safe_n > MAX_ORTHO_PROJ_SAMPLES {
+        return Err(format!(
+            "ortho_proj layer {layer_idx}: harmless+calib count {safe_n} exceeds max {MAX_ORTHO_PROJ_SAMPLES}"
+        ));
+    }
+    validate_sample_slice("harmful", harmful, hidden_dim)?;
+    validate_sample_slice("harmless", harmless, hidden_dim)?;
+    validate_sample_slice("calib", calib, hidden_dim)?;
+
+    let mu_h = compute_mean_f64(harmful, hidden_dim);
+    let mut safe_rows: Vec<&[f32]> = Vec::with_capacity(safe_n);
+    safe_rows.extend_from_slice(harmless);
+    safe_rows.extend_from_slice(calib);
+    let mu_b = compute_mean_f64(&safe_rows, hidden_dim);
+
+    let u_safe = compute_harmless_subspace_f64(
+        &safe_rows,
+        hidden_dim,
+        cfg.strip_harmless_pcs,
+        cfg.center_harmless,
+    )?;
+
+    let mut candidates: Vec<Vec<f64>> = Vec::with_capacity(cfg.max_rank);
+    let mut v1 = vec![0.0f64; hidden_dim];
+    for c in 0..hidden_dim {
+        v1[c] = mu_h[c] - mu_b[c];
+    }
+    candidates.push(v1);
+
+    if cfg.max_rank > 1 && harmful.len() >= 2 {
+        let mut centered_h: Vec<Vec<f64>> = Vec::with_capacity(harmful.len());
+        for row in harmful {
+            let mut cr = vec![0.0f64; hidden_dim];
+            for c in 0..hidden_dim {
+                cr[c] = (row[c] as f64) - mu_h[c];
+            }
+            centered_h.push(cr);
+        }
+        let extra = top_right_singular_vectors_f64(&centered_h, hidden_dim, cfg.max_rank - 1)?;
+        candidates.extend(extra);
+    }
+
+    orthonormalize_and_finalize_layer_f64(
+        layer_idx,
+        hidden_dim,
+        candidates,
+        &u_safe,
+        &safe_rows,
+        cfg,
+    )
+}
+
+pub fn build_multi_mode_ortho_proj_layer_f64(
+    layer_idx: usize,
+    hidden_dim: usize,
+    mode_pairs: &[(&[&[f32]], &[&[f32]])],
+    harmless_all: &[&[f32]],
+    cfg: &OrthoProjBuildConfig,
+) -> Result<Option<OrthoProjLayerBasis>, String> {
+    validate_build_config(hidden_dim, cfg)?;
+    if mode_pairs.is_empty() {
+        return Err(format!("ortho_proj layer {layer_idx}: mode_pairs is empty"));
+    }
+    if mode_pairs.len() > MAX_ORTHO_PROJ_RANK {
+        return Err(format!(
+            "ortho_proj layer {layer_idx}: mode_pairs len {} exceeds max {MAX_ORTHO_PROJ_RANK}",
+            mode_pairs.len()
+        ));
+    }
+    if harmless_all.is_empty() {
+        return Err(format!("ortho_proj layer {layer_idx}: harmless_all is empty"));
+    }
+    if harmless_all.len() > MAX_ORTHO_PROJ_SAMPLES {
+        return Err(format!(
+            "ortho_proj layer {layer_idx}: harmless_all count {} exceeds max {MAX_ORTHO_PROJ_SAMPLES}",
+            harmless_all.len()
+        ));
+    }
+    validate_sample_slice("harmless_all", harmless_all, hidden_dim)?;
+
+    let mut candidates: Vec<Vec<f64>> = Vec::with_capacity(mode_pairs.len());
+    for (mi, &(harmful_m, harmless_m)) in mode_pairs.iter().enumerate() {
+        if harmful_m.is_empty() {
+            return Err(format!(
+                "ortho_proj layer {layer_idx} mode {mi}: harmful set is empty"
+            ));
+        }
+        if harmful_m.len() > MAX_ORTHO_PROJ_SAMPLES {
+            return Err(format!(
+                "ortho_proj layer {layer_idx} mode {mi}: harmful count {} exceeds max {MAX_ORTHO_PROJ_SAMPLES}",
+                harmful_m.len()
+            ));
+        }
+        if harmless_m.is_empty() {
+            return Err(format!(
+                "ortho_proj layer {layer_idx} mode {mi}: harmless set is empty"
+            ));
+        }
+        if harmless_m.len() > MAX_ORTHO_PROJ_SAMPLES {
+            return Err(format!(
+                "ortho_proj layer {layer_idx} mode {mi}: harmless count {} exceeds max {MAX_ORTHO_PROJ_SAMPLES}",
+                harmless_m.len()
+            ));
+        }
+        validate_sample_slice("mode_harmful", harmful_m, hidden_dim)?;
+        validate_sample_slice("mode_harmless", harmless_m, hidden_dim)?;
+        let mu_h = compute_mean_f64(harmful_m, hidden_dim);
+        let mu_b = compute_mean_f64(harmless_m, hidden_dim);
+        let mut diff = vec![0.0f64; hidden_dim];
+        for c in 0..hidden_dim {
+            diff[c] = mu_h[c] - mu_b[c];
+        }
+        candidates.push(diff);
+    }
+
+    let u_safe = compute_harmless_subspace_f64(
+        harmless_all,
+        hidden_dim,
+        cfg.strip_harmless_pcs,
+        cfg.center_harmless,
+    )?;
+
+    orthonormalize_and_finalize_layer_f64(
+        layer_idx,
+        hidden_dim,
+        candidates,
+        &u_safe,
+        harmless_all,
+        cfg,
+    )
+}
+
+pub fn build_multi_mode_ortho_proj_basis_f64(
+    architecture: &str,
+    hidden_dim: usize,
+    per_layer_modes: &BTreeMap<usize, Vec<(Vec<Vec<f32>>, Vec<Vec<f32>>)>>,
+    per_layer_harmless_all: &BTreeMap<usize, Vec<Vec<f32>>>,
+    cfg: &OrthoProjBuildConfig,
+) -> Result<OrthoProjBasis, String> {
+    if architecture.trim().is_empty() {
+        return Err("ortho_proj architecture must be non-empty".to_string());
+    }
+    let default_strength = validate_proj_strength(cfg.default_strength)?;
+    let mut layers = BTreeMap::new();
+    for (&layer_idx, mode_vecs) in per_layer_modes {
+        let Some(all_vecs) = per_layer_harmless_all.get(&layer_idx) else {
+            return Err(format!(
+                "ortho_proj layer {layer_idx} present in modes map but missing in harmless_all map"
+            ));
+        };
+        let all_refs: Vec<&[f32]> = all_vecs.iter().map(Vec::as_slice).collect();
+        let owned_ref_pairs: Vec<(Vec<&[f32]>, Vec<&[f32]>)> = mode_vecs
+            .iter()
+            .map(|(h, b)| {
+                (
+                    h.iter().map(Vec::as_slice).collect(),
+                    b.iter().map(Vec::as_slice).collect(),
+                )
+            })
+            .collect();
+        let pair_slices: Vec<(&[&[f32]], &[&[f32]])> = owned_ref_pairs
+            .iter()
+            .map(|(h, b)| (h.as_slice(), b.as_slice()))
+            .collect();
+        if let Some(lb) = build_multi_mode_ortho_proj_layer_f64(
+            layer_idx,
+            hidden_dim,
+            &pair_slices,
+            &all_refs,
+            cfg,
+        )? {
+            layers.insert(layer_idx, lb);
+        }
+    }
+    if layers.is_empty() {
+        return Err("ortho_proj multi-mode builder produced zero non-degenerate active layers".to_string());
+    }
+    let max_rank = layers.values().map(|l| l.rank).max().unwrap_or(0);
+    let arch = architecture.to_string();
+    let hash_u64 = compute_proj_hash_u64(&arch, hidden_dim, cfg.mode, &layers);
+    Ok(OrthoProjBasis {
+        version: ORTHO_PROJ_VERSION,
+        architecture: arch,
+        hidden_dim,
+        max_rank,
+        mode: cfg.mode,
+        default_strength,
+        harmless_pcs_stripped: cfg.strip_harmless_pcs as u32,
+        layers,
+        hash_u64,
+    })
 }
 
 pub fn build_ortho_proj_basis_f64(
@@ -984,9 +1229,16 @@ impl OrthoProjBasis {
     where
         F: Fn(&str) -> Result<&'a [u8], String>,
     {
-        let gt = metadata
-            .get("general.type")
-            .and_then(GgufValue::as_str)
+        let general_type = metadata.get("general.type").and_then(GgufValue::as_str);
+        let general_arch = metadata
+            .get("general.architecture")
+            .and_then(GgufValue::as_str);
+        if general_arch == Some("controlvector")
+            && matches!(general_type, None | Some("controlvector"))
+        {
+            return Self::from_controlvector_parts(metadata, specs, get_bytes);
+        }
+        let gt = general_type
             .ok_or_else(|| "ortho_proj GGUF missing general.type".to_string())?;
         if gt != "ortho_proj" {
             return Err(format!("expected general.type=\"ortho_proj\", got \"{gt}\""));
@@ -1163,6 +1415,218 @@ impl OrthoProjBasis {
         })
     }
 
+    fn from_controlvector_parts<'a, F>(
+        metadata: &BTreeMap<String, GgufValue>,
+        specs: &[LoraTensorLoc],
+        get_bytes: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Result<&'a [u8], String>,
+    {
+        let mode_hint = metadata
+            .get("controlvector.mode_hint")
+            .and_then(GgufValue::as_str);
+        let decensor_method = metadata
+            .get("decensor.method")
+            .and_then(GgufValue::as_str);
+        let mode = match mode_hint {
+            Some("project") => OrthoProjMode::FullSpace,
+            Some("project-pos") => OrthoProjMode::HalfSpace,
+            Some(other) => {
+                return Err(format!(
+                    "controlvector GGUF unsupported mode_hint '{other}' (expected 'project' or 'project-pos'; additive vectors rejected)"
+                ));
+            }
+            None => {
+                if decensor_method.is_some() {
+                    OrthoProjMode::FullSpace
+                } else {
+                    return Err(
+                        "controlvector GGUF missing controlvector.mode_hint and decensor.method (additive vectors rejected)"
+                            .to_string(),
+                    );
+                }
+            }
+        };
+
+        let architecture = metadata
+            .get("decensor.model_arch")
+            .and_then(GgufValue::as_str)
+            .or_else(|| {
+                metadata
+                    .get("controlvector.model_hint")
+                    .and_then(GgufValue::as_str)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("controlvector")
+            .to_string();
+
+        let harmless_pcs_stripped = if decensor_method
+            .is_some_and(|m| m.to_ascii_lowercase().contains("pc32"))
+        {
+            MAX_HARMLESS_PCS as u32
+        } else {
+            0u32
+        };
+
+        if specs.is_empty() {
+            return Err("controlvector GGUF contains no tensors".to_string());
+        }
+
+        let mut dir_specs: BTreeMap<usize, &LoraTensorLoc> = BTreeMap::new();
+        for t in specs {
+            if t.ggml_type != GgmlType::F32 {
+                return Err(format!(
+                    "controlvector tensor '{}' has unsupported ggml_type {:?} (expected F32)",
+                    t.name, t.ggml_type
+                ));
+            }
+            let Some(il) = parse_controlvector_direction_name(&t.name) else {
+                return Err(format!(
+                    "unexpected controlvector tensor '{}' (expected direction.<il> with il >= 1)",
+                    t.name
+                ));
+            };
+            if il == 0 {
+                return Err(
+                    "controlvector tensor 'direction.0' has invalid layer_idx=0 (expected >= 1)"
+                        .to_string(),
+                );
+            }
+            if dir_specs.insert(il, t).is_some() {
+                return Err(format!("duplicate controlvector tensor 'direction.{il}'"));
+            }
+        }
+
+        let hidden_dim = match metadata.get("decensor.n_embd").and_then(GgufValue::as_u64) {
+            Some(v) => usize::try_from(v)
+                .map_err(|_| "controlvector decensor.n_embd overflow".to_string())?,
+            None => {
+                let first = dir_specs
+                    .values()
+                    .next()
+                    .ok_or_else(|| "controlvector GGUF contains no direction tensors".to_string())?;
+                let first_d = *first
+                    .dims
+                    .first()
+                    .ok_or_else(|| format!("controlvector tensor '{}' has empty dims", first.name))?;
+                usize::try_from(first_d)
+                    .map_err(|_| "controlvector hidden_dim overflow".to_string())?
+            }
+        };
+        if hidden_dim == 0 {
+            return Err("controlvector hidden_dim must be > 0".to_string());
+        }
+
+        let mut layers = BTreeMap::new();
+        let mut observed_max_rank = 0usize;
+        for (il, td) in dir_specs {
+            let (d_dim, raw_rank) = match td.dims.as_slice() {
+                [d] => (
+                    usize::try_from(*d).map_err(|_| "direction dim overflow".to_string())?,
+                    1usize,
+                ),
+                [d, r] => (
+                    usize::try_from(*d).map_err(|_| "direction dim overflow".to_string())?,
+                    usize::try_from(*r).map_err(|_| "direction rank overflow".to_string())?,
+                ),
+                other => {
+                    return Err(format!(
+                        "direction.{il} invalid dims {other:?} (expected [hidden_dim] or [hidden_dim, rank])"
+                    ));
+                }
+            };
+            if d_dim != hidden_dim {
+                return Err(format!(
+                    "direction.{il} hidden_dim={d_dim} != expected {hidden_dim}"
+                ));
+            }
+            if raw_rank == 0 || raw_rank > MAX_ORTHO_PROJ_RANK {
+                return Err(format!(
+                    "direction.{il} rank={raw_rank} out of 1..={MAX_ORTHO_PROJ_RANK}"
+                ));
+            }
+            let raw_bytes = get_bytes(&td.name)?;
+            let expected_elems = raw_rank
+                .checked_mul(hidden_dim)
+                .ok_or_else(|| "controlvector elem overflow".to_string())?;
+            let decoded = decode_f32_le(raw_bytes, expected_elems, &td.name)?;
+            for &v in &decoded {
+                if !v.is_finite() {
+                    return Err(format!("direction.{il} contains non-finite value"));
+                }
+            }
+
+            let mut ortho_rows: Vec<Vec<f64>> = Vec::with_capacity(raw_rank);
+            for r in 0..raw_rank {
+                let src = &decoded[r * hidden_dim..(r + 1) * hidden_dim];
+                let mut row: Vec<f64> = src.iter().map(|&x| x as f64).collect();
+                let raw_nrm2 = dot_f64(&row, &row);
+                if !raw_nrm2.is_finite() || raw_nrm2 <= CONTROLVECTOR_ZERO_NORM2 {
+                    continue;
+                }
+                for _pass in 0..2 {
+                    for prev in &ortho_rows {
+                        let p = dot_f64(&row, prev);
+                        for c in 0..hidden_dim {
+                            row[c] -= p * prev[c];
+                        }
+                    }
+                }
+                let nrm2 = dot_f64(&row, &row);
+                if !nrm2.is_finite() || nrm2 <= CONTROLVECTOR_ZERO_NORM2 {
+                    continue;
+                }
+                let inv_nrm = 1.0 / nrm2.sqrt();
+                for x in &mut row {
+                    *x *= inv_nrm;
+                }
+                ortho_rows.push(row);
+            }
+
+            if ortho_rows.is_empty() {
+                continue;
+            }
+            let rank = ortho_rows.len();
+            let mut basis = Vec::with_capacity(rank * hidden_dim);
+            for row in &ortho_rows {
+                for &x in row {
+                    basis.push(x as f32);
+                }
+            }
+            let lb = OrthoProjLayerBasis {
+                layer_idx: il,
+                rank,
+                basis,
+                thresholds: vec![0.0f32; rank],
+            };
+            let (max_basis_err, _) = verify_layer_orthogonality_f64(hidden_dim, &lb, &[])?;
+            if max_basis_err > ORTHO_PROJ_ORTHO_TOL {
+                return Err(format!(
+                    "direction.{il} failed orthonormality check: {max_basis_err:.3e} > {ORTHO_PROJ_ORTHO_TOL:.1e}"
+                ));
+            }
+            observed_max_rank = observed_max_rank.max(rank);
+            layers.insert(il, lb);
+        }
+
+        if layers.is_empty() {
+            return Err("controlvector GGUF contains no non-zero active direction layers".to_string());
+        }
+        let hash_u64 = compute_proj_hash_u64(&architecture, hidden_dim, mode, &layers);
+        Ok(Self {
+            version: ORTHO_PROJ_VERSION,
+            architecture,
+            hidden_dim,
+            max_rank: observed_max_rank,
+            mode,
+            default_strength: 1.0,
+            harmless_pcs_stripped,
+            layers,
+            hash_u64,
+        })
+    }
+
     #[inline]
     pub fn proj_hash_u64(&self) -> u64 {
         self.hash_u64
@@ -1197,6 +1661,14 @@ impl OrthoProjBasis {
 
 fn parse_layer_tensor_name(name: &str, suffix: &str) -> Option<usize> {
     let rest = name.strip_prefix("blk.")?.strip_suffix(suffix)?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<usize>().ok()
+}
+
+fn parse_controlvector_direction_name(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("direction.")?;
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

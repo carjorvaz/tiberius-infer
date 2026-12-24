@@ -23,7 +23,10 @@ use ti_dsv41::dspark::{repack_bf16_to_f16_into, PrunedDraftVocab};
 use ti_dsv41::moe::{
     choose_dax_down_stripe_count, choose_stage1_schedule, dax_down_stripe_range, Stage1Schedule,
 };
-use ti_dsv41::vcache::effective_r4_pin_cap_bytes;
+use ti_dsv41::vcache::{
+    effective_r4_pin_cap_bytes, effective_vcache_step_policy, effective_vcache_warmup_max_swaps,
+    should_protect_warm_decode_from_prefill_scan, vcache_policy_touch_scan,
+};
 use ti_dsv41::quants::{
     dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
     dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar,
@@ -43,9 +46,10 @@ use ti_format::gguf::GgmlType;
 use ti_format::json::parse_json;
 use ti_format::lora::{adapter_cache_key, validate_lora_scale, LoraAdapter};
 use ti_format::ortho_proj::{
-    apply_ortho_proj_layer_f32, apply_ortho_proj_layer_f64, build_ortho_proj_basis_f64,
-    composite_adapter_cache_key, serialize_ortho_proj_gguf, validate_proj_strength, OrthoProjBasis,
-    OrthoProjBuildConfig, OrthoProjMode,
+    apply_ortho_proj_layer_f32, apply_ortho_proj_layer_f64, build_multi_mode_ortho_proj_basis_f64,
+    build_ortho_proj_basis_f64, composite_adapter_cache_key, select_interior_positions,
+    select_middle_band_layers, serialize_ortho_proj_gguf, validate_proj_strength, OrthoProjBasis,
+    OrthoProjBuildConfig, OrthoProjMode, DEFAULT_MAX_ACTIVE_LAYERS,
 };
 use ti_kv::{KvDtype, PagedKvPool, RadixPrefixTree, KV_BLOCK_SIZE};
 use ti_format::safetensors::{
@@ -3526,6 +3530,7 @@ pub fn run_miri_lora_and_radix(seed: u64) -> Result<(u64, u64), SimFailure> {
         mode: OrthoProjMode::HalfSpace,
         default_strength: 1.0,
         threshold_quantile: Some(0.95),
+        center_harmless: true,
     };
     let op_basis = build_ortho_proj_basis_f64("deepseek41", d_op, &hm_op, &bm_op, None, &op_cfg)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 96, "miri build_ortho_proj", e))?;
@@ -3562,6 +3567,42 @@ pub fn run_miri_lora_and_radix(seed: u64) -> Result<(u64, u64), SimFailure> {
     let ds_parsed = parse_json(br#"{"decensor_strength":1.5}"#, false)
         .ok()
         .and_then(|v| parse_decensor_strength(&v).ok());
+    let mut mm_m = BTreeMap::new();
+    let mut mm_s = BTreeMap::new();
+    mm_m.insert(
+        8usize,
+        vec![
+            (
+                vec![vec![1.0f32, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+                vec![vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            ),
+            (
+                vec![vec![1.0f32, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+                vec![vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            ),
+        ],
+    );
+    mm_s.insert(
+        8usize,
+        vec![
+            vec![2.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![3.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+    );
+    let mm_unc_cfg = OrthoProjBuildConfig {
+        max_rank: 2,
+        strip_harmless_pcs: 1,
+        mode: OrthoProjMode::FullSpace,
+        default_strength: 1.0,
+        threshold_quantile: None,
+        center_harmless: false,
+    };
+    let mm_unc = build_multi_mode_ortho_proj_basis_f64("deepseek41", 8, &mm_m, &mm_s, &mm_unc_cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 101, "miri multi_mode_unc", e))?;
+    let a81_band_ok = select_middle_band_layers(40, DEFAULT_MAX_ACTIVE_LAYERS).len() == 22
+        && select_middle_band_layers(48, DEFAULT_MAX_ACTIVE_LAYERS).len() == 22
+        && select_interior_positions(64, 16).len() == 16
+        && mm_unc.layer(8).is_some_and(|l| l.rank == 2);
     check_invariant(
         SUITE,
         scenario,
@@ -3577,6 +3618,7 @@ pub fn run_miri_lora_and_radix(seed: u64) -> Result<(u64, u64), SimFailure> {
             && validate_proj_strength(2.5).is_err()
             && ra_combo.as_ref().is_ok_and(|(_, a)| a.adapter_key == ck_combo && a.lora_scale == 1.0 && a.proj_scale == 1.0)
             && ds_parsed == Some(Some(1.5))
+            && a81_band_ok
             && op_x32.iter().all(|v| v.is_finite())
             && op_x64.iter().all(|v| v.is_finite()),
         "Miri ortho_proj build/GGUF/apply, composite_adapter_cache_key, parse_decensor_strength, and resolve_adapter_request are UB-free",
@@ -4681,9 +4723,31 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
         };
     repack_bf16_to_f16_into(&[], &mut a7_f16_out);
     let a7_bf16_ok = a7_bf16_exact && a7_f16_out.is_empty();
-    let a8_hyst_cfg = Dsv41RuntimeConfig::parse_from(|k| {
-        (k == "TI_DSV41_VCACHE_HYSTERESIS").then(|| "1.50".to_string())
+    let a8_hyst_cfg = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_VCACHE_HYSTERESIS" => Some("1.50".to_string()),
+        "TI_DSV41_VCACHE_WARMUP_STEPS" => Some("64".to_string()),
+        _ => None,
     });
+    let mut a81_pol = VcachePolicy::new(
+        &[8_600_000usize; 2],
+        8,
+        8 * 8_600_000,
+        None,
+        VcachePolicyConfig::default(),
+    );
+    let a81_tick0 = a81_pol.tick();
+    let a81_swaps0 = a81_pol.swaps;
+    let a81_touched = vcache_policy_touch_scan(&mut a81_pol, 0, &[0, 5, 7]);
+    let a81_wu_ok = effective_vcache_warmup_max_swaps(2, 64) == 4
+        && effective_vcache_warmup_max_swaps(0, 64) == 0
+        && effective_vcache_step_policy(10, 64, 1.50, 2) == (1.15, 4)
+        && effective_vcache_step_policy(64, 64, 1.50, 2) == (1.50, 2)
+        && !should_protect_warm_decode_from_prefill_scan(63, 64)
+        && should_protect_warm_decode_from_prefill_scan(64, 64)
+        && a81_touched == 3
+        && a81_pol.tick() == a81_tick0
+        && a81_pol.swaps == a81_swaps0
+        && a81_pol.verify_invariants().is_ok();
     let a8_q8_dax_mib = estimate_dspark_r4_reserve_mib_from_shapes(
         3,
         384,
@@ -4709,7 +4773,8 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
         && a8_q8_dax_mib == 576
         && a8_hyst_cfg
             .as_ref()
-            .is_ok_and(|c| (c.vcache_hysteresis - 1.5).abs() < 1e-6);
+            .is_ok_and(|c| (c.vcache_hysteresis - 1.5).abs() < 1e-6 && c.vcache_warmup_steps == 64)
+        && a81_wu_ok;
     let a7_ok = effective_arena_excl(true, true)
         && a7_eng_cfg.as_ref().is_ok_and(|c| {
             c.engram_gguf.as_deref() == Some(std::path::Path::new("/optane-pool/engram-q8.gguf"))
