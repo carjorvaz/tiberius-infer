@@ -46,7 +46,7 @@ use crate::forward_cpu::{
     RawWeightMatrix,
 };
 use crate::mtp::{AdaptiveMtpConfig, NemoChonkAdaptiveMtpGate};
-use crate::ptx::{NcCompactLogitsWire, NemoChonkPtx, NC_LOGITS_TOPK_MAX};
+use crate::ptx::{NcCompactLogitsWire, NemoChonkPtx, NC_HIST1024_MAX_CANDS, NC_LOGITS_TOPK_MAX};
 use crate::repack_r4::{NemochonkCpuArena, OptaneDaxDirectStore};
 use crate::state::{NemoChonkState, StateCheckpoint};
 use crate::thermal::{parse_thermal_poll_interval_ms, OptaneThermalPoller};
@@ -1085,68 +1085,184 @@ fn should_checkpoint_prefix_len(prev_len: usize, cur_len: usize) -> bool {
     false
 }
 
-fn build_compact_readout_params(row_sampling: &[&SamplingParams]) -> Option<(Vec<f32>, usize)> {
-    if row_sampling.is_empty() {
-        return None;
-    }
-    if row_sampling
-        .iter()
-        .all(|sp| sp.has_penalties() || sp.top_k > NC_LOGITS_TOPK_MAX)
-    {
-        return None;
-    }
-    let mut inv_temps = Vec::with_capacity(row_sampling.len());
-    let mut max_k = 1usize;
-    for sp in row_sampling {
-        if sp.has_penalties()
-            || sp.top_k > NC_LOGITS_TOPK_MAX
-            || sp.temperature <= 0.0
-            || sp.top_k == 1
-        {
-            inv_temps.push(0.0f32);
-        } else {
-            inv_temps.push(1.0f32 / sp.temperature.max(1e-5));
-            let req_k = if sp.top_k == 0 {
-                NC_LOGITS_TOPK_MAX
-            } else {
-                sp.top_k.min(NC_LOGITS_TOPK_MAX)
-            };
-            if req_k > max_k {
-                max_k = req_k;
-            }
-        }
-    }
-    Some((inv_temps, max_k))
+enum NcReadoutPlan {
+    Full,
+    CompactTopK64 {
+        inv_temps: Vec<f32>,
+        top_k: usize,
+    },
+    Hist1024 {
+        inv_temps: Vec<f32>,
+        top_ps: Vec<f32>,
+        top_ks: Vec<u32>,
+    },
 }
 
-fn finalize_compact_logit_rows(
-    wires: &[NcCompactLogitsWire],
+impl NcReadoutPlan {
+    fn for_sampling(row_sampling: &[&SamplingParams], hist1024_enabled: bool) -> Self {
+        if row_sampling.is_empty() {
+            return Self::Full;
+        }
+        let wants_hist1024 = hist1024_enabled
+            && row_sampling.iter().any(|sp| {
+                !sp.has_penalties()
+                    && sp.temperature > 0.0
+                    && ((sp.top_k == 0 && sp.top_p < 1.0)
+                        || (sp.top_k > NC_LOGITS_TOPK_MAX && sp.top_k <= NC_HIST1024_MAX_CANDS))
+            });
+        if wants_hist1024 {
+            let mut inv_temps = Vec::with_capacity(row_sampling.len());
+            let mut top_ps = Vec::with_capacity(row_sampling.len());
+            let mut top_ks = Vec::with_capacity(row_sampling.len());
+            for sp in row_sampling {
+                if sp.has_penalties() || sp.temperature <= 0.0 || sp.top_k == 1 {
+                    inv_temps.push(0.0f32);
+                    top_ps.push(1.0f32);
+                    top_ks.push(1u32);
+                } else {
+                    inv_temps.push(1.0f32 / sp.temperature.max(1e-5));
+                    top_ps.push(sp.top_p.clamp(1e-6, 1.0));
+                    top_ks.push(sp.top_k.min(u32::MAX as usize) as u32);
+                }
+            }
+            return Self::Hist1024 {
+                inv_temps,
+                top_ps,
+                top_ks,
+            };
+        }
+        if row_sampling
+            .iter()
+            .all(|sp| sp.has_penalties() || sp.top_k > NC_LOGITS_TOPK_MAX)
+        {
+            return Self::Full;
+        }
+        let mut inv_temps = Vec::with_capacity(row_sampling.len());
+        let mut max_k = 1usize;
+        for sp in row_sampling {
+            if sp.has_penalties()
+                || sp.top_k > NC_LOGITS_TOPK_MAX
+                || sp.temperature <= 0.0
+                || sp.top_k == 1
+            {
+                inv_temps.push(0.0f32);
+            } else {
+                inv_temps.push(1.0f32 / sp.temperature.max(1e-5));
+                let req_k = if sp.top_k == 0 {
+                    NC_LOGITS_TOPK_MAX
+                } else {
+                    sp.top_k.min(NC_LOGITS_TOPK_MAX)
+                };
+                if req_k > max_k {
+                    max_k = req_k;
+                }
+            }
+        }
+        Self::CompactTopK64 {
+            inv_temps,
+            top_k: max_k,
+        }
+    }
+
+    #[inline]
+    fn as_readout(&self) -> GpuLogitReadout<'_> {
+        match self {
+            Self::Full => GpuLogitReadout::Full,
+            Self::CompactTopK64 { inv_temps, top_k } => GpuLogitReadout::CompactWithZ {
+                inv_temps,
+                top_k: *top_k,
+            },
+            Self::Hist1024 {
+                inv_temps,
+                top_ps,
+                top_ks,
+            } => GpuLogitReadout::Hist1024 {
+                inv_temps,
+                top_ps,
+                top_ks,
+            },
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_planned_logit_rows(
+    plan: &NcReadoutPlan,
+    compact_wires: &[NcCompactLogitsWire],
+    full_logits: &[f32],
     row_sampling: &[&SamplingParams],
     sc: &mut GpuScratch,
     vocab: usize,
     stream: &CudaStream,
 ) -> Result<Vec<LogitRow>, String> {
-    if wires.len() != row_sampling.len() {
-        return Err(format!(
-            "finalize_compact_logit_rows wires len {} != row_sampling len {}",
-            wires.len(),
-            row_sampling.len()
-        ));
-    }
-    let mut out = Vec::with_capacity(wires.len());
-    for (local_idx, (wire, &sp)) in wires.iter().zip(row_sampling.iter()).enumerate() {
-        let (pairs, sum_exp_all) = wire.to_pairs_and_z(vocab);
-        if !sp.has_penalties()
-            && sp.top_k <= NC_LOGITS_TOPK_MAX
-            && compact_row_covers_top_p(&pairs, sp, sum_exp_all)
-        {
-            out.push(LogitRow::CompactWithZ { pairs, sum_exp_all });
-        } else {
-            let full = sc.download_single_logit_row(local_idx, vocab, stream)?;
-            out.push(LogitRow::Full(full));
+    match plan {
+        NcReadoutPlan::Full => {
+            let n_rows = if vocab > 0 {
+                full_logits.len() / vocab
+            } else {
+                0
+            };
+            let mut out = Vec::with_capacity(n_rows);
+            for i in 0..n_rows {
+                out.push(LogitRow::Full(
+                    full_logits[i * vocab..(i + 1) * vocab].to_vec(),
+                ));
+            }
+            Ok(out)
+        }
+        NcReadoutPlan::CompactTopK64 { .. } => {
+            if compact_wires.len() != row_sampling.len() {
+                return Err(format!(
+                    "finalize_planned_logit_rows wires len {} != row_sampling len {}",
+                    compact_wires.len(),
+                    row_sampling.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(compact_wires.len());
+            for (local_idx, (wire, &sp)) in compact_wires.iter().zip(row_sampling.iter()).enumerate() {
+                let (pairs, sum_exp_all) = wire.to_pairs_and_z(vocab);
+                if !sp.has_penalties()
+                    && sp.top_k <= NC_LOGITS_TOPK_MAX
+                    && compact_row_covers_top_p(&pairs, sp, sum_exp_all)
+                {
+                    out.push(LogitRow::CompactWithZ { pairs, sum_exp_all });
+                } else {
+                    let full = sc.download_single_logit_row(local_idx, vocab, stream)?;
+                    out.push(LogitRow::Full(full));
+                }
+            }
+            Ok(out)
+        }
+        NcReadoutPlan::Hist1024 { .. } => {
+            let n_rows = row_sampling.len();
+            if n_rows > sc.h_hist_out.len() {
+                return Err(format!(
+                    "finalize_planned_logit_rows hist1024 rows {n_rows} > cap {}",
+                    sc.h_hist_out.len()
+                ));
+            }
+            let mut unpacked = Vec::with_capacity(n_rows);
+            for i in 0..n_rows {
+                unpacked.push(sc.h_hist_out[i].to_pairs_and_z(vocab));
+            }
+            let mut out = Vec::with_capacity(n_rows);
+            for (local_idx, (item, &sp)) in unpacked.into_iter().zip(row_sampling.iter()).enumerate() {
+                match item {
+                    Some((pairs, sum_exp_all))
+                        if !sp.has_penalties()
+                            && compact_row_covers_top_p(&pairs, sp, sum_exp_all) =>
+                    {
+                        out.push(LogitRow::CompactWithZ { pairs, sum_exp_all });
+                    }
+                    _ => {
+                        let full = sc.download_single_logit_row(local_idx, vocab, stream)?;
+                        out.push(LogitRow::Full(full));
+                    }
+                }
+            }
+            Ok(out)
         }
     }
-    Ok(out)
 }
 
 impl NemoChonkRuntime {
@@ -1821,6 +1937,10 @@ impl NemoChonkRuntime {
     #[inline]
     pub fn is_gpu_active(&self) -> bool {
         matches!(self.backend, RuntimeBackend::Gpu(_))
+    }
+
+    pub fn hist1024_sampling(&self) -> bool {
+        self.rt_cfg.hist1024_sampling
     }
 
     pub fn set_record_profile_path(&mut self, path: Option<PathBuf>) {
@@ -4204,18 +4324,11 @@ impl NemoChonkRuntime {
                     } else {
                         false
                     };
-                    let compact_params = if !sub_sampling.is_empty() {
-                        build_compact_readout_params(&sub_sampling)
-                    } else {
-                        None
-                    };
-                    let readout = match compact_params.as_ref() {
-                        Some((inv_t, top_k)) => GpuLogitReadout::CompactWithZ {
-                            inv_temps: inv_t,
-                            top_k: *top_k,
-                        },
-                        None => GpuLogitReadout::Full,
-                    };
+                    let readout_plan = NcReadoutPlan::for_sampling(
+                        &sub_sampling,
+                        self.rt_cfg.hist1024_sampling,
+                    );
+                    let readout = readout_plan.as_readout();
                     let out = forward_batch_gpu_with_adapters_ext(
                         &g.ptx,
                         g.cublas.as_ref(),
@@ -4248,23 +4361,15 @@ impl NemoChonkRuntime {
                         false,
                         &g.stream,
                     )?;
-                    let rows = if compact_params.is_some() {
-                        finalize_compact_logit_rows(
-                            &out.compact_wires,
-                            &sub_sampling,
-                            &mut g.scratch,
-                            vocab,
-                            &g.stream,
-                        )?
-                    } else {
-                        let mut v = Vec::with_capacity(lr_map.len());
-                        for i in 0..lr_map.len() {
-                            v.push(LogitRow::Full(
-                                out.logits[i * vocab..(i + 1) * vocab].to_vec(),
-                            ));
-                        }
-                        v
-                    };
+                    let rows = finalize_planned_logit_rows(
+                        &readout_plan,
+                        &out.compact_wires,
+                        &out.logits,
+                        &sub_sampling,
+                        &mut g.scratch,
+                        vocab,
+                        &g.stream,
+                    )?;
                     (out, rows)
                 }
             };
@@ -4404,18 +4509,11 @@ impl NemoChonkRuntime {
             } else {
                 false
             };
-            let compact_params = if !sub_sampling.is_empty() {
-                build_compact_readout_params(&sub_sampling)
-            } else {
-                None
-            };
-            let readout = match compact_params.as_ref() {
-                Some((inv_t, top_k)) => GpuLogitReadout::CompactWithZ {
-                    inv_temps: inv_t,
-                    top_k: *top_k,
-                },
-                None => GpuLogitReadout::Full,
-            };
+            let readout_plan = NcReadoutPlan::for_sampling(
+                &sub_sampling,
+                self.rt_cfg.hist1024_sampling,
+            );
+            let readout = readout_plan.as_readout();
             let out = forward_batch_gpu_with_adapters_ext(
                 &g.ptx,
                 g.cublas.as_ref(),
@@ -4445,23 +4543,15 @@ impl NemoChonkRuntime {
                 false,
                 &g.stream,
             )?;
-            let rows = if compact_params.is_some() {
-                finalize_compact_logit_rows(
-                    &out.compact_wires,
-                    &sub_sampling,
-                    &mut g.scratch,
-                    vocab,
-                    &g.stream,
-                )?
-            } else {
-                let mut v = Vec::with_capacity(lr_map.len());
-                for i in 0..lr_map.len() {
-                    v.push(LogitRow::Full(
-                        out.logits[i * vocab..(i + 1) * vocab].to_vec(),
-                    ));
-                }
-                v
-            };
+            let rows = finalize_planned_logit_rows(
+                &readout_plan,
+                &out.compact_wires,
+                &out.logits,
+                &sub_sampling,
+                &mut g.scratch,
+                vocab,
+                &g.stream,
+            )?;
             (out, rows)
         };
         self.record_gpu_timings(&out.timings);
@@ -4692,15 +4782,13 @@ impl NemoChonkRuntime {
                         } else {
                             false
                         };
-                        let compact_params =
-                            row_sampling.and_then(build_compact_readout_params);
-                        let readout = match compact_params.as_ref() {
-                            Some((inv_t, top_k)) => GpuLogitReadout::CompactWithZ {
-                                inv_temps: inv_t,
-                                top_k: *top_k,
-                            },
-                            None => GpuLogitReadout::Full,
+                        let readout_plan = match row_sampling {
+                            Some(rs) => {
+                                NcReadoutPlan::for_sampling(rs, self.rt_cfg.hist1024_sampling)
+                            }
+                            None => NcReadoutPlan::Full,
                         };
+                        let readout = readout_plan.as_readout();
                         let out = forward_batch_gpu_with_adapters_ext(
                             &g.ptx,
                             g.cublas.as_ref(),
@@ -4733,15 +4821,17 @@ impl NemoChonkRuntime {
                             false,
                             &g.stream,
                         )?;
-                        let rows = match (compact_params.is_some(), row_sampling) {
-                            (true, Some(rs)) => finalize_compact_logit_rows(
+                        let rows = match row_sampling {
+                            Some(rs) => finalize_planned_logit_rows(
+                                &readout_plan,
                                 &out.compact_wires,
+                                &out.logits,
                                 rs,
                                 &mut g.scratch,
                                 vocab,
                                 &g.stream,
                             )?,
-                            _ => {
+                            None => {
                                 let mut v = Vec::with_capacity(logit_rows.len());
                                 for i in 0..logit_rows.len() {
                                     v.push(LogitRow::Full(
@@ -4888,14 +4978,11 @@ impl NemoChonkRuntime {
                 } else {
                     None
                 };
-                let compact_params = single_sp.and_then(|sp| build_compact_readout_params(&[sp]));
-                let readout = match compact_params.as_ref() {
-                    Some((inv_t, top_k)) => GpuLogitReadout::CompactWithZ {
-                        inv_temps: inv_t,
-                        top_k: *top_k,
-                    },
-                    None => GpuLogitReadout::Full,
+                let readout_plan = match single_sp {
+                    Some(sp) => NcReadoutPlan::for_sampling(&[sp], self.rt_cfg.hist1024_sampling),
+                    None => NcReadoutPlan::Full,
                 };
+                let readout = readout_plan.as_readout();
                 let hist_opt = tok_histories.get(idx).copied();
                 let tr = self.forward_token_with_trace_and_adapters_ext(
                     s0,
@@ -4909,13 +4996,15 @@ impl NemoChonkRuntime {
                     false,
                 )?;
                 let mut produced_row: Option<LogitRow> = if !matching_lrs.is_empty() {
-                    match (compact_params.is_some(), single_sp) {
-                        (true, Some(sp)) => {
+                    match single_sp {
+                        Some(sp) if !matches!(readout_plan, NcReadoutPlan::Full) => {
                             let RuntimeBackend::Gpu(g) = &mut self.backend else {
                                 return Err("M1 compact finalize GPU backend mismatch".to_string());
                             };
-                            let mut rows = finalize_compact_logit_rows(
+                            let mut rows = finalize_planned_logit_rows(
+                                &readout_plan,
                                 &tr.compact_wires,
+                                &tr.logits,
                                 &[sp],
                                 &mut g.scratch,
                                 vocab,

@@ -578,6 +578,10 @@ def metrics_delta(
             kind_lbl = labels.get("kind")
             if kind_lbl:
                 r4_events_delta[kind_lbl] = r4_events_delta.get(kind_lbl, 0) + int(d(k))
+        elif mname == "tiberius_infer_pf20_d2d_promotes_total":
+            out["pf20_d2d_promotes"] = out.get("pf20_d2d_promotes", 0) + int(d(k))
+        elif mname == "tiberius_infer_ddio_mailbox_layers_total":
+            out["ddio_mailbox_layers"] = out.get("ddio_mailbox_layers", 0) + int(d(k))
 
     if (hits + misses) == 0 and vcache_ratio_gauge is not None:
         out["vram_hit_pct"] = round(vcache_ratio_gauge * 100.0, 2)
@@ -1591,6 +1595,8 @@ def _self_test() -> int:
             'tiberius_infer_phase_us_total{engine="dsv41",phase="cpu_moe"}': 500_000.0,
             'tiberius_infer_phase_us_total{engine="dsv41",phase="engram"}': 100_000.0,
             'tiberius_infer_r4_events_total{engine="dsv41",kind="hit"}': 10.0,
+            'tiberius_infer_pf20_d2d_promotes_total{engine="dsv41"}': 5.0,
+            'tiberius_infer_ddio_mailbox_layers_total{engine="dsv41"}': 40.0,
         },
         {
             "ti_vram_expert_hits_total": 300.0,
@@ -1603,6 +1609,8 @@ def _self_test() -> int:
             'tiberius_infer_phase_us_total{engine="dsv41",phase="cpu_moe"}': 2_500_000.0,
             'tiberius_infer_phase_us_total{engine="dsv41",phase="engram"}': 600_000.0,
             'tiberius_infer_r4_events_total{engine="dsv41",kind="hit"}': 90.0,
+            'tiberius_infer_pf20_d2d_promotes_total{engine="dsv41"}': 21.0,
+            'tiberius_infer_ddio_mailbox_layers_total{engine="dsv41"}': 440.0,
         },
         elapsed_s=2.0,
     )
@@ -1611,6 +1619,7 @@ def _self_test() -> int:
     assert m["roofline_util_ratio"]["ddr4"] == 0.81 and m["ddr4_roofline_util_pct"] == 81.0, m
     assert m["phase_s"]["cpu_moe"] == 2.0 and m["phase_s"]["engram"] == 0.5, m
     assert m["r4_events"]["hit"] == 80, m
+    assert m["pf20_d2d_promotes"] == 16 and m["ddio_mailbox_layers"] == 400, m
 
     # NUMA maps parsing & eviction delta
     numa_txt_start = "\n".join(

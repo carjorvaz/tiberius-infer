@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::time::Duration;
 
 use ti_cuda::{CudaContext, CudaModule, CudaStream, DeviceOrthoProjLayer, OrthoProjPtx};
 use ti_dsv41::cpu_iq::repack_r4::{r4_n_groups, repack_q3_k_r4_range, BlockQ3KR4};
@@ -8,7 +9,8 @@ use ti_dsv41::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
 use ti_dsv41::ptx::{
     load_or_compile_dsv41_ptx, Dsv41ArgmaxProbScratchLayout, Dsv41ArgmaxProbWire,
     Dsv41CompactLogitsScratchLayout, Dsv41CompactLogitsWire, Dsv41CompactShortlistPtx,
-    Dsv41LoraPtx, DSV41_COMPACT_LOGITS_TOP_K,
+    Dsv41Hist1024ScratchLayout, Dsv41Hist1024Wire, Dsv41LoraPtx, DSV41_COMPACT_LOGITS_TOP_K,
+    DSV41_HIST1024_MAX_CANDS,
 };
 use ti_dsv41::quants::{
     bf16_to_f32, dequantize_row_iq1_m, dequantize_row_iq2_s, dequantize_row_iq2_xs,
@@ -22,7 +24,9 @@ use ti_dsv41::quants::{
 use ti_dsv41::runtime::{
     cpu_combine_and_hc_post_inplace, cpu_hc_post_inplace, div_ceil, parse_mem_available_mib,
     plan_gpu_row_slabs, plan_layer_major_prefill_spans, split_cpu_moe_waves, DevWeight,
-    Dsv41Runtime, Kernels, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
+    Dsv41HostMailbox, Dsv41Runtime, Kernels, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
+    DSV41_MAILBOX_OFF_CUR_F32, DSV41_MAILBOX_OFF_SEQ, DSV41_MAILBOX_OFF_TOPK_IDS,
+    DSV41_MAILBOX_OFF_TOPK_WEIGHTS, DSV41_MAILBOX_TIMEOUT_MS,
 };
 use ti_format::gguf::GgmlType;
 use ti_moe::isa::align256;
@@ -51,6 +55,8 @@ pub(super) fn run_standalone_kernel_self_tests() -> Result<(), String> {
     verify_compact_shortlist_kernels_on(&ctx, &stream, &kernels, &module)?;
     verify_layer_major_prefill_and_shortlist_on(&ctx, &stream, &kernels)?;
     verify_ortho_proj_kernels_on(&ctx, &stream)?;
+    test_wave_a10_ddio_mailbox(&ctx, &stream, &kernels)?;
+    test_wave_a10_hist1024(&ctx, &stream, &module)?;
     stream.synchronize()?;
     println!("[ti-dsv41-bench] standalone --kernel-self-test PASS");
     Ok(())
@@ -5434,6 +5440,316 @@ fn verify_ortho_proj_kernels_on(ctx: &CudaContext, stream: &CudaStream) -> Resul
 
     eprintln!(
         "[ortho-proj] k_ortho_proj_f32 self-test ({total_checks} row checks, half+full, n_streams={{1,3,4}}, rank={{1,4,8}}, aligned+unaligned, bit-exact no-op) max_err={worst_err:.2e} PASS"
+    );
+    Ok(())
+}
+
+fn test_wave_a10_ddio_mailbox(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    kernels: &Kernels,
+) -> Result<(), String> {
+    let mb_size = core::mem::size_of::<Dsv41HostMailbox>();
+    let mut mapped = ctx.alloc_mapped_pinned_bytes(mb_size + 64)?;
+    let addr = mapped.as_ptr() as usize;
+    let byte_off = if (addr & 63) == 0 { 0 } else { 64 - (addr & 63) };
+    mapped.as_mut_slice()[byte_off..byte_off + mb_size].fill(0);
+    let d_seq_counter = ctx.alloc_bytes(8)?;
+    d_seq_counter.memset_zero_async(0, 8, stream)?;
+
+    let n_exp = 384usize;
+    let top_k = 6usize;
+    let d = 5120usize;
+    let w_scale = 2.5f32;
+    let mut rng = 0xa10d_d100_1234_5678u64;
+    let mut next_f32 = || -> f32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (((rng >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0
+    };
+
+    let bias: Vec<f32> = (0..n_exp).map(|_| next_f32() * 0.2).collect();
+    let steer_bias: Vec<f32> = (0..n_exp).map(|_| next_f32() * 0.35).collect();
+    let d_bias = ctx.alloc_bytes(n_exp * 4)?;
+    let d_steer = ctx.alloc_bytes(n_exp * 4)?;
+    d_bias.upload_async(&bias, stream)?;
+    d_steer.upload_async(&steer_bias, stream)?;
+
+    let d_logits = ctx.alloc_bytes(8 * n_exp * 4)?;
+    let d_cur = ctx.alloc_bytes(8 * d * 4)?;
+    let d_scales = ctx.alloc_bytes(8 * 4)?;
+    let d_ids_ref = ctx.alloc_bytes(8 * top_k * 4)?;
+    let d_wts_ref = ctx.alloc_bytes(8 * top_k * 4)?;
+    let d_ids_ddio = ctx.alloc_bytes(8 * top_k * 4)?;
+    let d_wts_ddio = ctx.alloc_bytes(8 * top_k * 4)?;
+
+    let mut expected_seq = 0u64;
+    for &(nt, use_steer, logit_space) in &[
+        (1usize, false, false),
+        (4usize, true, false),
+        (8usize, true, true),
+    ] {
+        let logits: Vec<f32> = (0..nt * n_exp).map(|_| next_f32() * 2.5).collect();
+        let cur: Vec<f32> = (0..nt * d).map(|_| next_f32() * 1.5).collect();
+        let scales: Vec<f32> = (0..nt)
+            .map(|r| if use_steer && (r & 1) == 1 { 0.75f32 } else { 0.0f32 })
+            .collect();
+        d_logits.upload_async(&logits, stream)?;
+        d_cur.upload_async(&cur, stream)?;
+        d_scales.upload_async(&scales, stream)?;
+
+        let mut l_p = d_logits.as_device_ptr();
+        let mut b_p = d_bias.as_device_ptr();
+        let mut sb_p: u64 = if use_steer { d_steer.as_device_ptr() } else { 0 };
+        let mut rs_p: u64 = if use_steer { d_scales.as_device_ptr() } else { 0 };
+        let mut ref_i_p = d_ids_ref.as_device_ptr();
+        let mut ref_w_p = d_wts_ref.as_device_ptr();
+        let mut nt_i = nt as i32;
+        let mut ne_i = n_exp as i32;
+        let mut tk_i = top_k as i32;
+        let mut ws = w_scale;
+        let mut sl_i = i32::from(logit_space);
+        let (gx, bx) = if nt == 1 { (1u32, 32u32) } else { (div_ceil(nt, 4), 128u32) };
+        // SAFETY: Buffers and scalar args match k_moe_route_warp[_steer] ABI.
+        unsafe {
+            if use_steer {
+                kernels.moe_route_warp_steer.launch(
+                    (gx, 1, 1),
+                    (bx, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut l_p as *mut _ as *mut c_void,
+                        &mut b_p as *mut _ as *mut c_void,
+                        &mut sb_p as *mut _ as *mut c_void,
+                        &mut rs_p as *mut _ as *mut c_void,
+                        &mut ref_i_p as *mut _ as *mut c_void,
+                        &mut ref_w_p as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void,
+                        &mut ws as *mut _ as *mut c_void,
+                        &mut sl_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            } else {
+                kernels.moe_route_warp.launch(
+                    (gx, 1, 1),
+                    (bx, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut l_p as *mut _ as *mut c_void,
+                        &mut b_p as *mut _ as *mut c_void,
+                        &mut ref_i_p as *mut _ as *mut c_void,
+                        &mut ref_w_p as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void,
+                        &mut ws as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+        }
+        let mut ref_ids = vec![0u32; nt * top_k];
+        let mut ref_wts = vec![0.0f32; nt * top_k];
+        d_ids_ref.download_async(&mut ref_ids, stream)?;
+        d_wts_ref.download_async(&mut ref_wts, stream)?;
+        stream.synchronize()?;
+
+        let mut cur_p = d_cur.as_device_ptr();
+        let mut di_p = d_ids_ddio.as_device_ptr();
+        let mut dw_p = d_wts_ddio.as_device_ptr();
+        let mut mb_i_p = mapped.as_device_ptr() + (byte_off + DSV41_MAILBOX_OFF_TOPK_IDS) as u64;
+        let mut mb_w_p =
+            mapped.as_device_ptr() + (byte_off + DSV41_MAILBOX_OFF_TOPK_WEIGHTS) as u64;
+        let mut mb_c_p = mapped.as_device_ptr() + (byte_off + DSV41_MAILBOX_OFF_CUR_F32) as u64;
+        let mut sc_p = d_seq_counter.as_device_ptr();
+        let mut mb_s_p = mapped.as_device_ptr() + (byte_off + DSV41_MAILBOX_OFF_SEQ) as u64;
+        let mut cur_len_i = (nt * d) as i32;
+        let mut launch_ddio = |st: &CudaStream| -> Result<(), String> {
+            // SAFETY: Buffers match k_moe_route_warp_ddio ABI and mapped mailbox stays live until stream sync.
+            unsafe {
+                kernels.moe_route_warp_ddio.launch(
+                    (1, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    st,
+                    &mut [
+                        &mut l_p as *mut _ as *mut c_void,
+                        &mut b_p as *mut _ as *mut c_void,
+                        &mut sb_p as *mut _ as *mut c_void,
+                        &mut rs_p as *mut _ as *mut c_void,
+                        &mut cur_p as *mut _ as *mut c_void,
+                        &mut di_p as *mut _ as *mut c_void,
+                        &mut dw_p as *mut _ as *mut c_void,
+                        &mut mb_i_p as *mut _ as *mut c_void,
+                        &mut mb_w_p as *mut _ as *mut c_void,
+                        &mut mb_c_p as *mut _ as *mut c_void,
+                        &mut sc_p as *mut _ as *mut c_void,
+                        &mut mb_s_p as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void,
+                        &mut cur_len_i as *mut _ as *mut c_void,
+                        &mut ws as *mut _ as *mut c_void,
+                        &mut sl_i as *mut _ as *mut c_void,
+                    ],
+                )
+            }
+        };
+        launch_ddio(stream)?;
+        expected_seq += 1;
+        // SAFETY: byte_off aligns mapped buffer to 64 B and holds an initialized Dsv41HostMailbox.
+        let mb = unsafe { &*(mapped.as_ptr().add(byte_off) as *const Dsv41HostMailbox) };
+        mb.wait_for_seq(expected_seq, Duration::from_millis(DSV41_MAILBOX_TIMEOUT_MS))?;
+        assert_eq!(mb.current_seq(), expected_seq);
+        assert_eq!(&mb.topk_ids[..nt * top_k], &ref_ids[..]);
+        for i in 0..nt * top_k {
+            assert_eq!(mb.topk_weights[i].to_bits(), ref_wts[i].to_bits());
+        }
+        for i in 0..nt * d {
+            assert_eq!(mb.cur_f32[i].to_bits(), cur[i].to_bits());
+        }
+        stream.synchronize()?;
+
+        if nt == 1 {
+            let graph = stream.capture_graph(|st| launch_ddio(st))?;
+            for _ in 0..3 {
+                graph.launch(stream)?;
+                expected_seq += 1;
+                mb.wait_for_seq(expected_seq, Duration::from_millis(DSV41_MAILBOX_TIMEOUT_MS))?;
+                assert_eq!(mb.current_seq(), expected_seq);
+                assert_eq!(&mb.topk_ids[..top_k], &ref_ids[..]);
+                assert_eq!(mb.cur_f32[d - 1].to_bits(), cur[d - 1].to_bits());
+            }
+            stream.synchronize()?;
+        }
+    }
+
+    eprintln!(
+        "[wave-a10] k_moe_route_warp_ddio self-test (nt={{1,4,8}}, steer+graph replay x3, seq={expected_seq}, bit-exact) PASS"
+    );
+    Ok(())
+}
+
+fn test_wave_a10_hist1024(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    module: &CudaModule,
+) -> Result<(), String> {
+    let ptx = Dsv41CompactShortlistPtx::from_module(module)?;
+    let vocab = 8192usize;
+    let m = 4usize;
+    let mut logits = vec![-25.0f32; m * vocab];
+    let mut rng = 0xa10b_1570_cafe_babeu64;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for pos in 0..vocab {
+        let u = ((next_u64() >> 40) as f32) / ((1u64 << 24) as f32);
+        logits[pos] = -12.0 + 4.0 * u;
+        logits[vocab + pos] = -8.0 + 3.0 * u;
+        logits[2 * vocab + pos] = -10.0 + 6.0 * u;
+        logits[3 * vocab + pos] = if pos < 4096 { 2.0f32 } else { -30.0f32 };
+    }
+    for k in 0..24 {
+        logits[k * 137] = 6.0 - (k as f32) * 0.18;
+    }
+    logits[vocab + 4242] = 9.25f32;
+    for k in 0..160 {
+        logits[2 * vocab + k * 41] = 8.0 - (k as f32) * 0.035;
+    }
+
+    let inv_temps = [1.0f32 / 0.7f32, 0.0f32, 1.0f32 / 0.8f32, 1.0f32];
+    let top_ps = [0.90f32, 1.0f32, 1.0f32, 0.95f32];
+    let top_ks = [0u32, 1u32, 128u32, 0u32];
+
+    let layout = Dsv41Hist1024ScratchLayout::for_batch(m);
+    let d_logits = ctx.alloc_bytes(m * vocab * 4)?;
+    let d_inv = ctx.alloc_bytes(m * 4)?;
+    let d_tp = ctx.alloc_bytes(m * 4)?;
+    let d_tk = ctx.alloc_bytes(m * 4)?;
+    let d_scratch = ctx.alloc_bytes(layout.total_bytes)?;
+    let d_out = ctx.alloc_bytes(m * core::mem::size_of::<Dsv41Hist1024Wire>())?;
+    d_logits.upload_async(&logits, stream)?;
+    d_inv.upload_async(&inv_temps, stream)?;
+    d_tp.upload_async(&top_ps, stream)?;
+    d_tk.upload_async(&top_ks, stream)?;
+
+    ptx.logits_hist1024(
+        d_logits.as_device_ptr(),
+        d_inv.as_device_ptr(),
+        d_tp.as_device_ptr(),
+        d_tk.as_device_ptr(),
+        0.0,
+        1.0,
+        0,
+        d_scratch.as_device_ptr(),
+        layout,
+        d_out.as_device_ptr(),
+        m,
+        vocab,
+        stream,
+    )?;
+    let mut out = vec![Dsv41Hist1024Wire::default(); m];
+    d_out.download_async(&mut out, stream)?;
+    stream.synchronize()?;
+
+    let (mut p0, z0) = out[0]
+        .to_pairs_and_z(vocab)
+        .ok_or("hist1024 row 0 unexpectedly overflowed")?;
+    p0.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let max0 = logits[..vocab]
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let ref_z0: f64 = logits[..vocab]
+        .iter()
+        .map(|&v| (((v as f64) - (max0 as f64)) * (inv_temps[0] as f64)).exp())
+        .sum();
+    assert!(((z0 - ref_z0).abs() / ref_z0.max(1e-12)) <= 1e-6);
+    let kept0: f64 = p0
+        .iter()
+        .map(|&(_, v)| (((v as f64) - (max0 as f64)) * (inv_temps[0] as f64)).exp())
+        .sum();
+    assert!(kept0 >= (0.9001f64) * ref_z0);
+    assert_eq!(p0[0].0, 0);
+
+    let (p1, _) = out[1]
+        .to_pairs_and_z(vocab)
+        .ok_or("hist1024 row 1 greedy failed")?;
+    assert_eq!(p1.len(), 1);
+    assert_eq!(p1[0].0, 4242);
+    assert_eq!(p1[0].1.to_bits(), 9.25f32.to_bits());
+
+    let (mut p2, _) = out[2]
+        .to_pairs_and_z(vocab)
+        .ok_or("hist1024 row 2 top_k=128 unexpectedly overflowed")?;
+    assert!(p2.len() >= 128 && p2.len() <= DSV41_HIST1024_MAX_CANDS);
+    p2.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut ref2: Vec<(usize, f32)> = logits[2 * vocab..3 * vocab]
+        .iter()
+        .copied()
+        .enumerate()
+        .collect();
+    ref2.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for k in 0..128 {
+        assert_eq!(p2[k].0, ref2[k].0);
+        assert_eq!(p2[k].1.to_bits(), ref2[k].1.to_bits());
+    }
+
+    assert!(out[3].is_overflow());
+    assert!(out[3].to_pairs_and_z(vocab).is_none());
+
+    eprintln!(
+        "[wave-a10] k_dsv41_logits_hist1024_s1/s2 self-test (peaked top_p=0.90 cnt={}, greedy, top_k=128 cnt={}, overflow=4096) PASS",
+        p0.len(),
+        p2.len(),
     );
     Ok(())
 }

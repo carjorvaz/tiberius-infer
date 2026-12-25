@@ -541,6 +541,9 @@ pub struct Dsv41RuntimeConfig {
     pub hugetlb_1g: bool,
     pub router_steer_path: Option<PathBuf>,
     pub router_steer_strength: f32,
+    pub pf20_d2d: bool,
+    pub ddio_mailbox: bool,
+    pub hist1024_sampling: bool,
 }
 
 impl Default for Dsv41RuntimeConfig {
@@ -637,6 +640,9 @@ impl Default for Dsv41RuntimeConfig {
             hugetlb_1g: false,
             router_steer_path: None,
             router_steer_strength: ROUTER_STEER_DEFAULT_STRENGTH,
+            pf20_d2d: false,
+            ddio_mailbox: false,
+            hist1024_sampling: false,
         }
     }
 }
@@ -1031,6 +1037,15 @@ impl Dsv41RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_DSV41_ROUTER_STEER_STRENGTH") {
             cfg.router_steer_strength = parse_env_f32("TI_DSV41_ROUTER_STEER_STRENGTH", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_PF20_D2D") {
+            cfg.pf20_d2d = parse_env_bool("TI_DSV41_PF20_D2D", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DDIO_MAILBOX") {
+            cfg.ddio_mailbox = parse_env_bool("TI_DSV41_DDIO_MAILBOX", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_HIST1024") {
+            cfg.hist1024_sampling = parse_env_bool("TI_DSV41_HIST1024", &v)?;
         }
 
         cfg.validate()?;

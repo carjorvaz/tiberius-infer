@@ -26,7 +26,7 @@ use crate::profile::load_expert_profile;
 use crate::ptx::{
     load_or_compile_dsv41_ptx, Dsv41ArgmaxProbScratchLayout, Dsv41ArgmaxProbWire,
     Dsv41CompactLogitsScratchLayout, Dsv41CompactLogitsWire, Dsv41CompactShortlistPtx,
-    Dsv41LoraPtx,
+    Dsv41Hist1024ScratchLayout, Dsv41Hist1024Wire, Dsv41LoraPtx,
 };
 use crate::quants::{dequantize_row_bf16, dequantize_row_f16};
 use crate::tables::{
@@ -38,8 +38,9 @@ use super::telemetry::{Dsv41PhaseTelemetry, GpuBreakdown, RuntimeStats};
 use super::{
     align256, effective_dsv41_thermal_pace_us, pin_mut_slice, upload_lora_pairs_into_layers,
     DevWeight, Dsv41DecodeHostScratch, Dsv41DetGuard, Dsv41Runtime, Dsv41RuntimeOptions, Kernels,
-    MoeGroupDesc, TrunkLayer, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, DEFAULT_MAX_CHUNK,
-    FP16_STAGE_BYTES, GPU_MOE_MAX_M, IDX_SUBCHUNK, MAX_GROUPED_MOE_DESCS, MAX_GROUPED_MOE_SLOTS,
+    MappedHostMailbox, MoeGroupDesc, TrunkLayer, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES,
+    DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES, GPU_MOE_MAX_M, IDX_SUBCHUNK, MAX_GROUPED_MOE_DESCS,
+    MAX_GROUPED_MOE_SLOTS,
 };
 
 fn decode_host_f32_tensor(
@@ -261,6 +262,7 @@ impl Kernels {
             moe_route: m.function("k_moe_route")?,
             moe_route_fast: m.function("k_moe_route_fast")?,
             moe_route_warp: m.function("k_moe_route_warp")?,
+            moe_route_warp_ddio: m.function("k_moe_route_warp_ddio")?,
             moe_route_steer: m.function("k_moe_route_steer")?,
             moe_route_fast_steer: m.function("k_moe_route_fast_steer")?,
             moe_route_warp_steer: m.function("k_moe_route_warp_steer")?,
@@ -975,15 +977,24 @@ impl Dsv41Runtime {
         let dev_logits = ctx.alloc_bytes(DSV41_MAX_SPEC_M * vocab_size * 4)?;
         let compact_topk_layout = Dsv41CompactLogitsScratchLayout::for_batch(DSV41_MAX_SPEC_M);
         let compact_argmax_layout = Dsv41ArgmaxProbScratchLayout::for_batch(DSV41_MAX_SPEC_M);
+        let compact_hist1024_layout = Dsv41Hist1024ScratchLayout::for_batch(DSV41_MAX_SPEC_M);
         let compact_scratch_bytes = compact_topk_layout
             .total_bytes
-            .max(compact_argmax_layout.total_bytes);
+            .max(compact_argmax_layout.total_bytes)
+            .max(compact_hist1024_layout.total_bytes);
         let compact_wire_stride = core::mem::size_of::<Dsv41CompactLogitsWire>()
             .max(core::mem::size_of::<Dsv41ArgmaxProbWire>());
         let compact_out_bytes = DSV41_MAX_SPEC_M * compact_wire_stride;
+        let hist1024_out_bytes = DSV41_MAX_SPEC_M * core::mem::size_of::<Dsv41Hist1024Wire>();
         let dev_compact_scratch = ctx.alloc_bytes(compact_scratch_bytes)?;
         let dev_compact_inv_temps = ctx.alloc_bytes(DSV41_MAX_SPEC_M * 4)?;
+        let dev_compact_top_ps = ctx.alloc_bytes(DSV41_MAX_SPEC_M * 4)?;
+        let dev_compact_top_ks = ctx.alloc_bytes(DSV41_MAX_SPEC_M * 4)?;
         let dev_compact_out = ctx.alloc_bytes(compact_out_bytes)?;
+        let dev_hist1024_out = ctx.alloc_bytes(hist1024_out_bytes)?;
+        let host_mailbox = MappedHostMailbox::alloc(&ctx)?;
+        let d_mailbox_seq_counter = ctx.alloc_bytes(8)?;
+        d_mailbox_seq_counter.memset_zero_async(0, 8, &stream)?;
         let dev_pos = ctx.alloc_bytes(max_chunk * 4)?;
         let dev_comp_pos = ctx.alloc_bytes(max_chunk * 4)?;
         let dev_n_vis_r2 = ctx.alloc_bytes(max_chunk * 4)?;
@@ -1019,12 +1030,18 @@ impl Dsv41Runtime {
         let pin_moe_out = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_logits = ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * vocab_size * 4)?;
         let mut pin_compact_inv_temps = ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * 4)?;
+        let mut pin_compact_top_ps = ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * 4)?;
+        let mut pin_compact_top_ks = ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * 4)?;
         let mut pin_compact_out = ctx.alloc_pinned_bytes(compact_out_bytes)?;
+        let mut pin_hist1024_out = ctx.alloc_pinned_bytes(hist1024_out_bytes)?;
         {
-            // SAFETY: pin_compact_inv_temps holds DSV41_MAX_SPEC_M * 4 bytes and pin_compact_out holds compact_out_bytes.
+            // SAFETY: pin_compact_* and pin_hist1024_out hold their allocated byte sizes.
             unsafe {
                 pin_mut_slice::<u8>(&mut pin_compact_inv_temps, DSV41_MAX_SPEC_M * 4).fill(0);
+                pin_mut_slice::<u8>(&mut pin_compact_top_ps, DSV41_MAX_SPEC_M * 4).fill(0);
+                pin_mut_slice::<u8>(&mut pin_compact_top_ks, DSV41_MAX_SPEC_M * 4).fill(0);
                 pin_mut_slice::<u8>(&mut pin_compact_out, compact_out_bytes).fill(0);
+                pin_mut_slice::<u8>(&mut pin_hist1024_out, hist1024_out_bytes).fill(0);
             }
         }
         let pin_lora_scales = ctx.alloc_pinned_bytes(max_chunk * 4)?;
@@ -1567,10 +1584,18 @@ impl Dsv41Runtime {
             dev_logits,
             compact_topk_layout,
             compact_argmax_layout,
+            compact_hist1024_layout,
             dev_compact_scratch,
             dev_compact_inv_temps,
+            dev_compact_top_ps,
+            dev_compact_top_ks,
             dev_compact_out,
+            dev_hist1024_out,
             last_logits_rows: 0,
+            host_mailbox,
+            d_mailbox_seq_counter,
+            mailbox_seq: 0,
+            ddio_mailbox_layers_total: 0,
             dev_pos,
             dev_comp_pos,
             dev_n_vis_r2,
@@ -1596,7 +1621,10 @@ impl Dsv41Runtime {
             pin_moe_out,
             pin_logits,
             pin_compact_inv_temps,
+            pin_compact_top_ps,
+            pin_compact_top_ks,
             pin_compact_out,
+            pin_hist1024_out,
             pin_lora_scales,
             pin_proj_scales,
             pin_steer_scales,

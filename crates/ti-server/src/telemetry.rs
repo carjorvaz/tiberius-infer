@@ -768,6 +768,18 @@ pub fn append_prometheus_component_detail(
             "tiberius_infer_vcache_promotes_total{{engine=\"{eng}\"}} {}",
             detail.vcache_promotes
         );
+        let _ = writeln!(out, "# TYPE tiberius_infer_pf20_d2d_promotes_total counter");
+        let _ = writeln!(
+            out,
+            "tiberius_infer_pf20_d2d_promotes_total{{engine=\"{eng}\"}} {}",
+            detail.wdown_skipped_cols
+        );
+        let _ = writeln!(out, "# TYPE tiberius_infer_ddio_mailbox_layers_total counter");
+        let _ = writeln!(
+            out,
+            "tiberius_infer_ddio_mailbox_layers_total{{engine=\"{eng}\"}} {}",
+            detail.wdown_total_cols
+        );
         return;
     }
     if engine == EngineKind::Muse {

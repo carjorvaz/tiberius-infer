@@ -4386,6 +4386,131 @@ fn test_wave_a9_steer_moe_router(
     Ok(())
 }
 
+fn test_wave_a10_hist1024(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    use ti_nemochonk::ptx::{NcHist1024Wire, NC_HIST1024_MAX_CANDS, NC_HIST1024_PARTS};
+
+    let vocab = 8192usize;
+    let m = 4usize;
+    let mut logits = vec![-25.0f32; m * vocab];
+    let mut rng = 0xa10c_1570_cafe_1234u64;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for pos in 0..vocab {
+        let u = ((next_u64() >> 40) as f32) / ((1u64 << 24) as f32);
+        logits[pos] = -12.0 + 4.0 * u;
+        logits[vocab + pos] = -8.0 + 3.0 * u;
+        logits[2 * vocab + pos] = -10.0 + 6.0 * u;
+        logits[3 * vocab + pos] = if pos < 4096 { 2.0f32 } else { -30.0f32 };
+    }
+    for k in 0..24 {
+        logits[k * 137] = 6.0 - (k as f32) * 0.18;
+    }
+    logits[vocab + 3131] = 8.75f32;
+    for k in 0..160 {
+        logits[2 * vocab + k * 41] = 8.0 - (k as f32) * 0.035;
+    }
+
+    let inv_temps = [1.0f32 / 0.7f32, 0.0f32, 1.0f32 / 0.8f32, 1.0f32];
+    let top_ps = [0.90f32, 1.0f32, 1.0f32, 0.95f32];
+    let top_ks = [0u32, 1u32, 128u32, 0u32];
+
+    let d_logits = ctx.alloc_bytes(m * vocab * 4)?;
+    let d_inv = ctx.alloc_bytes(m * 4)?;
+    let d_tp = ctx.alloc_bytes(m * 4)?;
+    let d_tk = ctx.alloc_bytes(m * 4)?;
+    let d_pm = ctx.alloc_bytes(m * NC_HIST1024_PARTS * 4)?;
+    let d_ps = ctx.alloc_bytes(m * NC_HIST1024_PARTS * 8)?;
+    let d_pbi = ctx.alloc_bytes(m * NC_HIST1024_PARTS * 4)?;
+    let d_out = ctx.alloc_bytes(m * core::mem::size_of::<NcHist1024Wire>())?;
+    d_logits.upload_async(&logits, stream)?;
+    d_inv.upload_async(&inv_temps, stream)?;
+    d_tp.upload_async(&top_ps, stream)?;
+    d_tk.upload_async(&top_ks, stream)?;
+
+    ptx.logits_hist1024(
+        d_logits.as_device_ptr(),
+        d_inv.as_device_ptr(),
+        d_tp.as_device_ptr(),
+        d_tk.as_device_ptr(),
+        0.0,
+        1.0,
+        0,
+        d_pm.as_device_ptr(),
+        d_ps.as_device_ptr(),
+        d_pbi.as_device_ptr(),
+        d_out.as_device_ptr(),
+        m,
+        vocab,
+        NC_HIST1024_PARTS,
+        stream,
+    )?;
+    let mut out = vec![NcHist1024Wire::default(); m];
+    d_out.download_async(&mut out, stream)?;
+    stream.synchronize()?;
+
+    let (mut p0, z0) = out[0]
+        .to_pairs_and_z(vocab)
+        .ok_or("nc hist1024 row 0 unexpectedly overflowed")?;
+    p0.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let max0 = logits[..vocab]
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let ref_z0: f64 = logits[..vocab]
+        .iter()
+        .map(|&v| (((v as f64) - (max0 as f64)) * (inv_temps[0] as f64)).exp())
+        .sum();
+    if ((z0 - ref_z0).abs() / ref_z0.max(1e-12)) > 1e-6 {
+        return Err(format!("nc hist1024 row 0 Z mismatch: gpu={z0} ref={ref_z0}"));
+    }
+    let kept0: f64 = p0
+        .iter()
+        .map(|&(_, v)| (((v as f64) - (max0 as f64)) * (inv_temps[0] as f64)).exp())
+        .sum();
+    if kept0 < 0.9001f64 * ref_z0 || p0[0].0 != 0 {
+        return Err(format!("nc hist1024 row 0 coverage fail: kept={kept0} ref={ref_z0}"));
+    }
+
+    let (p1, _) = out[1]
+        .to_pairs_and_z(vocab)
+        .ok_or("nc hist1024 row 1 greedy failed")?;
+    if p1.len() != 1 || p1[0].0 != 3131 || p1[0].1.to_bits() != 8.75f32.to_bits() {
+        return Err(format!("nc hist1024 row 1 greedy mismatch: {p1:?}"));
+    }
+
+    let (mut p2, _) = out[2]
+        .to_pairs_and_z(vocab)
+        .ok_or("nc hist1024 row 2 top_k=128 overflowed")?;
+    if p2.len() < 128 || p2.len() > NC_HIST1024_MAX_CANDS {
+        return Err(format!("nc hist1024 row 2 bad count {}", p2.len()));
+    }
+    p2.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut ref2: Vec<(usize, f32)> = logits[2 * vocab..3 * vocab]
+        .iter()
+        .copied()
+        .enumerate()
+        .collect();
+    ref2.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for k in 0..128 {
+        if p2[k].0 != ref2[k].0 || p2[k].1.to_bits() != ref2[k].1.to_bits() {
+            return Err(format!("nc hist1024 row 2 top_k mismatch at {k}"));
+        }
+    }
+
+    if !out[3].is_overflow() || out[3].to_pairs_and_z(vocab).is_some() {
+        return Err("nc hist1024 row 3 expected overflow".to_string());
+    }
+    Ok(())
+}
+
 pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     validate_smem_caps()?;
     let info = {
@@ -4408,6 +4533,7 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
         test_wave_a9_engram_gate_inject(&ctx, &ptx, &stream)?;
         test_wave_a9_compact_logits_z(&ctx, &ptx, &stream)?;
         test_wave_a9_steer_moe_router(&ctx, &ptx, &stream)?;
+        test_wave_a10_hist1024(&ctx, &ptx, &stream)?;
         stream.synchronize()?;
         info
     };
@@ -4417,7 +4543,7 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     test_whole_graph_vs_eager()?;
 
     println!(
-        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+wave_a4_q4k_shortlist_cache_prior_grouped4_coexec_span+wave_a9_engram_gate_inject+wave_a9_compact_logits_z+wave_a9_steer_moe_router+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify+layer_major_span_vs_chunk+whole_graph_vs_eager",
+        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+wave_a4_q4k_shortlist_cache_prior_grouped4_coexec_span+wave_a9_engram_gate_inject+wave_a9_compact_logits_z+wave_a9_steer_moe_router+wave_a10_hist1024+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify+layer_major_span_vs_chunk+whole_graph_vs_eager",
         info.name, info.cc_major, info.cc_minor, info.sms
     );
     Ok(())

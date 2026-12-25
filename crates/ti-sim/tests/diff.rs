@@ -4,7 +4,7 @@ use ti_sim::harness::SimConfig;
 use ti_sim::{
     diff_cpu, diff_dsv41, diff_engram, diff_ergo, diff_glm53, diff_hy4, diff_inkling2, diff_lora,
     diff_muse, diff_nemochonk, diff_qwen4, diff_roofline_cuda, nemosand_oracle, ortho_proj_oracle,
-    router_steer_oracle,
+    router_steer_oracle, wave_a10_oracle,
 };
 
 #[test]
@@ -155,6 +155,14 @@ fn diff_nemosand_suite() {
 fn diff_router_steer_suite() {
     let cfg = SimConfig::from_env();
     if let Err(err) = router_steer_oracle::run(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_wave_a10_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = wave_a10_oracle::run(&cfg) {
         panic!("{err}");
     }
 }

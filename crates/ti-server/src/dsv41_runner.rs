@@ -12,6 +12,7 @@ use ti_dsv41::kv::{
     compute_dsv41_safe_prefix_reuse, estimate_dsv41_kv_snapshot_bytes, Dsv41KvSnapshot,
     Dsv41PrefixCacheIndex, Dsv41PrefixCommitDecision, DSV41_MAX_SPEC_M,
 };
+use ti_dsv41::ptx::{DSV41_COMPACT_LOGITS_TOP_K, DSV41_HIST1024_MAX_CANDS};
 use ti_dsv41::runtime::{Dsv41CompactRow, Dsv41HeadReadout, Dsv41Runtime};
 use ti_format::gguf::GgmlType;
 use ti_moe::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
@@ -988,12 +989,42 @@ impl ModelRunner for Dsv41ModelRunner {
             && row_sampling.iter().all(|sp| sp.has_penalties());
         let any_penalties = row_sampling.iter().any(|sp| sp.has_penalties());
         let mut inv_temps = Vec::new();
+        let mut top_ps = Vec::new();
+        let mut top_ks = Vec::new();
+        let wants_hist1024 = self.rt.hist1024_sampling()
+            && row_sampling.iter().any(|sp| {
+                !sp.has_penalties()
+                    && !is_greedy_dsv41_sampling(sp.temperature, sp.top_k)
+                    && ((sp.top_k == 0 && sp.top_p < 1.0)
+                        || (sp.top_k > DSV41_COMPACT_LOGITS_TOP_K
+                            && sp.top_k <= DSV41_HIST1024_MAX_CANDS))
+            });
         let readout = if logit_rows.is_empty() || all_penalties {
             Dsv41HeadReadout::Full
         } else if step_greedy && !any_penalties {
             let want_prob_t1 =
                 self.spec_mode != Dsv41SpecMode::Off && self.active_slot_count() == 1;
             Dsv41HeadReadout::CompactGreedy { want_prob_t1 }
+        } else if wants_hist1024 {
+            inv_temps.reserve(row_sampling.len());
+            top_ps.reserve(row_sampling.len());
+            top_ks.reserve(row_sampling.len());
+            for sp in row_sampling {
+                if sp.has_penalties() || is_greedy_dsv41_sampling(sp.temperature, sp.top_k) {
+                    inv_temps.push(0.0f32);
+                    top_ps.push(1.0f32);
+                    top_ks.push(1u32);
+                } else {
+                    inv_temps.push(1.0f32 / sp.temperature.max(1e-5));
+                    top_ps.push(sp.top_p.clamp(1e-6, 1.0));
+                    top_ks.push(sp.top_k.min(u32::MAX as usize) as u32);
+                }
+            }
+            Dsv41HeadReadout::CompactHist1024 {
+                inv_temps: &inv_temps,
+                top_ps: &top_ps,
+                top_ks: &top_ks,
+            }
         } else {
             inv_temps.reserve(row_sampling.len());
             for sp in row_sampling {
@@ -1135,7 +1166,9 @@ impl Dsv41ModelRunner {
                 .rt
                 .forward_chunk_for_slot(slot, tokens, history, start_pos, true)
                 .map(|opt| opt.map(Dsv41StepOutput::Full)),
-            Dsv41HeadReadout::CompactGreedy { .. } | Dsv41HeadReadout::CompactTopK64 { .. } => {
+            Dsv41HeadReadout::CompactGreedy { .. }
+            | Dsv41HeadReadout::CompactTopK64 { .. }
+            | Dsv41HeadReadout::CompactHist1024 { .. } => {
                 let rows = self.rt.forward_chunk_compact_for_slot(
                     slot, tokens, history, start_pos, readout,
                 )?;
@@ -1181,7 +1214,9 @@ impl Dsv41ModelRunner {
         if tokens.is_empty() {
             return Ok(match readout {
                 Dsv41HeadReadout::Full => Dsv41StepOutput::Full(Vec::new()),
-                Dsv41HeadReadout::CompactGreedy { .. } | Dsv41HeadReadout::CompactTopK64 { .. } => {
+                Dsv41HeadReadout::CompactGreedy { .. }
+                | Dsv41HeadReadout::CompactTopK64 { .. }
+                | Dsv41HeadReadout::CompactHist1024 { .. } => {
                     Dsv41StepOutput::Compact(Vec::new())
                 }
             });
@@ -1246,7 +1281,8 @@ impl Dsv41ModelRunner {
                             .forward_chunk_spec_for_slot(slot0, tokens, full_history, pos0)?,
                     ),
                     Dsv41HeadReadout::CompactGreedy { .. }
-                    | Dsv41HeadReadout::CompactTopK64 { .. } => Dsv41StepOutput::Compact(
+                    | Dsv41HeadReadout::CompactTopK64 { .. }
+                    | Dsv41HeadReadout::CompactHist1024 { .. } => Dsv41StepOutput::Compact(
                         self.rt.forward_chunk_spec_compact_for_slot(
                             slot0,
                             tokens,
@@ -1452,7 +1488,9 @@ impl Dsv41ModelRunner {
             }
             lg_opt.unwrap_or_else(|| match readout {
                 Dsv41HeadReadout::Full => Dsv41StepOutput::Full(Vec::new()),
-                Dsv41HeadReadout::CompactGreedy { .. } | Dsv41HeadReadout::CompactTopK64 { .. } => {
+                Dsv41HeadReadout::CompactGreedy { .. }
+                | Dsv41HeadReadout::CompactTopK64 { .. }
+                | Dsv41HeadReadout::CompactHist1024 { .. } => {
                     Dsv41StepOutput::Compact(Vec::new())
                 }
             })
@@ -1467,7 +1505,9 @@ impl Dsv41ModelRunner {
                     tok_histories,
                     logit_rows,
                 )?),
-                Dsv41HeadReadout::CompactGreedy { .. } | Dsv41HeadReadout::CompactTopK64 { .. } => {
+                Dsv41HeadReadout::CompactGreedy { .. }
+                | Dsv41HeadReadout::CompactTopK64 { .. }
+                | Dsv41HeadReadout::CompactHist1024 { .. } => {
                     Dsv41StepOutput::Compact(self.rt.forward_batch_slots_compact(
                         tokens,
                         positions,
@@ -1528,8 +1568,8 @@ impl PhaseMetricsSnapshot for Dsv41ModelRunner {
             attn_dsa_us: t.decode_gpu_trunk_us,
             gpu_moe_us: 0,
             overlap_saved_us: 0,
-            wdown_skipped_cols: 0,
-            wdown_total_cols: 0,
+            wdown_skipped_cols: self.rt.pf20_d2d_promotes(),
+            wdown_total_cols: self.rt.ddio_mailbox_layers(),
             startup_ms: 0,
             vcache_promotes: self.rt.vcache.swaps,
         })

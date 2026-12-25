@@ -16,9 +16,10 @@ use crate::cpu_moe::{
 use crate::forward_cpu::RawWeightMatrix;
 use crate::ptx::{
     MoePlanPublishGrouped4Args, MoePlanPublishGrouped8Args, MoePlanPublishM1Args,
-    NcCompactLogitsWire, NcMoeGroup4Desc, NcMoeGroup8Desc, NcMoeTopKDesc, NemoChonkPtx,
-    NC_BLOCK_Q8_1_BYTES, NC_COMPACT_LOGITS_PARTS, NC_LOGITS_TOPK_MAX, NC_MOE_GROUP4_MAX,
-    NC_MOE_GROUP8_MAX, NC_MOE_TOPK_MAX, NC_Q8_0_BLOCK_BYTES,
+    NcCompactLogitsWire, NcHist1024Wire, NcMoeGroup4Desc, NcMoeGroup8Desc, NcMoeTopKDesc,
+    NemoChonkPtx, NC_BLOCK_Q8_1_BYTES, NC_COMPACT_LOGITS_PARTS, NC_HIST1024_PARTS,
+    NC_LOGITS_TOPK_MAX, NC_MOE_GROUP4_MAX, NC_MOE_GROUP8_MAX, NC_MOE_TOPK_MAX,
+    NC_Q8_0_BLOCK_BYTES,
 };
 use crate::repack_r4::{NemochonkCpuArena, OptaneDaxDirectStore};
 use crate::vcache::NemoChonkVcache;
@@ -59,6 +60,7 @@ impl PinnedPod for NcMoeTopKDesc {}
 impl PinnedPod for NcMoeGroup4Desc {}
 impl PinnedPod for NcMoeGroup8Desc {}
 impl PinnedPod for NcCompactLogitsWire {}
+impl PinnedPod for NcHist1024Wire {}
 
 pub enum GpuMtpDraftShortlist {
     Full,
@@ -182,6 +184,11 @@ pub enum GpuLogitReadout<'a> {
     CompactWithZ {
         inv_temps: &'a [f32],
         top_k: usize,
+    },
+    Hist1024 {
+        inv_temps: &'a [f32],
+        top_ps: &'a [f32],
+        top_ks: &'a [u32],
     },
 }
 
@@ -851,6 +858,13 @@ impl GpuScratchLayout {
         add(self
             .max_logit_batch
             .saturating_mul(core::mem::size_of::<NcCompactLogitsWire>()));
+        add(self.max_logit_batch * NC_HIST1024_PARTS * 8);
+        add(self.max_logit_batch * NC_HIST1024_PARTS * 4);
+        add(self.max_logit_batch * 4);
+        add(self.max_logit_batch * 4);
+        add(self
+            .max_logit_batch
+            .saturating_mul(core::mem::size_of::<NcHist1024Wire>()));
         tot
     }
 }
@@ -934,6 +948,11 @@ pub struct GpuScratch {
     pub d_compact_part_ids: CudaBuffer,
     pub d_compact_part_vals: CudaBuffer,
     pub d_compact_out: CudaBuffer,
+    pub d_hist_part_sum: CudaBuffer,
+    pub d_hist_part_best_id: CudaBuffer,
+    pub d_hist_top_ps: CudaBuffer,
+    pub d_hist_top_ks: CudaBuffer,
+    pub d_hist_out: CudaBuffer,
     pub h_emb: PinnedBuf<f32>,
     pub h_moe_ids: PinnedBuf<i32>,
     pub h_moe_weights: PinnedBuf<f32>,
@@ -960,6 +979,9 @@ pub struct GpuScratch {
     pub h_steer_scales: PinnedBuf<f32>,
     pub h_compact_inv_temps: PinnedBuf<f32>,
     pub h_compact_out: PinnedBuf<NcCompactLogitsWire>,
+    pub h_hist_top_ps: PinnedBuf<f32>,
+    pub h_hist_top_ks: PinnedBuf<u32>,
+    pub h_hist_out: PinnedBuf<NcHist1024Wire>,
     pub h_cpu_miss_m1: Vec<(usize, f32)>,
     pub h_cpu_miss_routes: Vec<BatchExpertRoute>,
     pub h_all_eids: Vec<usize>,
@@ -1174,6 +1196,26 @@ impl GpuScratch {
             vram_used,
             vram_cap,
         )?;
+        let d_hist_part_sum = alloc_tracked(
+            ctx,
+            max_logit_batch * NC_HIST1024_PARTS * 8,
+            vram_used,
+            vram_cap,
+        )?;
+        let d_hist_part_best_id = alloc_tracked(
+            ctx,
+            max_logit_batch * NC_HIST1024_PARTS * 4,
+            vram_used,
+            vram_cap,
+        )?;
+        let d_hist_top_ps = alloc_tracked(ctx, max_logit_batch * 4, vram_used, vram_cap)?;
+        let d_hist_top_ks = alloc_tracked(ctx, max_logit_batch * 4, vram_used, vram_cap)?;
+        let d_hist_out = alloc_tracked(
+            ctx,
+            max_logit_batch.saturating_mul(core::mem::size_of::<NcHist1024Wire>()),
+            vram_used,
+            vram_cap,
+        )?;
         let span_cap = lay.span_cap;
 
         Ok(Self {
@@ -1255,6 +1297,11 @@ impl GpuScratch {
             d_compact_part_ids,
             d_compact_part_vals,
             d_compact_out,
+            d_hist_part_sum,
+            d_hist_part_best_id,
+            d_hist_top_ps,
+            d_hist_top_ks,
+            d_hist_out,
             h_emb: PinnedBuf::alloc_zeroed(ctx, max_batch * d)?,
             h_moe_ids: PinnedBuf::alloc_zeroed(ctx, max_moe_slots)?,
             h_moe_weights: PinnedBuf::alloc_zeroed(ctx, max_moe_slots)?,
@@ -1281,6 +1328,9 @@ impl GpuScratch {
             h_steer_scales: PinnedBuf::alloc_zeroed(ctx, max_batch)?,
             h_compact_inv_temps: PinnedBuf::alloc_zeroed(ctx, max_logit_batch)?,
             h_compact_out: PinnedBuf::alloc_zeroed(ctx, max_logit_batch)?,
+            h_hist_top_ps: PinnedBuf::alloc_zeroed(ctx, max_logit_batch)?,
+            h_hist_top_ks: PinnedBuf::alloc_zeroed(ctx, max_logit_batch)?,
+            h_hist_out: PinnedBuf::alloc_zeroed(ctx, max_logit_batch)?,
             h_cpu_miss_m1: Vec::with_capacity(top_k_cap),
             h_cpu_miss_routes: Vec::with_capacity(max_moe_slots),
             h_all_eids: Vec::with_capacity(max_moe_slots),
@@ -1481,6 +1531,64 @@ impl GpuScratch {
         )?;
         self.d_compact_out
             .download_at_async(0, &mut self.h_compact_out[..n_rows], stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_hist1024_logits(
+        &mut self,
+        ptx: &NemoChonkPtx,
+        n_rows: usize,
+        vocab: usize,
+        inv_temps: &[f32],
+        top_ps: &[f32],
+        top_ks: &[u32],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        if n_rows > self.max_logit_batch {
+            return Err(format!(
+                "run_hist1024_logits n_rows={n_rows} exceeds max_logit_batch={}",
+                self.max_logit_batch
+            ));
+        }
+        if inv_temps.len() != n_rows || top_ps.len() != n_rows || top_ks.len() != n_rows {
+            return Err(format!(
+                "run_hist1024_logits slice len mismatch (inv={}, tp={}, tk={}, n_rows={n_rows})",
+                inv_temps.len(),
+                top_ps.len(),
+                top_ks.len(),
+            ));
+        }
+        self.h_compact_inv_temps[..n_rows].copy_from_slice(inv_temps);
+        self.h_hist_top_ps[..n_rows].copy_from_slice(top_ps);
+        self.h_hist_top_ks[..n_rows].copy_from_slice(top_ks);
+        self.d_compact_inv_temps
+            .upload_at_async(0, &self.h_compact_inv_temps[..n_rows], stream)?;
+        self.d_hist_top_ps
+            .upload_at_async(0, &self.h_hist_top_ps[..n_rows], stream)?;
+        self.d_hist_top_ks
+            .upload_at_async(0, &self.h_hist_top_ks[..n_rows], stream)?;
+        ptx.logits_hist1024(
+            self.d_logits.as_device_ptr(),
+            self.d_compact_inv_temps.as_device_ptr(),
+            self.d_hist_top_ps.as_device_ptr(),
+            self.d_hist_top_ks.as_device_ptr(),
+            0.0,
+            1.0,
+            0,
+            self.d_compact_part_max.as_device_ptr(),
+            self.d_hist_part_sum.as_device_ptr(),
+            self.d_hist_part_best_id.as_device_ptr(),
+            self.d_hist_out.as_device_ptr(),
+            n_rows,
+            vocab,
+            NC_HIST1024_PARTS,
+            stream,
+        )?;
+        self.d_hist_out
+            .download_at_async(0, &mut self.h_hist_out[..n_rows], stream)
     }
 
     pub fn download_single_logit_row(
@@ -4656,6 +4764,13 @@ fn run_whole_step_graph_gpu(
         GpuLogitReadout::CompactWithZ { inv_temps, top_k } => {
             sc.run_compact_logits_z(ptx, m, cfg.vocab_size, inv_temps, top_k, stream)?;
         }
+        GpuLogitReadout::Hist1024 {
+            inv_temps,
+            top_ps,
+            top_ks,
+        } => {
+            sc.run_hist1024_logits(ptx, m, cfg.vocab_size, inv_temps, top_ps, top_ks, stream)?;
+        }
     }
     stream.synchronize()?;
 
@@ -4948,6 +5063,7 @@ pub fn forward_token_gpu_with_adapters_ext(
                     GpuLogitReadout::CompactWithZ { .. } => {
                         (Vec::new(), sc.h_compact_out[..1].to_vec())
                     }
+                    GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new()),
                 };
                 return Ok(GpuStepTrace {
                     h_final: sc.h_h_final[..d].to_vec(),
@@ -5456,6 +5572,13 @@ pub fn forward_token_gpu_with_adapters_ext(
         GpuLogitReadout::CompactWithZ { inv_temps, top_k } => {
             sc.run_compact_logits_z(ptx, 1, cfg.vocab_size, inv_temps, top_k, stream)?;
         }
+        GpuLogitReadout::Hist1024 {
+            inv_temps,
+            top_ps,
+            top_ks,
+        } => {
+            sc.run_hist1024_logits(ptx, 1, cfg.vocab_size, inv_temps, top_ps, top_ks, stream)?;
+        }
     }
     stream.synchronize()?;
     timings.head_us = timings
@@ -5468,6 +5591,7 @@ pub fn forward_token_gpu_with_adapters_ext(
     let (logits, compact_wires) = match readout {
         GpuLogitReadout::Full => (sc.h_logits[..cfg.vocab_size].to_vec(), Vec::new()),
         GpuLogitReadout::CompactWithZ { .. } => (Vec::new(), sc.h_compact_out[..1].to_vec()),
+        GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new()),
     };
 
     if collect_checkpoints {
@@ -6054,6 +6178,7 @@ fn forward_batch_gpu_with_adapters_inner(
                     GpuLogitReadout::CompactWithZ { .. } => {
                         (Vec::new(), sc.h_compact_out[..m].to_vec())
                     }
+                    GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new()),
                 };
                 return Ok(GpuBatchOutput {
                     h_finals: sc.h_h_final[..m * d].to_vec(),
@@ -6643,6 +6768,21 @@ fn forward_batch_gpu_with_adapters_inner(
             GpuLogitReadout::CompactWithZ { inv_temps, top_k } => {
                 sc.run_compact_logits_z(ptx, n_lr, cfg.vocab_size, inv_temps, top_k, stream)?;
             }
+            GpuLogitReadout::Hist1024 {
+                inv_temps,
+                top_ps,
+                top_ks,
+            } => {
+                sc.run_hist1024_logits(
+                    ptx,
+                    n_lr,
+                    cfg.vocab_size,
+                    inv_temps,
+                    top_ps,
+                    top_ks,
+                    stream,
+                )?;
+            }
         }
     } else {
         ptx.hc_head_read_rmsnorm(
@@ -6701,6 +6841,21 @@ fn forward_batch_gpu_with_adapters_inner(
                 GpuLogitReadout::CompactWithZ { inv_temps, top_k } => {
                     sc.run_compact_logits_z(ptx, n_lr, cfg.vocab_size, inv_temps, top_k, stream)?;
                 }
+                GpuLogitReadout::Hist1024 {
+                    inv_temps,
+                    top_ps,
+                    top_ks,
+                } => {
+                    sc.run_hist1024_logits(
+                        ptx,
+                        n_lr,
+                        cfg.vocab_size,
+                        inv_temps,
+                        top_ps,
+                        top_ks,
+                        stream,
+                    )?;
+                }
             }
         }
     }
@@ -6742,6 +6897,7 @@ fn forward_batch_gpu_with_adapters_inner(
         GpuLogitReadout::CompactWithZ { .. } => {
             (Vec::new(), sc.h_compact_out[..n_lr].to_vec())
         }
+        GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new()),
     };
 
     if collect_checkpoints {

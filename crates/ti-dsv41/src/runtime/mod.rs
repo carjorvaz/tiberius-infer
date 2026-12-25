@@ -21,12 +21,13 @@ pub use telemetry::{
 };
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::{
-    CublasHandle, CudaBuffer, CudaContext, CudaEvent, CudaFunction, CudaModule, CudaPinnedBuffer,
-    CudaStream, DeviceOrthoProjLayer, OrthoProjPtx,
+    CublasHandle, CudaBuffer, CudaContext, CudaEvent, CudaFunction, CudaMappedPinnedBuffer,
+    CudaModule, CudaPinnedBuffer, CudaStream, DeviceOrthoProjLayer, OrthoProjPtx,
 };
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::{validate_lora_scale, LoraAdapter};
@@ -45,7 +46,7 @@ use crate::kv::Dsv41KvCache;
 use crate::moe::CpuMoeExperts;
 use crate::ptx::{
     Dsv41ArgmaxProbScratchLayout, Dsv41CompactLogitsScratchLayout, Dsv41CompactShortlistPtx,
-    Dsv41LoraPtx, DSV41_LORA_MAX_RANK,
+    Dsv41Hist1024ScratchLayout, Dsv41LoraPtx, DSV41_LORA_MAX_RANK,
 };
 use crate::vcache::{Dsv41Vcache, VramExpertLoc};
 
@@ -60,6 +61,145 @@ const GPU_MOE_MAX_M: usize = 512;
 pub const BLOCK_Q8_1_BYTES: usize = 40;
 const MAX_GROUPED_MOE_DESCS: usize = 64;
 const MAX_GROUPED_MOE_SLOTS: usize = 48;
+
+pub const DSV41_MAILBOX_MAX_NT: usize = 8;
+pub const DSV41_MAILBOX_MAX_TOPK: usize = 48;
+pub const DSV41_MAILBOX_MAX_DIM: usize = 5120;
+pub const DSV41_MAILBOX_CUR_LEN: usize = DSV41_MAILBOX_MAX_NT * DSV41_MAILBOX_MAX_DIM;
+pub const DSV41_MAILBOX_TIMEOUT_MS: u64 = 500;
+pub const DSV41_MAILBOX_OFF_SEQ: usize = 0;
+pub const DSV41_MAILBOX_OFF_TOPK_IDS: usize = 64;
+pub const DSV41_MAILBOX_OFF_TOPK_WEIGHTS: usize = 64 + DSV41_MAILBOX_MAX_TOPK * 4;
+pub const DSV41_MAILBOX_OFF_CUR_F32: usize = 64 + DSV41_MAILBOX_MAX_TOPK * 8;
+
+#[repr(C, align(64))]
+pub struct Dsv41HostMailbox {
+    pub seq: AtomicU64,
+    pub pad0: [u8; 56],
+    pub topk_ids: [u32; DSV41_MAILBOX_MAX_TOPK],
+    pub topk_weights: [f32; DSV41_MAILBOX_MAX_TOPK],
+    pub cur_f32: [f32; DSV41_MAILBOX_CUR_LEN],
+}
+
+const _: () = assert!(core::mem::align_of::<Dsv41HostMailbox>() == 64);
+const _: () = assert!(core::mem::offset_of!(Dsv41HostMailbox, seq) == DSV41_MAILBOX_OFF_SEQ);
+const _: () = assert!(core::mem::offset_of!(Dsv41HostMailbox, topk_ids) == DSV41_MAILBOX_OFF_TOPK_IDS);
+const _: () = assert!(core::mem::offset_of!(Dsv41HostMailbox, topk_weights) == DSV41_MAILBOX_OFF_TOPK_WEIGHTS);
+const _: () = assert!(core::mem::offset_of!(Dsv41HostMailbox, cur_f32) == DSV41_MAILBOX_OFF_CUR_F32);
+const _: () = assert!(core::mem::size_of::<Dsv41HostMailbox>() == 164_288);
+
+impl Dsv41HostMailbox {
+    pub fn new_boxed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: Layout is non-zero sized (164,288 B, align 64) and Dsv41HostMailbox is valid when all-zero (AtomicU64/u8/u32/f32).
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) as *mut Self };
+        if raw.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: raw is non-null, 64-byte aligned, zero-initialized, and uniquely owned by the Box.
+        unsafe { Box::from_raw(raw) }
+    }
+
+    pub fn init_zero(&mut self) {
+        self.seq.store(0, Ordering::Release);
+        self.pad0.fill(0);
+        self.topk_ids.fill(0);
+        self.topk_weights.fill(0.0);
+        self.cur_f32.fill(0.0);
+    }
+
+    #[inline]
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn publish_seq_for_test(&self, seq: u64) {
+        self.seq.store(seq, Ordering::Release);
+    }
+
+    pub fn wait_for_seq_with_clock<F: FnMut() -> u64>(
+        &self,
+        target_seq: u64,
+        timeout_ms: u64,
+        mut elapsed_ms: F,
+    ) -> Result<(), String> {
+        if self.seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let mut spins = 0u32;
+        loop {
+            if self.seq.load(Ordering::Acquire) >= target_seq {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if (spins & 0xff) == 0 && elapsed_ms() >= timeout_ms {
+                let got = self.seq.load(Ordering::Acquire);
+                if got >= target_seq {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Dsv41HostMailbox wait timeout after {timeout_ms} ms (got seq {got}, expected >= {target_seq})"
+                ));
+            }
+        }
+    }
+
+    pub fn wait_for_seq(&self, target_seq: u64, timeout: Duration) -> Result<(), String> {
+        if self.seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
+        self.wait_for_seq_with_clock(target_seq, timeout_ms, || {
+            t0.elapsed().as_millis().min(u64::MAX as u128) as u64
+        })
+    }
+}
+
+pub(super) struct MappedHostMailbox {
+    buf: CudaMappedPinnedBuffer,
+    byte_off: usize,
+}
+
+impl MappedHostMailbox {
+    pub(super) fn alloc(ctx: &CudaContext) -> Result<Self, String> {
+        let size = core::mem::size_of::<Dsv41HostMailbox>();
+        let mut buf = ctx.alloc_mapped_pinned_bytes(size + 64)?;
+        let addr = buf.as_ptr() as usize;
+        let rem = addr & 63;
+        let byte_off = if rem == 0 { 0 } else { 64 - rem };
+        buf.as_mut_slice()[byte_off..byte_off + size].fill(0);
+        Ok(Self { buf, byte_off })
+    }
+
+    #[inline]
+    pub(super) fn host_ref(&self) -> &Dsv41HostMailbox {
+        // SAFETY: byte_off aligns the mapped pinned buffer to 64 B and holds a zero-initialized Dsv41HostMailbox for &self lifetime.
+        unsafe { &*(self.buf.as_ptr().add(self.byte_off) as *const Dsv41HostMailbox) }
+    }
+
+    #[inline]
+    pub(super) fn dptr_seq(&self) -> CUdeviceptr {
+        self.buf.as_device_ptr() + (self.byte_off + DSV41_MAILBOX_OFF_SEQ) as u64
+    }
+
+    #[inline]
+    pub(super) fn dptr_topk_ids(&self) -> CUdeviceptr {
+        self.buf.as_device_ptr() + (self.byte_off + DSV41_MAILBOX_OFF_TOPK_IDS) as u64
+    }
+
+    #[inline]
+    pub(super) fn dptr_topk_weights(&self) -> CUdeviceptr {
+        self.buf.as_device_ptr() + (self.byte_off + DSV41_MAILBOX_OFF_TOPK_WEIGHTS) as u64
+    }
+
+    #[inline]
+    pub(super) fn dptr_cur_f32(&self) -> CUdeviceptr {
+        self.buf.as_device_ptr() + (self.byte_off + DSV41_MAILBOX_OFF_CUR_F32) as u64
+    }
+}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
@@ -409,6 +549,7 @@ pub struct Kernels {
     pub moe_route: CudaFunction,
     pub moe_route_fast: CudaFunction,
     pub moe_route_warp: CudaFunction,
+    pub moe_route_warp_ddio: CudaFunction,
     pub moe_route_steer: CudaFunction,
     pub moe_route_fast_steer: CudaFunction,
     pub moe_route_warp_steer: CudaFunction,
@@ -646,10 +787,18 @@ pub struct Dsv41Runtime {
     dev_logits: CudaBuffer,
     compact_topk_layout: Dsv41CompactLogitsScratchLayout,
     compact_argmax_layout: Dsv41ArgmaxProbScratchLayout,
+    compact_hist1024_layout: Dsv41Hist1024ScratchLayout,
     dev_compact_scratch: CudaBuffer,
     dev_compact_inv_temps: CudaBuffer,
+    dev_compact_top_ps: CudaBuffer,
+    dev_compact_top_ks: CudaBuffer,
     dev_compact_out: CudaBuffer,
+    dev_hist1024_out: CudaBuffer,
     last_logits_rows: usize,
+    pub(super) host_mailbox: MappedHostMailbox,
+    pub(super) d_mailbox_seq_counter: CudaBuffer,
+    pub(super) mailbox_seq: u64,
+    pub(super) ddio_mailbox_layers_total: u64,
     pub dev_pos: CudaBuffer,
     dev_comp_pos: CudaBuffer,
     dev_n_vis_r2: CudaBuffer,
@@ -676,7 +825,10 @@ pub struct Dsv41Runtime {
     pin_moe_out: CudaPinnedBuffer,
     pin_logits: CudaPinnedBuffer,
     pin_compact_inv_temps: CudaPinnedBuffer,
+    pin_compact_top_ps: CudaPinnedBuffer,
+    pin_compact_top_ks: CudaPinnedBuffer,
     pin_compact_out: CudaPinnedBuffer,
+    pin_hist1024_out: CudaPinnedBuffer,
     pin_lora_scales: CudaPinnedBuffer,
     pin_proj_scales: CudaPinnedBuffer,
     pin_steer_scales: CudaPinnedBuffer,
@@ -1412,6 +1564,37 @@ impl Dsv41Runtime {
     #[inline]
     pub fn host_exp_probs_b(&self, il: usize) -> Option<&[f32]> {
         self.host_exp_probs_b.get(il).map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn pf20_d2d_promotes(&self) -> u64 {
+        self.vcache.pf20_d2d_promotes()
+    }
+
+    #[inline]
+    pub fn ddio_mailbox_layers(&self) -> u64 {
+        self.ddio_mailbox_layers_total
+    }
+
+    #[inline]
+    pub fn hist1024_sampling(&self) -> bool {
+        self.runtime_cfg.hist1024_sampling
+    }
+
+    #[inline]
+    pub fn ddio_mailbox_enabled(&self) -> bool {
+        self.runtime_cfg.ddio_mailbox
+    }
+
+    #[inline]
+    pub(super) fn can_use_ddio_post_attn(&self, nt: usize) -> bool {
+        self.runtime_cfg.ddio_mailbox
+            && self.opt_trunk
+            && nt >= 1
+            && nt <= DSV41_MAILBOX_MAX_NT
+            && self.cfg.n_expert <= 512
+            && self.cfg.n_expert_used.saturating_mul(DSV41_MAILBOX_MAX_NT) <= DSV41_MAILBOX_MAX_TOPK
+            && self.cfg.n_embd <= DSV41_MAILBOX_MAX_DIM
     }
 }
 

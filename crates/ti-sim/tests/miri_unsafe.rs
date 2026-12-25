@@ -4,7 +4,8 @@ use ti_sim::harness::SimConfig;
 use ti_sim::miri_unsafe::{
     run_miri_inkling2_q2_0, run_miri_lora_and_radix, run_miri_muse_quants,
     run_miri_nemochonk_mxfp4_r4_and_col_wdown, run_miri_nemochonk_wave_a4,
-    run_miri_r4_repack_and_matmul, run_miri_ti_cpu_q8_and_gemm, run_miri_wave_a9_nemosand_and_steer,
+    run_miri_r4_repack_and_matmul, run_miri_ti_cpu_q8_and_gemm,
+    run_miri_wave_a10_mailbox_and_hist, run_miri_wave_a9_nemosand_and_steer,
     run_miri_worker_pool_and_zstd,
 };
 
@@ -102,6 +103,17 @@ fn miri_wave_a9_nemosand_and_steer() {
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(4) };
     for &seed in cfg.seeds.iter().take(max_seeds) {
         if let Err(err) = run_miri_wave_a9_nemosand_and_steer(seed) {
+            panic!("{err}");
+        }
+    }
+}
+
+#[test]
+fn miri_wave_a10_mailbox_and_hist() {
+    let cfg = SimConfig::from_env();
+    let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(4) };
+    for &seed in cfg.seeds.iter().take(max_seeds) {
+        if let Err(err) = run_miri_wave_a10_mailbox_and_hist(seed) {
             panic!("{err}");
         }
     }

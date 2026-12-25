@@ -40,6 +40,7 @@ pub mod protocol_dst;
 pub mod qwen4_dst;
 pub mod router_steer_oracle;
 pub mod sched_dst;
+pub mod wave_a10_oracle;
 
 use harness::{SimConfig, SimFailure, SimReport};
 
@@ -85,6 +86,7 @@ pub const SUITE_NAMES: &[&str] = &[
     "nemosand_oracle",
     "ortho_proj_oracle",
     "router_steer_oracle",
+    "wave_a10_oracle",
 ];
 
 pub fn run_dst(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
@@ -152,6 +154,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "nemosand_oracle" => Ok(vec![nemosand_oracle::run(cfg)?]),
         "ortho_proj_oracle" => Ok(vec![ortho_proj_oracle::run(cfg)?]),
         "router_steer_oracle" => Ok(vec![router_steer_oracle::run(cfg)?]),
+        "wave_a10_oracle" => Ok(vec![wave_a10_oracle::run(cfg)?]),
         other => Err(SimFailure::new(
             "ti_sim",
             "cli_dispatch",

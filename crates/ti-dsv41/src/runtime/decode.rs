@@ -13,7 +13,9 @@ use crate::engram::{
 };
 use crate::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 use crate::mla_split::{dsv41_run_split_k, plan_dsv41_split_k};
-use crate::ptx::{Dsv41ArgmaxProbWire, Dsv41CompactLogitsWire, DSV41_COMPACT_LOGITS_TOP_K};
+use crate::ptx::{
+    Dsv41ArgmaxProbWire, Dsv41CompactLogitsWire, Dsv41Hist1024Wire, DSV41_COMPACT_LOGITS_TOP_K,
+};
 use crate::quants::{
     bf16_to_f32, dequantize_row_q5_k, dequantize_row_q6_k, dequantize_row_q8_0, f16_to_f32,
 };
@@ -26,8 +28,8 @@ use super::cuda_graphs::{DecodeGraphTarget, GraphCaptureState};
 use super::prefill::PrefillProfileState;
 use super::{
     align256, div_ceil, dsv4_rope_attn_factor, pin_mut_slice, pin_slice, DevWeight, Dsv41Runtime,
-    MoeGroupDesc, SlotSubRun, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, FP16_STAGE_BYTES,
-    MAX_GROUPED_MOE_DESCS,
+    MoeGroupDesc, SlotSubRun, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, DSV41_MAILBOX_TIMEOUT_MS,
+    FP16_STAGE_BYTES, MAX_GROUPED_MOE_DESCS,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +37,11 @@ pub enum Dsv41HeadReadout<'a> {
     Full,
     CompactGreedy { want_prob_t1: bool },
     CompactTopK64 { inv_temps: &'a [f32] },
+    CompactHist1024 {
+        inv_temps: &'a [f32],
+        top_ps: &'a [f32],
+        top_ks: &'a [u32],
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -77,7 +84,12 @@ fn entropy_from_compact_pairs(
     if pairs.len() <= 1 {
         return 0.0;
     }
-    let max_l = pairs[0].1;
+    let mut max_l = f32::NEG_INFINITY;
+    for &(_, lg) in pairs {
+        if lg.is_finite() && lg > max_l {
+            max_l = lg;
+        }
+    }
     if !max_l.is_finite() {
         return 0.0;
     }
@@ -100,7 +112,7 @@ fn entropy_from_compact_pairs(
     };
     let mut h = 0.0f64;
     let mut p_sum = 0.0f64;
-    let mut p_last = 1.0f64;
+    let mut p_min = 1.0f64;
     for &(_, lg) in pairs {
         if !lg.is_finite() {
             continue;
@@ -109,13 +121,15 @@ fn entropy_from_compact_pairs(
         if p > 1e-12 {
             h -= p * p.ln();
             p_sum += p;
-            p_last = p;
+            if p < p_min {
+                p_min = p;
+            }
         }
     }
     if use_exact_z {
         let p_tail = (1.0 - p_sum).max(0.0);
         if p_tail > 1e-9 {
-            h += p_tail * (-p_last.max(1e-12).ln());
+            h += p_tail * (-p_min.max(1e-12).ln());
         }
     }
     if h.is_finite() && h >= 0.0 {
@@ -3304,6 +3318,17 @@ impl Dsv41Runtime {
     }
 
     pub fn launch_layer_post_attn(&self, il: usize, sub0: usize, sub_m: usize, defer_hc_ffn: bool) -> Result<(), String> {
+        self.launch_layer_post_attn_ext(il, sub0, sub_m, defer_hc_ffn, false)
+    }
+
+    pub(super) fn launch_layer_post_attn_ext(
+        &self,
+        il: usize,
+        sub0: usize,
+        sub_m: usize,
+        defer_hc_ffn: bool,
+        write_ddio: bool,
+    ) -> Result<(), String> {
         let lyr = &self.layers[il];
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
@@ -3774,9 +3799,46 @@ impl Dsv41Runtime {
             } else {
                 1.0
             };
-            // SAFETY: moe_logits, exp_probs_b, router_steer, and topk output buffers match moe_route kernel ABIs.
+            // SAFETY: moe_logits, exp_probs_b, router_steer, mailbox, and topk output buffers match moe_route kernel ABIs.
             unsafe {
-                if let Some(ref sb_buf) = lyr.router_steer {
+                if write_ddio && sub0 == 0 && self.can_use_ddio_post_attn(sub_m) {
+                    let mut sb_p: u64 = lyr.router_steer.as_ref().map_or(0, |b| b.as_device_ptr());
+                    let mut rs_p: u64 = if sb_p != 0 { self.steer_scales_ptr(0) } else { 0 };
+                    let mut cur_dev_p = cur_ptr;
+                    let mut mb_ids_p = self.host_mailbox.dptr_topk_ids();
+                    let mut mb_w_p = self.host_mailbox.dptr_topk_weights();
+                    let mut mb_cur_p = self.host_mailbox.dptr_cur_f32();
+                    let mut seq_cnt_p = self.d_mailbox_seq_counter.as_device_ptr();
+                    let mut mb_seq_p = self.host_mailbox.dptr_seq();
+                    let mut cur_len_i = (sub_m * d) as i32;
+                    let mut sl_i = i32::from(self.router_steer_space.is_logit_space());
+                    self.kernels.moe_route_warp_ddio.launch(
+                        (1, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut l_p as *mut _ as *mut c_void,
+                            &mut b_p as *mut _ as *mut c_void,
+                            &mut sb_p as *mut _ as *mut c_void,
+                            &mut rs_p as *mut _ as *mut c_void,
+                            &mut cur_dev_p as *mut _ as *mut c_void,
+                            &mut ids_p as *mut _ as *mut c_void,
+                            &mut w_p as *mut _ as *mut c_void,
+                            &mut mb_ids_p as *mut _ as *mut c_void,
+                            &mut mb_w_p as *mut _ as *mut c_void,
+                            &mut mb_cur_p as *mut _ as *mut c_void,
+                            &mut seq_cnt_p as *mut _ as *mut c_void,
+                            &mut mb_seq_p as *mut _ as *mut c_void,
+                            &mut nt_i as *mut _ as *mut c_void,
+                            &mut ne_i as *mut _ as *mut c_void,
+                            &mut tk_i as *mut _ as *mut c_void,
+                            &mut cur_len_i as *mut _ as *mut c_void,
+                            &mut ws as *mut _ as *mut c_void,
+                            &mut sl_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                } else if let Some(ref sb_buf) = lyr.router_steer {
                     let mut sb_p = sb_buf.as_device_ptr();
                     let mut rs_p = self.steer_scales_ptr(sub0);
                     let mut sl_i = i32::from(self.router_steer_space.is_logit_space());
@@ -4284,6 +4346,7 @@ impl Dsv41Runtime {
         cur_len: usize,
         defer_hc_ffn: bool,
         use_dg: bool,
+        use_ddio: bool,
         do_gpu_prof: bool,
         cap: &mut GraphCaptureState,
     ) -> Result<(), String> {
@@ -4380,9 +4443,13 @@ impl Dsv41Runtime {
         }
 
         if n_cpu > 0 {
-            // SAFETY: stream_d2h completed DMA into pin_cur and cur_len fits in allocated buffer.
-            let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
-            // SAFETY: pin_moe_out is disjoint from pin_cur and holds >= cur_len f32 elements.
+            let cur_sl: &[f32] = if use_ddio {
+                &self.host_mailbox.host_ref().cur_f32[..cur_len]
+            } else {
+                // SAFETY: stream_d2h completed DMA into pin_cur and cur_len fits in allocated buffer.
+                unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) }
+            };
+            // SAFETY: pin_moe_out is disjoint from pin_cur/host_mailbox and holds >= cur_len f32 elements.
             let moe_out_sl = unsafe {
                 core::slice::from_raw_parts_mut(self.pin_moe_out.as_mut_ptr() as *mut f32, cur_len)
             };
@@ -4502,6 +4569,7 @@ impl Dsv41Runtime {
         cur_len: usize,
         defer_hc_ffn: bool,
         use_dg: bool,
+        use_ddio: bool,
         cap: &mut GraphCaptureState,
     ) -> Result<(), String> {
         let d = self.cfg.n_embd;
@@ -4513,9 +4581,13 @@ impl Dsv41Runtime {
         let r4_before = self.moe.r4_stats_snapshot();
         let t_cpu = Instant::now();
         if run_cpu_bg {
-            // SAFETY: stream_d2h completed DMA into pin_cur and cur_len fits in allocated buffer.
-            let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
-            // SAFETY: pin_moe_out is disjoint from pin_cur and holds >= cur_len f32 elements.
+            let cur_sl: &[f32] = if use_ddio {
+                &self.host_mailbox.host_ref().cur_f32[..cur_len]
+            } else {
+                // SAFETY: stream_d2h completed DMA into pin_cur and cur_len fits in allocated buffer.
+                unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) }
+            };
+            // SAFETY: pin_moe_out is disjoint from pin_cur/host_mailbox and holds >= cur_len f32 elements.
             let moe_out_sl = unsafe {
                 core::slice::from_raw_parts_mut(self.pin_moe_out.as_mut_ptr() as *mut f32, cur_len)
             };
@@ -4700,8 +4772,12 @@ impl Dsv41Runtime {
                 t_cpu.elapsed().as_micros() as u64
             } else {
                 let t_fg = Instant::now();
-                // SAFETY: pin_cur and pin_moe_out hold >= cur_len f32s and are disjoint pinned host buffers.
-                let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
+                let cur_sl: &[f32] = if use_ddio {
+                    &self.host_mailbox.host_ref().cur_f32[..cur_len]
+                } else {
+                    // SAFETY: pin_cur and pin_moe_out hold >= cur_len f32s and are disjoint pinned host buffers.
+                    unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) }
+                };
                 // SAFETY: pin_moe_out holds >= cur_len f32s and is uniquely borrowed here.
                 let moe_out_sl = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -4997,6 +5073,143 @@ impl Dsv41Runtime {
                 Ok((
                     Dsv41HeadOutput::Compact(rows),
                     h2d_bytes + n_logit_rows * core::mem::size_of::<Dsv41CompactLogitsWire>(),
+                ))
+            }
+            Dsv41HeadReadout::CompactHist1024 {
+                inv_temps,
+                top_ps,
+                top_ks,
+            } => {
+                if inv_temps.len() != n_logit_rows
+                    || top_ps.len() != n_logit_rows
+                    || top_ks.len() != n_logit_rows
+                {
+                    return Err(format!(
+                        "finish_head_readout CompactHist1024: slice len mismatch (inv_temps={}, top_ps={}, top_ks={}, n_logit_rows={n_logit_rows})",
+                        inv_temps.len(),
+                        top_ps.len(),
+                        top_ks.len(),
+                    ));
+                }
+                let first_inv = inv_temps[0];
+                let first_tp = top_ps[0];
+                let first_tk = top_ks[0];
+                let all_same_inv = inv_temps[1..]
+                    .iter()
+                    .all(|&v| v.to_bits() == first_inv.to_bits());
+                let all_same_tp = top_ps[1..]
+                    .iter()
+                    .all(|&v| v.to_bits() == first_tp.to_bits());
+                let all_same_tk = top_ks[1..].iter().all(|&v| v == first_tk);
+                let mut h2d_bytes = 0usize;
+                let (inv_ptr, scalar_inv) = if all_same_inv {
+                    (0u64, first_inv)
+                } else {
+                    {
+                        // SAFETY: pin_compact_inv_temps holds DSV41_MAX_SPEC_M f32 elements and n_logit_rows <= DSV41_MAX_SPEC_M.
+                        let dst = unsafe {
+                            pin_mut_slice::<f32>(&mut self.pin_compact_inv_temps, n_logit_rows)
+                        };
+                        dst.copy_from_slice(inv_temps);
+                        self.dev_compact_inv_temps
+                            .upload_at_async(0, dst, &self.stream)?;
+                    }
+                    h2d_bytes += n_logit_rows * 4;
+                    (self.dev_compact_inv_temps.as_device_ptr(), 0.0f32)
+                };
+                let (tp_ptr, scalar_tp) = if all_same_tp {
+                    (0u64, first_tp)
+                } else {
+                    {
+                        // SAFETY: pin_compact_top_ps holds DSV41_MAX_SPEC_M f32 elements and n_logit_rows <= DSV41_MAX_SPEC_M.
+                        let dst = unsafe {
+                            pin_mut_slice::<f32>(&mut self.pin_compact_top_ps, n_logit_rows)
+                        };
+                        dst.copy_from_slice(top_ps);
+                        self.dev_compact_top_ps
+                            .upload_at_async(0, dst, &self.stream)?;
+                    }
+                    h2d_bytes += n_logit_rows * 4;
+                    (self.dev_compact_top_ps.as_device_ptr(), 1.0f32)
+                };
+                let (tk_ptr, scalar_tk) = if all_same_tk {
+                    (0u64, first_tk)
+                } else {
+                    {
+                        // SAFETY: pin_compact_top_ks holds DSV41_MAX_SPEC_M u32 elements and n_logit_rows <= DSV41_MAX_SPEC_M.
+                        let dst = unsafe {
+                            pin_mut_slice::<u32>(&mut self.pin_compact_top_ks, n_logit_rows)
+                        };
+                        dst.copy_from_slice(top_ks);
+                        self.dev_compact_top_ks
+                            .upload_at_async(0, dst, &self.stream)?;
+                    }
+                    h2d_bytes += n_logit_rows * 4;
+                    (self.dev_compact_top_ks.as_device_ptr(), 0u32)
+                };
+                self.compact_shortlist_ptx.logits_hist1024(
+                    self.dev_logits.as_device_ptr(),
+                    inv_ptr,
+                    tp_ptr,
+                    tk_ptr,
+                    scalar_inv,
+                    scalar_tp,
+                    scalar_tk,
+                    self.dev_compact_scratch.as_device_ptr(),
+                    self.compact_hist1024_layout,
+                    self.dev_hist1024_out.as_device_ptr(),
+                    n_logit_rows,
+                    out_vocab,
+                    &self.stream,
+                )?;
+                {
+                    // SAFETY: pin_hist1024_out is page-aligned and holds >= DSV41_MAX_SPEC_M Dsv41Hist1024Wire entries.
+                    let dst = unsafe {
+                        pin_mut_slice::<Dsv41Hist1024Wire>(&mut self.pin_hist1024_out, n_logit_rows)
+                    };
+                    self.dev_hist1024_out
+                        .download_at_async(0, dst, &self.stream)?;
+                }
+                if do_head_prof {
+                    if let Some(ref gb) = self.gpu_breakdown {
+                        gb.ev_head_end.record(&self.stream)?;
+                    }
+                }
+                if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
+                    self.record_and_promote_vcache(
+                        prev_il,
+                        &eids_buf[..eids_len],
+                        true,
+                        0.999,
+                        self.runtime_cfg.vcache_hysteresis,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                // SAFETY: stream.synchronize() completed DMA of Dsv41Hist1024Wire rows into pin_hist1024_out.
+                let wires = unsafe {
+                    pin_slice::<Dsv41Hist1024Wire>(&self.pin_hist1024_out, n_logit_rows)
+                };
+                let mut rows = Vec::with_capacity(n_logit_rows);
+                for (idx, w) in wires.iter().enumerate() {
+                    if let Some((pairs, z)) = w.to_pairs_and_z(out_vocab) {
+                        let entropy_nats =
+                            entropy_from_compact_pairs(&pairs, z, inv_temps[idx]);
+                        rows.push(Dsv41CompactRow {
+                            pairs,
+                            sum_exp_all: z,
+                            entropy_nats,
+                        });
+                    } else {
+                        rows.push(Dsv41CompactRow {
+                            pairs: Vec::new(),
+                            sum_exp_all: 0.0,
+                            entropy_nats: 0.0,
+                        });
+                    }
+                }
+                Ok((
+                    Dsv41HeadOutput::Compact(rows),
+                    h2d_bytes + n_logit_rows * core::mem::size_of::<Dsv41Hist1024Wire>(),
                 ))
             }
         }
@@ -5524,6 +5737,7 @@ impl Dsv41Runtime {
                     pf_prof.record_sub(sub_idx, 3, &self.stream)?;
 
                     let t_post = Instant::now();
+                    let use_ddio_sub = self.can_use_ddio_post_attn(nt) && sub0 == 0 && sub_m == nt;
                     self.run_or_capture_post_attn(
                         dg_target,
                         nt,
@@ -5532,31 +5746,48 @@ impl Dsv41Runtime {
                         sub_m,
                         defer_hc_ffn,
                         use_dg,
+                        use_ddio_sub,
                         &mut cap,
                     )?;
 
-                    self.ev_router_ready.record(&self.stream)?;
-                    self.stream_d2h.wait_event(&self.ev_router_ready)?;
                     let ids_off = sub0 * self.cfg.n_expert_used;
                     let ids_n = sub_m * self.cfg.n_expert_used;
                     let cur_off = sub0 * d;
                     let cur_n = sub_m * d;
                     let dl_logits = cp_dec.cache_prior_active && sub0 == 0 && sub_m <= 8;
                     let logits_n = if dl_logits { sub_m * self.cfg.n_expert } else { 0 };
-                    // SAFETY: pinned D2H buffers are sized for max_chunk tokens (pin_moe_logits for 8 * n_expert f32) and slices are disjoint per subchunk.
-                    unsafe {
-                        let id_sl = core::slice::from_raw_parts_mut((self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off), ids_n);
-                        let w_sl = core::slice::from_raw_parts_mut((self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off), ids_n);
-                        let c_sl = core::slice::from_raw_parts_mut((self.pin_cur.as_mut_ptr() as *mut f32).add(cur_off), cur_n);
-                        self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
-                        self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
-                        self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
+                    if use_ddio_sub {
+                        self.mailbox_seq = self.mailbox_seq.saturating_add(1);
                         if dl_logits {
-                            let lg_sl = core::slice::from_raw_parts_mut(
-                                self.pin_moe_logits.as_mut_ptr() as *mut f32,
-                                logits_n,
-                            );
-                            self.moe_logits.download_at_async(0, lg_sl, &self.stream_d2h)?;
+                            self.ev_router_ready.record(&self.stream)?;
+                            self.stream_d2h.wait_event(&self.ev_router_ready)?;
+                            // SAFETY: pin_moe_logits holds 8 * n_expert f32 elements and sub_m <= 8.
+                            unsafe {
+                                let lg_sl = core::slice::from_raw_parts_mut(
+                                    self.pin_moe_logits.as_mut_ptr() as *mut f32,
+                                    logits_n,
+                                );
+                                self.moe_logits.download_at_async(0, lg_sl, &self.stream_d2h)?;
+                            }
+                        }
+                    } else {
+                        self.ev_router_ready.record(&self.stream)?;
+                        self.stream_d2h.wait_event(&self.ev_router_ready)?;
+                        // SAFETY: pinned D2H buffers are sized for max_chunk tokens (pin_moe_logits for 8 * n_expert f32) and slices are disjoint per subchunk.
+                        unsafe {
+                            let id_sl = core::slice::from_raw_parts_mut((self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off), ids_n);
+                            let w_sl = core::slice::from_raw_parts_mut((self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off), ids_n);
+                            let c_sl = core::slice::from_raw_parts_mut((self.pin_cur.as_mut_ptr() as *mut f32).add(cur_off), cur_n);
+                            self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
+                            self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
+                            self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
+                            if dl_logits {
+                                let lg_sl = core::slice::from_raw_parts_mut(
+                                    self.pin_moe_logits.as_mut_ptr() as *mut f32,
+                                    logits_n,
+                                );
+                                self.moe_logits.download_at_async(0, lg_sl, &self.stream_d2h)?;
+                            }
                         }
                     }
                     self.phase_telemetry.pcie_bytes_moved = self
@@ -5601,7 +5832,11 @@ impl Dsv41Runtime {
             pf_prof.record_tail(0, &self.stream)?;
 
             let t_moe = Instant::now();
-            self.ev_d2h_done.record(&self.stream_d2h)?;
+            let use_ddio_layer = self.can_use_ddio_post_attn(nt);
+            let need_d2h_sync = !use_ddio_layer || cp_dec.cache_prior_active;
+            if need_d2h_sync {
+                self.ev_d2h_done.record(&self.stream_d2h)?;
+            }
             if il == 0 && async_engram {
                 let te = Instant::now();
                 for ei in 0..self.cfg.ple_layers.len() {
@@ -5625,7 +5860,22 @@ impl Dsv41Runtime {
                 )?;
             }
             let t_sync = Instant::now();
-            self.ev_d2h_done.synchronize()?;
+            if use_ddio_layer {
+                self.host_mailbox.host_ref().wait_for_seq(
+                    self.mailbox_seq,
+                    Duration::from_millis(DSV41_MAILBOX_TIMEOUT_MS),
+                )?;
+                if need_d2h_sync {
+                    self.ev_d2h_done.synchronize()?;
+                }
+                self.phase_telemetry.ddio_mailbox_layers = self
+                    .phase_telemetry
+                    .ddio_mailbox_layers
+                    .saturating_add(1);
+                self.ddio_mailbox_layers_total = self.ddio_mailbox_layers_total.saturating_add(1);
+            } else {
+                self.ev_d2h_done.synchronize()?;
+            }
             let sync_us = t_sync.elapsed().as_micros() as u64;
             if self.profile_phases {
                 self.stats.router_sync_us += sync_us;
@@ -5633,7 +5883,7 @@ impl Dsv41Runtime {
             self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sync_us);
 
             let cur_len = nt * d;
-            self.populate_layer_routing_from_host(il, nt, cp_dec)?;
+            self.populate_layer_routing_from_host(il, nt, cp_dec, use_ddio_layer)?;
 
             self.sync_soa_repack_on_main_stream()?;
             let mut n_cpu = 0usize;
@@ -5731,6 +5981,7 @@ impl Dsv41Runtime {
                     cur_len,
                     defer_hc_ffn,
                     use_dg,
+                    use_ddio_layer,
                     do_gpu_prof,
                     &mut cap,
                 )?;
@@ -5769,6 +6020,7 @@ impl Dsv41Runtime {
                     cur_len,
                     defer_hc_ffn,
                     use_dg,
+                    use_ddio_layer,
                     &mut cap,
                 )?;
             } else {
@@ -5780,6 +6032,7 @@ impl Dsv41Runtime {
                     cur_len,
                     defer_hc_ffn,
                     use_dg,
+                    use_ddio_layer,
                     &mut cap,
                     &pf_prof,
                 )?;
@@ -5881,8 +6134,12 @@ impl Dsv41Runtime {
                 self.inp_buf.download_at_async(((nt - 1) * hc * d) * 4, &mut dbg, &self.stream)?;
                 self.stream.synchronize()?;
                 let l2: f64 = dbg.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
-                // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_ids for this layer.
-                let ids_sl = unsafe { pin_slice::<u32>(&self.pin_ids, nt * self.cfg.n_expert_used) };
+                let ids_sl: &[u32] = if use_ddio_layer {
+                    &self.host_mailbox.host_ref().topk_ids[..nt * self.cfg.n_expert_used]
+                } else {
+                    // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_ids for this layer.
+                    unsafe { pin_slice::<u32>(&self.pin_ids, nt * self.cfg.n_expert_used) }
+                };
                 eprintln!("[debug il={il:2}] top_ids={:?} inpL_l2={l2:.4} head={:?}", &ids_sl[(nt - 1) * 6..nt * 6], &dbg[..4]);
             }
         }
@@ -6086,7 +6343,9 @@ impl Dsv41Runtime {
         if nt == 0 {
             return Ok(match readout {
                 Dsv41HeadReadout::Full => Dsv41HeadOutput::Full(Vec::new()),
-                Dsv41HeadReadout::CompactGreedy { .. } | Dsv41HeadReadout::CompactTopK64 { .. } => {
+                Dsv41HeadReadout::CompactGreedy { .. }
+                | Dsv41HeadReadout::CompactTopK64 { .. }
+                | Dsv41HeadReadout::CompactHist1024 { .. } => {
                     Dsv41HeadOutput::Compact(Vec::new())
                 }
             });
@@ -6552,6 +6811,7 @@ impl Dsv41Runtime {
                 self.phase_telemetry.kv_attn_us = self.phase_telemetry.kv_attn_us.saturating_add(attn_us);
 
                 let t_post = Instant::now();
+                let use_ddio_sub = self.can_use_ddio_post_attn(nt) && sub0 == 0 && sub_m == nt;
                 self.run_or_capture_post_attn(
                     dg_target,
                     nt,
@@ -6560,30 +6820,47 @@ impl Dsv41Runtime {
                     sub_m,
                     defer_hc_ffn,
                     use_dg,
+                    use_ddio_sub,
                     &mut cap,
                 )?;
-                self.ev_router_ready.record(&self.stream)?;
-                self.stream_d2h.wait_event(&self.ev_router_ready)?;
                 let ids_off = sub0 * self.cfg.n_expert_used;
                 let ids_n = sub_m * self.cfg.n_expert_used;
                 let cur_off = sub0 * d;
                 let cur_n = sub_m * d;
                 let dl_logits = cp_dec.cache_prior_active && sub0 == 0 && sub_m <= 8;
                 let logits_n = if dl_logits { sub_m * self.cfg.n_expert } else { 0 };
-                // SAFETY: pinned D2H buffers are sized for max_chunk tokens (pin_moe_logits for 8 * n_expert f32) and slices are disjoint per subchunk.
-                unsafe {
-                    let id_sl = core::slice::from_raw_parts_mut((self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off), ids_n);
-                    let w_sl = core::slice::from_raw_parts_mut((self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off), ids_n);
-                    let c_sl = core::slice::from_raw_parts_mut((self.pin_cur.as_mut_ptr() as *mut f32).add(cur_off), cur_n);
-                    self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
-                    self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
-                    self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
+                if use_ddio_sub {
+                    self.mailbox_seq = self.mailbox_seq.saturating_add(1);
                     if dl_logits {
-                        let lg_sl = core::slice::from_raw_parts_mut(
-                            self.pin_moe_logits.as_mut_ptr() as *mut f32,
-                            logits_n,
-                        );
-                        self.moe_logits.download_at_async(0, lg_sl, &self.stream_d2h)?;
+                        self.ev_router_ready.record(&self.stream)?;
+                        self.stream_d2h.wait_event(&self.ev_router_ready)?;
+                        // SAFETY: pin_moe_logits holds 8 * n_expert f32 elements and sub_m <= 8.
+                        unsafe {
+                            let lg_sl = core::slice::from_raw_parts_mut(
+                                self.pin_moe_logits.as_mut_ptr() as *mut f32,
+                                logits_n,
+                            );
+                            self.moe_logits.download_at_async(0, lg_sl, &self.stream_d2h)?;
+                        }
+                    }
+                } else {
+                    self.ev_router_ready.record(&self.stream)?;
+                    self.stream_d2h.wait_event(&self.ev_router_ready)?;
+                    // SAFETY: pinned D2H buffers are sized for max_chunk tokens (pin_moe_logits for 8 * n_expert f32) and slices are disjoint per subchunk.
+                    unsafe {
+                        let id_sl = core::slice::from_raw_parts_mut((self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off), ids_n);
+                        let w_sl = core::slice::from_raw_parts_mut((self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off), ids_n);
+                        let c_sl = core::slice::from_raw_parts_mut((self.pin_cur.as_mut_ptr() as *mut f32).add(cur_off), cur_n);
+                        self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
+                        self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
+                        self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
+                        if dl_logits {
+                            let lg_sl = core::slice::from_raw_parts_mut(
+                                self.pin_moe_logits.as_mut_ptr() as *mut f32,
+                                logits_n,
+                            );
+                            self.moe_logits.download_at_async(0, lg_sl, &self.stream_d2h)?;
+                        }
                     }
                 }
                 self.phase_telemetry.pcie_bytes_moved = self
@@ -6613,7 +6890,11 @@ impl Dsv41Runtime {
             }
 
             let t_moe = Instant::now();
-            self.ev_d2h_done.record(&self.stream_d2h)?;
+            let use_ddio_layer = self.can_use_ddio_post_attn(nt);
+            let need_d2h_sync = !use_ddio_layer || cp_dec.cache_prior_active;
+            if need_d2h_sync {
+                self.ev_d2h_done.record(&self.stream_d2h)?;
+            }
             if il == 0 && async_engram {
                 let te = Instant::now();
                 for ei in 0..self.cfg.ple_layers.len() {
@@ -6637,7 +6918,22 @@ impl Dsv41Runtime {
                 )?;
             }
             let t_sync = Instant::now();
-            self.ev_d2h_done.synchronize()?;
+            if use_ddio_layer {
+                self.host_mailbox.host_ref().wait_for_seq(
+                    self.mailbox_seq,
+                    Duration::from_millis(DSV41_MAILBOX_TIMEOUT_MS),
+                )?;
+                if need_d2h_sync {
+                    self.ev_d2h_done.synchronize()?;
+                }
+                self.phase_telemetry.ddio_mailbox_layers = self
+                    .phase_telemetry
+                    .ddio_mailbox_layers
+                    .saturating_add(1);
+                self.ddio_mailbox_layers_total = self.ddio_mailbox_layers_total.saturating_add(1);
+            } else {
+                self.ev_d2h_done.synchronize()?;
+            }
             let sync_us = t_sync.elapsed().as_micros() as u64;
             if self.profile_phases {
                 self.stats.router_sync_us += sync_us;
@@ -6645,7 +6941,7 @@ impl Dsv41Runtime {
             self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sync_us);
 
             let cur_len = nt * d;
-            self.populate_layer_routing_from_host(il, nt, cp_dec)?;
+            self.populate_layer_routing_from_host(il, nt, cp_dec, use_ddio_layer)?;
 
             self.sync_soa_repack_on_main_stream()?;
             let mut n_cpu = 0usize;
@@ -6743,6 +7039,7 @@ impl Dsv41Runtime {
                     cur_len,
                     defer_hc_ffn,
                     use_dg,
+                    use_ddio_layer,
                     false,
                     &mut cap,
                 )?;
@@ -6781,6 +7078,7 @@ impl Dsv41Runtime {
                     cur_len,
                     defer_hc_ffn,
                     use_dg,
+                    use_ddio_layer,
                     &mut cap,
                 )?;
             } else {
@@ -6792,6 +7090,7 @@ impl Dsv41Runtime {
                     cur_len,
                     defer_hc_ffn,
                     use_dg,
+                    use_ddio_layer,
                     &mut cap,
                     &pf_prof,
                 )?;
@@ -6898,7 +7197,9 @@ impl Dsv41Runtime {
             self.pace_dax_thermal_after_step();
             return Ok(match readout {
                 Dsv41HeadReadout::Full => Dsv41HeadOutput::Full(Vec::new()),
-                Dsv41HeadReadout::CompactGreedy { .. } | Dsv41HeadReadout::CompactTopK64 { .. } => {
+                Dsv41HeadReadout::CompactGreedy { .. }
+                | Dsv41HeadReadout::CompactTopK64 { .. }
+                | Dsv41HeadReadout::CompactHist1024 { .. } => {
                     Dsv41HeadOutput::Compact(Vec::new())
                 }
             });
@@ -7111,6 +7412,7 @@ impl Dsv41Runtime {
         il: usize,
         nt: usize,
         cp_dec: DaxCachePriorDecision,
+        use_ddio: bool,
     ) -> Result<(), String> {
         let ids_len = nt * self.cfg.n_expert_used;
         self.access_eids.clear();
@@ -7174,10 +7476,18 @@ impl Dsv41Runtime {
             }
             return Ok(());
         }
-        // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_ids.
-        let ids_sl = unsafe { pin_slice::<u32>(&self.pin_ids, ids_len) };
-        // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_weights.
-        let wts_sl = unsafe { pin_slice::<f32>(&self.pin_weights, ids_len) };
+        let (ids_sl, wts_sl): (&[u32], &[f32]) = if use_ddio {
+            let mb = self.host_mailbox.host_ref();
+            (&mb.topk_ids[..ids_len], &mb.topk_weights[..ids_len])
+        } else {
+            // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_ids and pin_weights.
+            unsafe {
+                (
+                    pin_slice::<u32>(&self.pin_ids, ids_len),
+                    pin_slice::<f32>(&self.pin_weights, ids_len),
+                )
+            }
+        };
         for t in 0..nt {
             for k in 0..self.cfg.n_expert_used {
                 let idx = t * self.cfg.n_expert_used + k;

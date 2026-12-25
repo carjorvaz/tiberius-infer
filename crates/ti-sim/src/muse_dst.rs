@@ -395,6 +395,7 @@ fn run_static_config_and_vram_invariants() -> Result<u64, SimFailure> {
             enable_hybridspec: use_df,
             enable_cuda_graphs: true,
             deterministic: false,
+            hist1024_sampling: true,
         };
         let b = plan_muse_vram_budget(
             &cfg,
@@ -434,6 +435,7 @@ fn run_static_config_and_vram_invariants() -> Result<u64, SimFailure> {
         enable_hybridspec: true,
         enable_cuda_graphs: true,
         deterministic: false,
+        hist1024_sampling: true,
     };
     let over_err = plan_muse_vram_budget(&cfg, &tmap, Some(&dcfg), Some(&dmap), &rt_over).is_err();
     check_invariant(
@@ -905,6 +907,7 @@ fn run_gguf_config_roundtrip_seed(seed: u64) -> Result<(u64, u64), SimFailure> {
             enable_hybridspec: true,
             enable_cuda_graphs: true,
             deterministic: false,
+            hist1024_sampling: true,
         };
         let budget = plan_muse_vram_budget(&cfg, &tmap, Some(&dcfg), Some(&dmap), &rt)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, mi as u64, "budget", e))?;

@@ -1332,23 +1332,30 @@ fn run_bmc_wave_a7_ptx_kernel_table() -> Result<BmcStats, SimFailure> {
         .all(|s| s.total_smem_bytes() == 0);
     let no_reverted_i8tc = !names.contains("k_muse_gemm_q4_k_swiglu_q8_1_i8tc_m16")
         && !names.contains("k_muse_gemm_iq3_s_q8_1_i8tc_m16");
+    let hist1024_present = MUSE_KERNEL_SMEM_TABLE
+        .iter()
+        .any(|s| s.name == "k_muse_logits_hist1024_s1" && s.total_smem_bytes() <= 128)
+        && MUSE_KERNEL_SMEM_TABLE
+            .iter()
+            .any(|s| s.name == "k_muse_logits_hist1024_s2" && s.total_smem_bytes() <= 8_192);
     check_invariant(
         SUITE,
         scenario,
         0,
         1,
-        MUSE_KERNEL_SMEM_TABLE.len() == 119
+        MUSE_KERNEL_SMEM_TABLE.len() == 121
             && all_unique
             && max_smem <= MUSE_MAX_CTA_SMEM_BYTES
             && MUSE_MAX_CTA_SMEM_BYTES <= MUSE_SM75_SMEM_CAP_BYTES
             && all_gsq_present
             && all_q4k_present
             && all_zero_smem
-            && no_reverted_i8tc,
-        "MUSE_KERNEL_SMEM_TABLE registers all 119 unique sm_75 kernels (28 zero-SMEM GSQ-RCO GEMVs + 5 zero-SMEM Q4_K GEMVs) within <=14,336 B SMEM cap",
+            && no_reverted_i8tc
+            && hist1024_present,
+        "MUSE_KERNEL_SMEM_TABLE registers all 121 unique sm_75 kernels (28 zero-SMEM GSQ-RCO GEMVs + 5 zero-SMEM Q4_K GEMVs + 2 HD-04 hist1024) within <=14,336 B SMEM cap",
         || {
             format!(
-                "len={} unique={all_unique} max_smem={max_smem} gsq={all_gsq_present} q4k={all_q4k_present} zero_smem={all_zero_smem} no_i8tc={no_reverted_i8tc}",
+                "len={} unique={all_unique} max_smem={max_smem} gsq={all_gsq_present} q4k={all_q4k_present} zero_smem={all_zero_smem} no_i8tc={no_reverted_i8tc} hist1024={hist1024_present}",
                 MUSE_KERNEL_SMEM_TABLE.len()
             )
         },

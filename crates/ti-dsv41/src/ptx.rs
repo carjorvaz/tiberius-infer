@@ -36,11 +36,17 @@ pub const DSV41_COMPACT_LOGITS_TOP_K: usize = 64;
 pub const DSV41_COMPACT_LOGITS_PARTS: usize = 64;
 pub const DSV41_ARGMAX_PROB_PARTS: usize = 64;
 pub const DSV41_SHORTLIST_MAX_VOCAB: usize = 32_768;
+pub const DSV41_HIST1024_BINS: usize = 1024;
+pub const DSV41_HIST1024_PARTS: usize = 64;
+pub const DSV41_HIST1024_MAX_CANDS: usize = 2048;
+pub const DSV41_HIST1024_RANGE_LOGITS: f32 = 16.0;
 
 pub const DSV41_ARGMAX_PROB_S1_SMEM_BYTES: u32 = 128;
 pub const DSV41_ARGMAX_PROB_S2_SMEM_BYTES: u32 = 64;
 pub const DSV41_LOGITS_TOPK64_Z_S1_SMEM_BYTES: u32 = 656;
 pub const DSV41_LOGITS_TOPK64_Z_S2_SMEM_BYTES: u32 = 624;
+pub const DSV41_LOGITS_HIST1024_S1_SMEM_BYTES: u32 = 128;
+pub const DSV41_LOGITS_HIST1024_S2_SMEM_BYTES: u32 = 8192;
 pub const DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES: u32 = 0;
 
 pub const DSV41_K_LORA_ADD_R8_F32: &str = "k_lora_add_r8_f32";
@@ -51,6 +57,8 @@ pub const DSV41_K_ARGMAX_PROB_S1: &str = "k_dsv41_argmax_prob_s1";
 pub const DSV41_K_ARGMAX_PROB_S2: &str = "k_dsv41_argmax_prob_s2";
 pub const DSV41_K_LOGITS_TOPK64_Z_S1: &str = "k_dsv41_logits_topk64_z_s1";
 pub const DSV41_K_LOGITS_TOPK64_Z_S2: &str = "k_dsv41_logits_topk64_z_s2";
+pub const DSV41_K_LOGITS_HIST1024_S1: &str = "k_dsv41_logits_hist1024_s1";
+pub const DSV41_K_LOGITS_HIST1024_S2: &str = "k_dsv41_logits_hist1024_s2";
 pub const DSV41_K_LM_HEAD_SHORTLIST_Q5_K: &str = "k_dsv41_lm_head_shortlist_q5_k";
 pub const DSV41_K_LM_HEAD_SHORTLIST_Q6_K: &str = "k_dsv41_lm_head_shortlist_q6_k";
 pub const DSV41_K_LM_HEAD_SHORTLIST_Q8_0: &str = "k_dsv41_lm_head_shortlist_q8_0";
@@ -112,6 +120,16 @@ pub const DSV41_COMPACT_SHORTLIST_KERNEL_SMEM_TABLE: &[Dsv41KernelSmemSpec] = &[
     Dsv41KernelSmemSpec {
         name: DSV41_K_LOGITS_TOPK64_Z_S2,
         static_smem_bytes: DSV41_LOGITS_TOPK64_Z_S2_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LOGITS_HIST1024_S1,
+        static_smem_bytes: DSV41_LOGITS_HIST1024_S1_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LOGITS_HIST1024_S2,
+        static_smem_bytes: DSV41_LOGITS_HIST1024_S2_SMEM_BYTES,
         dynamic_smem_bytes: 0,
     },
     Dsv41KernelSmemSpec {
@@ -525,10 +543,69 @@ impl Default for Dsv41ArgmaxProbWire {
     }
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub struct Dsv41Hist1024Wire {
+    pub sum_exp_all: f64,
+    pub global_max: f32,
+    pub cutoff_bin: i32,
+    pub count: u32,
+    pub overflow: u32,
+    pub log_z: f64,
+    pub ids: [i32; DSV41_HIST1024_MAX_CANDS],
+    pub vals: [f32; DSV41_HIST1024_MAX_CANDS],
+}
+
+impl Default for Dsv41Hist1024Wire {
+    fn default() -> Self {
+        Self {
+            sum_exp_all: 0.0,
+            global_max: f32::NEG_INFINITY,
+            cutoff_bin: 0,
+            count: 0,
+            overflow: 1,
+            log_z: 0.0,
+            ids: [-1; DSV41_HIST1024_MAX_CANDS],
+            vals: [f32::NEG_INFINITY; DSV41_HIST1024_MAX_CANDS],
+        }
+    }
+}
+
+impl Dsv41Hist1024Wire {
+    #[inline]
+    pub const fn is_overflow(&self) -> bool {
+        self.overflow != 0 || (self.count as usize) > DSV41_HIST1024_MAX_CANDS
+    }
+
+    pub fn to_pairs_and_z(&self, vocab_size: usize) -> Option<(Vec<(usize, f32)>, f64)> {
+        if self.is_overflow() || !self.sum_exp_all.is_finite() || self.sum_exp_all <= 0.0 {
+            return None;
+        }
+        let n = (self.count as usize).min(DSV41_HIST1024_MAX_CANDS);
+        if n == 0 {
+            return None;
+        }
+        let mut pairs = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = self.ids[i];
+            let v = self.vals[i];
+            if id >= 0 && (id as usize) < vocab_size && v.is_finite() {
+                pairs.push((id as usize, v));
+            }
+        }
+        if pairs.is_empty() {
+            return None;
+        }
+        Some((pairs, self.sum_exp_all))
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<Dsv41CompactLogitsWire>() == 528);
 const _: () = assert!(core::mem::align_of::<Dsv41CompactLogitsWire>() == 16);
 const _: () = assert!(core::mem::size_of::<Dsv41ArgmaxProbWire>() == 24);
 const _: () = assert!(core::mem::align_of::<Dsv41ArgmaxProbWire>() == 8);
+const _: () = assert!(core::mem::size_of::<Dsv41Hist1024Wire>() == 16416);
+const _: () = assert!(core::mem::align_of::<Dsv41Hist1024Wire>() == 16);
 
 #[inline]
 const fn align256_usize(n: usize) -> usize {
@@ -611,11 +688,46 @@ impl Dsv41ArgmaxProbScratchLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dsv41Hist1024ScratchLayout {
+    pub part_max_off: usize,
+    pub part_sum_off: usize,
+    pub part_best_id_off: usize,
+    pub total_bytes: usize,
+    pub n_parts: usize,
+}
+
+impl Dsv41Hist1024ScratchLayout {
+    pub const fn with_parts(max_m: usize, n_parts: usize) -> Self {
+        let parts = if n_parts == 0 { 1 } else { n_parts };
+        let m_eff = if max_m == 0 { 1 } else { max_m };
+        let f32_bytes = align256_usize(m_eff.saturating_mul(parts).saturating_mul(4));
+        let f64_bytes = align256_usize(m_eff.saturating_mul(parts).saturating_mul(8));
+        let part_max_off = 0;
+        let part_sum_off = f32_bytes;
+        let part_best_id_off = part_sum_off.saturating_add(f64_bytes);
+        let total_bytes = part_best_id_off.saturating_add(f32_bytes);
+        Self {
+            part_max_off,
+            part_sum_off,
+            part_best_id_off,
+            total_bytes,
+            n_parts: parts,
+        }
+    }
+
+    pub const fn for_batch(max_m: usize) -> Self {
+        Self::with_parts(max_m, DSV41_HIST1024_PARTS)
+    }
+}
+
 pub struct Dsv41CompactShortlistPtx {
     pub argmax_prob_s1: CudaFunction,
     pub argmax_prob_s2: CudaFunction,
     pub logits_topk64_z_s1: CudaFunction,
     pub logits_topk64_z_s2: CudaFunction,
+    pub logits_hist1024_s1: CudaFunction,
+    pub logits_hist1024_s2: CudaFunction,
     pub lm_head_shortlist_q5_k: CudaFunction,
     pub lm_head_shortlist_q6_k: CudaFunction,
     pub lm_head_shortlist_q8_0: CudaFunction,
@@ -635,6 +747,8 @@ impl Dsv41CompactShortlistPtx {
             argmax_prob_s2: module.function(DSV41_K_ARGMAX_PROB_S2)?,
             logits_topk64_z_s1: module.function(DSV41_K_LOGITS_TOPK64_Z_S1)?,
             logits_topk64_z_s2: module.function(DSV41_K_LOGITS_TOPK64_Z_S2)?,
+            logits_hist1024_s1: module.function(DSV41_K_LOGITS_HIST1024_S1)?,
+            logits_hist1024_s2: module.function(DSV41_K_LOGITS_HIST1024_S2)?,
             lm_head_shortlist_q5_k: module.function(DSV41_K_LM_HEAD_SHORTLIST_Q5_K)?,
             lm_head_shortlist_q6_k: module.function(DSV41_K_LM_HEAD_SHORTLIST_Q6_K)?,
             lm_head_shortlist_q8_0: module.function(DSV41_K_LM_HEAD_SHORTLIST_Q8_0)?,
@@ -804,6 +918,91 @@ impl Dsv41CompactShortlistPtx {
         // SAFETY: Parameter layout matches k_dsv41_logits_topk64_z_s2 ABI and Dsv41CompactLogitsWireDevice.
         unsafe {
             self.logits_topk64_z_s2
+                .launch((grid_m, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn logits_hist1024(
+        &self,
+        logits: CUdeviceptr,
+        inv_temps: CUdeviceptr,
+        top_ps: CUdeviceptr,
+        top_ks: CUdeviceptr,
+        scalar_inv_temp: f32,
+        scalar_top_p: f32,
+        scalar_top_k: u32,
+        scratch: CUdeviceptr,
+        layout: Dsv41Hist1024ScratchLayout,
+        out_wire: CUdeviceptr,
+        m: usize,
+        vocab: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if vocab == 0 {
+            return Err("logits_hist1024 requires vocab > 0".to_string());
+        }
+        if layout.n_parts == 0 || layout.n_parts > 256 {
+            return Err(format!(
+                "logits_hist1024 requires n_parts in 1..=256, got {}",
+                layout.n_parts
+            ));
+        }
+        let grid_parts = to_u32_nonzero(layout.n_parts, "n_parts")?;
+        let grid_m = to_u32_nonzero(m, "m")?;
+        let mut l_p = logits;
+        let mut it_p = inv_temps;
+        let mut tp_p = top_ps;
+        let mut tk_p = top_ks;
+        let mut sc_it = scalar_inv_temp;
+        let mut sc_tp = scalar_top_p;
+        let mut sc_tk = scalar_top_k;
+        let mut pm_p = scratch.wrapping_add(layout.part_max_off as u64);
+        let mut ps_p = scratch.wrapping_add(layout.part_sum_off as u64);
+        let mut pi_p = scratch.wrapping_add(layout.part_best_id_off as u64);
+        let mut out_p = out_wire;
+        let mut m_i = to_i32(m, "m")?;
+        let mut np_i = to_i32(layout.n_parts, "n_parts")?;
+        let mut v_i = to_i32(vocab, "vocab")?;
+
+        let mut p1 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut sc_it as *mut f32 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_logits_hist1024_s1 ABI and validated scratch partitions.
+        unsafe {
+            self.logits_hist1024_s1
+                .launch((grid_parts, grid_m, 1), (256, 1, 1), 0, stream, &mut p1)?;
+        }
+
+        let mut p2 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut tp_p as *mut u64 as *mut c_void,
+            &mut tk_p as *mut u64 as *mut c_void,
+            &mut sc_it as *mut f32 as *mut c_void,
+            &mut sc_tp as *mut f32 as *mut c_void,
+            &mut sc_tk as *mut u32 as *mut c_void,
+            &mut out_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut np_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_logits_hist1024_s2 ABI and Dsv41Hist1024WireDevice.
+        unsafe {
+            self.logits_hist1024_s2
                 .launch((grid_m, 1, 1), (256, 1, 1), 0, stream, &mut p2)
         }
     }

@@ -26,7 +26,7 @@ use crate::forward_cpu::{
     argmax_logits, dflash2_draft_block_cpu, dflash2_inject_cpu, forward_token_cpu,
     DFlash2CpuModel, DFlash2KvCache, MuseCpuModel, MuseKvCache,
 };
-use crate::ptx::MusePtx;
+use crate::ptx::{MusePtx, MUSE_HIST1024_MAX_CANDS, MUSE_LOGITS_TOPK_MAX};
 
 use cuda_graphs::MuseDecodeGraphs;
 pub use gpu_exec::{
@@ -366,6 +366,7 @@ impl MuseRuntime {
 
         let effective_max_context = kv_pool_gpu.full_slots_per_seq.min(rt_cfg.max_context);
         let enable_graphs = env_bool_default("TI_MUSE_CUDA_GRAPHS", rt_cfg.enable_cuda_graphs);
+        rt_cfg.hist1024_sampling = env_bool_default("TI_MUSE_HIST1024", rt_cfg.hist1024_sampling);
         let use_int8_tc = env_bool_default("TI_MUSE_INT8_TC", true);
         let prefer_f16_tc_prefill = env_bool_default("TI_MUSE_PREFILL_F16_TC", true);
         let use_queue_draft = env_bool_default("TI_MUSE_QUEUE_DRAFT", weights.token_embd.is_gpu());
@@ -531,6 +532,10 @@ impl MuseRuntime {
     #[inline]
     pub fn runtime_config(&self) -> &MuseRuntimeConfig {
         &self.rt_cfg
+    }
+
+    pub fn hist1024_sampling(&self) -> bool {
+        self.rt_cfg.hist1024_sampling
     }
 
     #[inline]
@@ -1727,9 +1732,38 @@ impl MuseRuntime {
         let all_greedy_no_pen = row_sampling
             .iter()
             .all(|sp| (sp.temperature <= 0.0 || sp.top_k == 1) && !sp.has_penalties());
+        let wants_hist1024 = !all_greedy_no_pen
+            && self.rt_cfg.hist1024_sampling
+            && row_sampling.iter().any(|sp| {
+                !sp.has_penalties()
+                    && sp.temperature > 0.0
+                    && ((sp.top_k == 0 && sp.top_p < 1.0)
+                        || (sp.top_k > MUSE_LOGITS_TOPK_MAX && sp.top_k <= MUSE_HIST1024_MAX_CANDS))
+            });
         let mut inv_stack = [0.0f32; MAX_LOGIT_ROWS];
         let (head_mode, inv_temps): (MuseHeadMode, &[f32]) = if all_greedy_no_pen {
             (MuseHeadMode::ArgmaxOnly, &[])
+        } else if wants_hist1024 {
+            let mut tp_stack = [1.0f32; MAX_LOGIT_ROWS];
+            let mut tk_stack = [0u32; MAX_LOGIT_ROWS];
+            for (idx, sp) in row_sampling.iter().enumerate() {
+                if sp.has_penalties() || sp.temperature <= 0.0 || sp.top_k == 1 {
+                    inv_stack[idx] = 0.0;
+                    tp_stack[idx] = 1.0;
+                    tk_stack[idx] = 1;
+                } else {
+                    inv_stack[idx] = 1.0 / sp.temperature.max(1e-5);
+                    tp_stack[idx] = sp.top_p.clamp(1e-6, 1.0);
+                    tk_stack[idx] = sp.top_k.min(u32::MAX as usize) as u32;
+                }
+            }
+            if let RuntimeBackend::Gpu(g) = &mut self.backend {
+                g.scratch.set_pending_hist1024_params(
+                    &tp_stack[..row_sampling.len()],
+                    &tk_stack[..row_sampling.len()],
+                );
+            }
+            (MuseHeadMode::Hist1024, &inv_stack[..row_sampling.len()])
         } else {
             for (dst, sp) in inv_stack
                 .iter_mut()

@@ -761,6 +761,7 @@ pub struct MuseRuntimeConfig {
     pub enable_hybridspec: bool,
     pub enable_cuda_graphs: bool,
     pub deterministic: bool,
+    pub hist1024_sampling: bool,
 }
 
 impl Default for MuseRuntimeConfig {
@@ -775,11 +776,45 @@ impl Default for MuseRuntimeConfig {
             enable_hybridspec: true,
             enable_cuda_graphs: true,
             deterministic: false,
+            hist1024_sampling: false,
         }
     }
 }
 
 impl MuseRuntimeConfig {
+    pub fn parse_hist1024_env_with<F>(mut get: F) -> Result<bool, String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let Some(raw) = get("TI_MUSE_HIST1024") else {
+            return Ok(false);
+        };
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "" | "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid TI_MUSE_HIST1024={raw:?} (expected 1|0|true|false|on|off)"
+            )),
+        }
+    }
+
+    pub fn hist1024_from_env() -> Result<bool, String> {
+        Self::parse_hist1024_env_with(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_env_with<F>(get: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+        cfg.hist1024_sampling = Self::parse_hist1024_env_with(get)?;
+        Ok(cfg)
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_env_with(|k| std::env::var(k).ok())
+    }
     pub fn validate(&self, cfg: &MuseConfig) -> Result<(), String> {
         if self.max_context == 0 || self.max_context > cfg.max_context {
             return Err(format!(

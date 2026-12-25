@@ -2323,6 +2323,7 @@ pub use crate::lora_dst::run_bmc_lora;
 pub use crate::nemosand_oracle::run_bmc_nemosand;
 pub use crate::ortho_proj_oracle::run_bmc_ortho_proj;
 pub use crate::router_steer_oracle::run_bmc_router_steer;
+pub use crate::wave_a10_oracle::run_bmc_wave_a10;
 
 pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
@@ -2341,7 +2342,8 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let ortho = run_bmc_ortho_proj()?;
     let nemosand = run_bmc_nemosand()?;
     let router_steer = run_bmc_router_steer()?;
-    report.seeds_run = 15;
+    let wave_a10 = run_bmc_wave_a10()?;
+    report.seeds_run = 16;
     report.ticks_total = kv.transitions_checked
         + sched.transitions_checked
         + moe.transitions_checked
@@ -2356,7 +2358,8 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + server.transitions_checked
         + ortho.transitions_checked
         + nemosand.transitions_checked
-        + router_steer.transitions_checked;
+        + router_steer.transitions_checked
+        + wave_a10.transitions_checked;
     report.checks_passed = kv.checks_passed
         + sched.checks_passed
         + moe.checks_passed
@@ -2371,6 +2374,7 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + server.checks_passed
         + ortho.checks_passed
         + nemosand.checks_passed
-        + router_steer.checks_passed;
+        + router_steer.checks_passed
+        + wave_a10.checks_passed;
     Ok(report)
 }

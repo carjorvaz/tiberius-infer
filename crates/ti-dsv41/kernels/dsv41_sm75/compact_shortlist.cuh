@@ -1352,4 +1352,387 @@ __global__ void __launch_bounds__(128, 2) k_dsv41_lm_head_shortlist_f32(
     DSV41_SHORTLIST_DISPATCH(M, dsv41_shortlist_f32_row, w_ptr, X, Y);
 }
 
+struct __align__(16) Dsv41Hist1024WireDevice {
+    double sum_exp_all;
+    float global_max;
+    int32_t cutoff_bin;
+    uint32_t count;
+    uint32_t overflow;
+    double log_z;
+    int32_t ids[2048];
+    float vals[2048];
+};
+
+__device__ __forceinline__ int dsv41_hist1024_bin(float delta) {
+    if (delta <= 0.0f) return 1023;
+    const int off = (int)(delta * 64.0f);
+    if (off >= 1023) return 0;
+    return 1023 - off;
+}
+
+__device__ __forceinline__ double dsv41_shfl_xor_f64(double v, int lane_mask) {
+    const long long bits = __double_as_longlong(v);
+    const int lo = __shfl_xor_sync(0xffffffffu, (int)(bits & 0xffffffffLL), lane_mask);
+    const int hi = __shfl_xor_sync(0xffffffffu, (int)((bits >> 32) & 0xffffffffLL), lane_mask);
+    return __hiloint2double(hi, lo);
+}
+
+__global__ void __launch_bounds__(256, 4) k_dsv41_logits_hist1024_s1(
+    const float* __restrict__ logits,
+    const float* __restrict__ inv_temps,
+    float scalar_inv_temp,
+    float* __restrict__ part_max,
+    double* __restrict__ part_sum,
+    int32_t* __restrict__ part_best_id,
+    int M, int vocab
+) {
+    const int part = (int)blockIdx.x;
+    const int row = (int)blockIdx.y;
+    const int n_parts = (int)gridDim.x;
+    if (row >= M || part >= n_parts) return;
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float neg_inf = __uint_as_float(0xff800000u);
+
+    const float inv_t = (inv_temps != nullptr) ? __ldg(inv_temps + row) : scalar_inv_temp;
+    const double inv_t64 = (inv_t > 0.0f && isfinite(inv_t)) ? (double)inv_t : 0.0;
+
+    const int chunk_sz = (vocab + n_parts - 1) / n_parts;
+    const int c0 = part * chunk_sz;
+    const int c1 = min(vocab, c0 + chunk_sz);
+    const float* row_l = logits + (size_t)row * (size_t)vocab;
+
+    __shared__ float s_wm[8];
+    __shared__ double s_ws[8];
+    __shared__ int32_t s_wi[8];
+
+    float m = neg_inf;
+    double s = 0.0;
+    int32_t bi = 0x7fffffff;
+
+    if (inv_t64 <= 0.0) {
+        #pragma unroll 1
+        for (int pos = c0 + tid; pos < c1; pos += 256) {
+            const float v = __ldg(row_l + pos);
+            if (!isfinite(v)) continue;
+            if (bi == 0x7fffffff || v > m || (v == m && pos < bi)) {
+                m = v;
+                bi = pos;
+                s = 1.0;
+            }
+        }
+    } else {
+        #pragma unroll 1
+        for (int pos = c0 + tid; pos < c1; pos += 256) {
+            const float v = __ldg(row_l + pos);
+            if (!isfinite(v)) continue;
+            if (s == 0.0) {
+                m = v;
+                bi = pos;
+                s = 1.0;
+            } else if (v > m) {
+                const double d = ((double)m - (double)v) * inv_t64;
+                s = (d > -80.0) ? (s * exp(d) + 1.0) : 1.0;
+                m = v;
+                bi = pos;
+            } else {
+                if (v == m && pos < bi) bi = pos;
+                const double d = ((double)v - (double)m) * inv_t64;
+                if (d > -80.0) s += exp(d);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, m, off);
+        const double os = dsv41_shfl_xor_f64(s, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        if (os > 0.0) {
+            if (s == 0.0) {
+                m = om;
+                s = os;
+                bi = oi;
+            } else if (inv_t64 <= 0.0) {
+                if (om > m || (om == m && oi < bi)) {
+                    m = om;
+                    bi = oi;
+                }
+            } else {
+                const float nm = fmaxf(m, om);
+                const int32_t nbi = (om > m || (om == m && oi < bi)) ? oi : bi;
+                const double dm = ((double)m - (double)nm) * inv_t64;
+                const double dom = ((double)om - (double)nm) * inv_t64;
+                s = ((dm > -80.0) ? (s * exp(dm)) : 0.0)
+                    + ((dom > -80.0) ? (os * exp(dom)) : 0.0);
+                m = nm;
+                bi = nbi;
+            }
+        }
+    }
+    if (lane == 0) {
+        s_wm[warp] = m;
+        s_ws[warp] = s;
+        s_wi[warp] = bi;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        m = (lane < 8) ? s_wm[lane] : neg_inf;
+        s = (lane < 8) ? s_ws[lane] : 0.0;
+        bi = (lane < 8) ? s_wi[lane] : 0x7fffffff;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float om = __shfl_xor_sync(0xffffffffu, m, off);
+            const double os = dsv41_shfl_xor_f64(s, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (os > 0.0) {
+                if (s == 0.0) {
+                    m = om;
+                    s = os;
+                    bi = oi;
+                } else if (inv_t64 <= 0.0) {
+                    if (om > m || (om == m && oi < bi)) {
+                        m = om;
+                        bi = oi;
+                    }
+                } else {
+                    const float nm = fmaxf(m, om);
+                    const int32_t nbi = (om > m || (om == m && oi < bi)) ? oi : bi;
+                    const double dm = ((double)m - (double)nm) * inv_t64;
+                    const double dom = ((double)om - (double)nm) * inv_t64;
+                    s = ((dm > -80.0) ? (s * exp(dm)) : 0.0)
+                        + ((dom > -80.0) ? (os * exp(dom)) : 0.0);
+                    m = nm;
+                    bi = nbi;
+                }
+            }
+        }
+        if (lane == 0) {
+            const size_t po = (size_t)row * (size_t)n_parts + (size_t)part;
+            part_max[po] = m;
+            part_sum[po] = s;
+            part_best_id[po] = bi;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_dsv41_logits_hist1024_s2(
+    const float* __restrict__ logits,
+    const float* __restrict__ part_max,
+    const double* __restrict__ part_sum,
+    const int32_t* __restrict__ part_best_id,
+    const float* __restrict__ inv_temps,
+    const float* __restrict__ top_ps,
+    const uint32_t* __restrict__ top_ks,
+    float scalar_inv_temp,
+    float scalar_top_p,
+    uint32_t scalar_top_k,
+    Dsv41Hist1024WireDevice* __restrict__ out_wire,
+    int M, int n_parts, int vocab
+) {
+    const int row = (int)blockIdx.x;
+    if (row >= M) return;
+
+    const int tid = (int)threadIdx.x;
+    const float neg_inf = __uint_as_float(0xff800000u);
+    const float inv_t_raw = (inv_temps != nullptr) ? __ldg(inv_temps + row) : scalar_inv_temp;
+    const float inv_t = (inv_t_raw > 0.0f && isfinite(inv_t_raw)) ? inv_t_raw : 0.0f;
+    const double inv_t64 = (double)inv_t;
+    const float top_p_raw = (top_ps != nullptr) ? __ldg(top_ps + row) : scalar_top_p;
+    const float top_p = isfinite(top_p_raw) ? fminf(1.0f, fmaxf(1e-6f, top_p_raw)) : 1.0f;
+    const uint32_t top_k_req = (top_ks != nullptr) ? __ldg(top_ks + row) : scalar_top_k;
+
+    __shared__ uint32_t s_hist[1024];
+    __shared__ float s_bin_sum[1024];
+
+    for (int i = tid; i < 1024; i += 256) {
+        s_hist[i] = 0u;
+        s_bin_sum[i] = 0.0f;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const size_t p0 = (size_t)row * (size_t)n_parts;
+        float gm = neg_inf;
+        int32_t gbi = 0x7fffffff;
+        bool any = false;
+        for (int p = 0; p < n_parts; ++p) {
+            const double ps = __ldg(part_sum + p0 + (size_t)p);
+            if (ps > 0.0) {
+                const float pm = __ldg(part_max + p0 + (size_t)p);
+                const int32_t pbi = __ldg(part_best_id + p0 + (size_t)p);
+                if (!any || pm > gm || (pm == gm && pbi < gbi)) {
+                    gm = pm;
+                    gbi = pbi;
+                    any = true;
+                }
+            }
+        }
+        double gs = 0.0;
+        if (any) {
+            if (inv_t64 <= 0.0) {
+                gs = 1.0;
+            } else {
+                for (int p = 0; p < n_parts; ++p) {
+                    const double ps = __ldg(part_sum + p0 + (size_t)p);
+                    if (ps > 0.0) {
+                        const float pm = __ldg(part_max + p0 + (size_t)p);
+                        const double d = ((double)pm - (double)gm) * inv_t64;
+                        if (d > -80.0) gs += ps * exp(d);
+                    }
+                }
+            }
+        }
+        const uint64_t z_bits = (uint64_t)__double_as_longlong(gs);
+        s_hist[0] = __float_as_uint(gm);
+        s_hist[1] = (uint32_t)gbi;
+        s_hist[2] = (uint32_t)(z_bits & 0xffffffffull);
+        s_hist[3] = (uint32_t)(z_bits >> 32);
+    }
+    __syncthreads();
+
+    const float global_max = __uint_as_float(s_hist[0]);
+    const int32_t best_id = (int32_t)s_hist[1];
+    const uint64_t z_bits_in = ((uint64_t)s_hist[3] << 32) | (uint64_t)s_hist[2];
+    const double global_z = __longlong_as_double((long long)z_bits_in);
+    __syncthreads();
+
+    Dsv41Hist1024WireDevice* dst = out_wire + row;
+    if (!isfinite(global_max) || best_id < 0 || best_id >= vocab || !(global_z > 0.0)) {
+        if (tid == 0) {
+            dst->sum_exp_all = 0.0;
+            dst->global_max = neg_inf;
+            dst->cutoff_bin = 0;
+            dst->count = 0u;
+            dst->overflow = 1u;
+            dst->log_z = 0.0;
+        }
+        return;
+    }
+    if (inv_t <= 0.0f || top_k_req == 1u) {
+        if (tid == 0) {
+            dst->sum_exp_all = 1.0;
+            dst->global_max = global_max;
+            dst->cutoff_bin = 1023;
+            dst->count = 1u;
+            dst->overflow = 0u;
+            dst->log_z = 0.0;
+            dst->ids[0] = best_id;
+            dst->vals[0] = global_max;
+        }
+        return;
+    }
+    if ((top_k_req == 0u && top_p >= 1.0f) || top_k_req > 2048u) {
+        if (tid == 0) {
+            dst->sum_exp_all = global_z;
+            dst->global_max = global_max;
+            dst->cutoff_bin = 0;
+            dst->count = 0u;
+            dst->overflow = 1u;
+            dst->log_z = (double)global_max * inv_t64 + log(global_z);
+        }
+        return;
+    }
+
+    if (tid < 4) {
+        s_hist[tid] = 0u;
+    }
+    __syncthreads();
+
+    const float* row_l = logits + (size_t)row * (size_t)vocab;
+    #pragma unroll 1
+    for (int pos = tid; pos < vocab; pos += 256) {
+        const float v = __ldg(row_l + pos);
+        if (!isfinite(v)) continue;
+        const float delta = fmaxf(0.0f, (global_max - v) * inv_t);
+        const int bin = dsv41_hist1024_bin(delta);
+        atomicAdd(&s_hist[bin], 1u);
+        if (bin > 0) {
+            atomicAdd(&s_bin_sum[bin], expf(-delta));
+        }
+    }
+    __syncthreads();
+
+    int local_cut = 0;
+    uint32_t local_over = 1u;
+    if (tid == 0) {
+        uint32_t cum_cnt = 0u;
+        double cum_sum = 0.0;
+        const double target_mass = (top_p >= 0.9999f)
+            ? (0.99995 * global_z)
+            : (fmin((double)top_p + 5e-4, 0.99995) * global_z);
+        for (int b = 1023; b >= 1; --b) {
+            const uint32_t hc = s_hist[b];
+            if (hc == 0u) continue;
+            cum_cnt += hc;
+            cum_sum += (double)s_bin_sum[b];
+            if (cum_cnt > 2048u) {
+                local_over = 1u;
+                local_cut = 0;
+                break;
+            }
+            const bool met = (top_k_req > 0u)
+                ? (cum_cnt >= top_k_req)
+                : (cum_cnt >= 1u && cum_sum >= target_mass);
+            if (met) {
+                local_cut = b;
+                local_over = 0u;
+                break;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        s_hist[0] = (uint32_t)local_cut;
+        s_hist[1] = local_over;
+        s_hist[2] = 0u;
+    }
+    __syncthreads();
+
+    const int cut_bin = (int)s_hist[0];
+    const uint32_t over = s_hist[1];
+    __syncthreads();
+
+    if (over != 0u) {
+        if (tid == 0) {
+            dst->sum_exp_all = global_z;
+            dst->global_max = global_max;
+            dst->cutoff_bin = 0;
+            dst->count = 0u;
+            dst->overflow = 1u;
+            dst->log_z = (double)global_max * inv_t64 + log(global_z);
+        }
+        return;
+    }
+
+    #pragma unroll 1
+    for (int pos = tid; pos < vocab; pos += 256) {
+        const float v = __ldg(row_l + pos);
+        if (!isfinite(v)) continue;
+        const float delta = fmaxf(0.0f, (global_max - v) * inv_t);
+        if (dsv41_hist1024_bin(delta) >= cut_bin) {
+            const uint32_t slot = atomicAdd(&s_hist[2], 1u);
+            if (slot < 2048u) {
+                dst->ids[slot] = pos;
+                dst->vals[slot] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const uint32_t emitted = s_hist[2];
+        dst->sum_exp_all = global_z;
+        dst->global_max = global_max;
+        dst->cutoff_bin = cut_bin;
+        dst->count = (emitted <= 2048u) ? emitted : 2048u;
+        dst->overflow = (emitted <= 2048u) ? 0u : 1u;
+        dst->log_z = (double)global_max * inv_t64 + log(global_z);
+    }
+}
+
 }

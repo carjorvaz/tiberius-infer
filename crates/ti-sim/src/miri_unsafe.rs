@@ -24,9 +24,14 @@ use ti_dsv41::dspark::{repack_bf16_to_f16_into, PrunedDraftVocab};
 use ti_dsv41::moe::{
     choose_dax_down_stripe_count, choose_stage1_schedule, dax_down_stripe_range, Stage1Schedule,
 };
+use ti_dsv41::ptx::{
+    validate_compact_shortlist_smem_caps, Dsv41Hist1024ScratchLayout, Dsv41Hist1024Wire,
+    DSV41_HIST1024_MAX_CANDS, DSV41_LOGITS_HIST1024_S2_SMEM_BYTES,
+};
 use ti_dsv41::vcache::{
     effective_r4_pin_cap_bytes, effective_vcache_step_policy, effective_vcache_warmup_max_swaps,
     should_protect_warm_decode_from_prefill_scan, vcache_policy_touch_scan,
+    vcache_policy_try_admit_d2d_soa16,
 };
 use ti_dsv41::quants::{
     dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
@@ -36,7 +41,9 @@ use ti_dsv41::quants::{
 use ti_dsv41::runtime::{
     cpu_combine_and_hc_post_inplace, cpu_hc_post_inplace, effective_dsv41_thermal_pace_us,
     parse_mem_available_mib, plan_gpu_row_slabs, plan_layer_major_prefill_spans,
-    rerank_dsv41_cache_prior_into, split_cpu_moe_waves, DSV41_THERMAL_PACE_ACTIVE_TEMP_C,
+    rerank_dsv41_cache_prior_into, split_cpu_moe_waves, Dsv41HostMailbox, Dsv41PhaseTelemetry,
+    DSV41_MAILBOX_OFF_CUR_F32, DSV41_MAILBOX_OFF_SEQ, DSV41_MAILBOX_OFF_TOPK_IDS,
+    DSV41_MAILBOX_OFF_TOPK_WEIGHTS, DSV41_MAILBOX_TIMEOUT_MS, DSV41_THERMAL_PACE_ACTIVE_TEMP_C,
     DSV41_THERMAL_PACE_HARD_TEMP_C, DSV41_THERMAL_PACE_MIN_BW_MB_S,
 };
 use ti_engram::donor_bpe::{build_gpt2_byte_tables, DonorBpeTokenizer};
@@ -69,7 +76,10 @@ use ti_format::router_steer::{
     compute_router_steer_bias_f64, serialize_router_steer_gguf, validate_steer_strength,
     RouterSteerBias, RouterSteerSpace,
 };
-use ti_sched::{sample_token_compact_with_entropy_and_z, RequestAdapter, SamplingParams};
+use ti_sched::{
+    compact_row_covers_top_p, sample_token_compact_with_entropy_and_z, RequestAdapter,
+    SamplingParams,
+};
 use ti_kv::{KvDtype, PagedKvPool, RadixPrefixTree, KV_BLOCK_SIZE};
 use ti_format::safetensors::{
     classify_shard_dax_paths, parse_safetensors_header_bytes, parse_safetensors_index_json,
@@ -110,7 +120,10 @@ use ti_moe::thermal::{
 use ti_moe::vcache_policy::{
     compute_global_slot_allocation_weighted, VcacheMode, VcachePolicy, VcachePolicyConfig,
 };
-use ti_muse::ptx::validate_smem_caps as muse_validate_smem_caps;
+use ti_muse::config::MuseRuntimeConfig;
+use ti_muse::ptx::{
+    validate_smem_caps as muse_validate_smem_caps, MuseHist1024Wire, MUSE_HIST1024_MAX_CANDS,
+};
 use ti_muse::quants::{
     apply_rope_neox_inplace as muse_apply_rope_neox_inplace,
     apply_rope_norm_inplace as muse_apply_rope_norm_inplace, bf16_to_f32 as muse_bf16_to_f32,
@@ -146,7 +159,10 @@ use ti_nemochonk::cpu_moe::{
     NemochonkCpuMoeDispatcher, SpanExpertGroup,
 };
 use ti_nemochonk::forward_cpu::route_nemochonk_topk_steered;
-use ti_nemochonk::ptx::{validate_smem_caps as nc_validate_smem_caps, NcCompactLogitsWire};
+use ti_nemochonk::ptx::{
+    validate_smem_caps as nc_validate_smem_caps, NcCompactLogitsWire, NcHist1024Wire,
+    NC_HIST1024_MAX_CANDS,
+};
 use ti_nemochonk::runtime::hybrid_graph::WholeStepGraphKey;
 use ti_nemochonk::runtime::NemoChonkTelemetry;
 use ti_nemochonk::quants::{
@@ -5298,6 +5314,249 @@ pub fn run_miri_wave_a9_nemosand_and_steer(seed: u64) -> Result<(u64, u64), SimF
     Ok((checks, digest))
 }
 
+pub fn run_miri_wave_a10_mailbox_and_hist(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "miri_wave_a10_mailbox_and_hist";
+    let mut checks = 0u64;
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+
+    let mut mb = Dsv41HostMailbox::new_boxed();
+    let ptr_aligned = ((&*mb as *const Dsv41HostMailbox as usize) & 63) == 0;
+    mb.init_zero();
+    mb.topk_ids[0] = 7;
+    mb.topk_ids[1] = 19;
+    mb.topk_weights[0] = 0.625;
+    mb.topk_weights[1] = 0.375;
+    mb.cur_f32[0] = 1.25;
+    mb.cur_f32[1] = -0.5;
+    mb.publish_seq_for_test(1);
+    let wait_hit = mb
+        .wait_for_seq_with_clock(1, DSV41_MAILBOX_TIMEOUT_MS, || 0)
+        .is_ok();
+    let mut sim_clock = 0u64;
+    let wait_timeout = mb
+        .wait_for_seq_with_clock(2, DSV41_MAILBOX_TIMEOUT_MS, || {
+            sim_clock = sim_clock.saturating_add(250);
+            sim_clock
+        })
+        .is_err();
+    let mb_ok = ptr_aligned
+        && core::mem::align_of::<Dsv41HostMailbox>() == 64
+        && core::mem::size_of::<Dsv41HostMailbox>() == 164_288
+        && core::mem::offset_of!(Dsv41HostMailbox, seq) == DSV41_MAILBOX_OFF_SEQ
+        && core::mem::offset_of!(Dsv41HostMailbox, topk_ids) == DSV41_MAILBOX_OFF_TOPK_IDS
+        && core::mem::offset_of!(Dsv41HostMailbox, topk_weights) == DSV41_MAILBOX_OFF_TOPK_WEIGHTS
+        && core::mem::offset_of!(Dsv41HostMailbox, cur_f32) == DSV41_MAILBOX_OFF_CUR_F32
+        && mb.current_seq() == 1
+        && wait_hit
+        && wait_timeout
+        && sim_clock >= DSV41_MAILBOX_TIMEOUT_MS;
+    fold_digest(
+        &mut digest,
+        mb.current_seq() ^ (mb.topk_ids[0] as u64) ^ (mb.cur_f32[0].to_bits() as u64),
+    );
+    drop(mb);
+
+    let mut d_wire = Dsv41Hist1024Wire {
+        sum_exp_all: 1.30,
+        global_max: 6.0,
+        cutoff_bin: 960,
+        count: 3,
+        overflow: 0,
+        log_z: 6.4,
+        ids: [-1; DSV41_HIST1024_MAX_CANDS],
+        vals: [f32::NEG_INFINITY; DSV41_HIST1024_MAX_CANDS],
+    };
+    d_wire.ids[0] = 4;
+    d_wire.vals[0] = 6.0;
+    d_wire.ids[1] = 17;
+    d_wire.vals[1] = 4.9;
+    d_wire.ids[2] = -1;
+    d_wire.vals[2] = 9.0;
+    let d_dec = d_wire.to_pairs_and_z(128);
+
+    let mut n_wire = NcHist1024Wire {
+        sum_exp_all: 1.30,
+        global_max: 6.0,
+        cutoff_bin: 960,
+        count: 2,
+        overflow: 0,
+        log_z: 6.4,
+        ids: [-1; NC_HIST1024_MAX_CANDS],
+        vals: [f32::NEG_INFINITY; NC_HIST1024_MAX_CANDS],
+    };
+    n_wire.ids[0] = 4;
+    n_wire.vals[0] = 6.0;
+    n_wire.ids[1] = 17;
+    n_wire.vals[1] = 4.9;
+    let n_dec = n_wire.to_pairs_and_z(128);
+
+    let mut m_wire = MuseHist1024Wire {
+        sum_exp_all: 1.30,
+        global_max: 6.0,
+        cutoff_bin: 960,
+        count: 2,
+        overflow: 0,
+        log_z: 6.4,
+        ids: [-1; MUSE_HIST1024_MAX_CANDS],
+        vals: [f32::NEG_INFINITY; MUSE_HIST1024_MAX_CANDS],
+    };
+    m_wire.ids[0] = 4;
+    m_wire.vals[0] = 6.0;
+    m_wire.ids[1] = 17;
+    m_wire.vals[1] = 4.9;
+    let m_dec = m_wire.to_pairs_and_z(128);
+
+    let sp_top_p = SamplingParams {
+        temperature: 0.8,
+        top_p: 0.9,
+        top_k: 0,
+        ..Default::default()
+    };
+    let mut samp_ok = false;
+    if let Some((ref pairs, z)) = d_dec {
+        let covers = compact_row_covers_top_p(pairs, &sp_top_p, z);
+        let under_covers = !compact_row_covers_top_p(pairs, &sp_top_p, 1.5);
+        let mut s_rng = seed ^ 0xA100_51A0;
+        let (tok, _) = sample_token_compact_with_entropy_and_z(pairs, &sp_top_p, z, &mut s_rng);
+        let (tok_g, _) =
+            sample_token_compact_with_entropy_and_z(pairs, &SamplingParams::default(), z, &mut s_rng);
+        samp_ok = covers && under_covers && (tok == 4 || tok == 17) && tok_g == 4;
+        fold_digest(&mut digest, (tok_g as u64) ^ (pairs.len() as u64));
+    }
+
+    let lay = Dsv41Hist1024ScratchLayout::for_batch(4);
+    let hist_ok = d_dec == Some((vec![(4, 6.0), (17, 4.9)], 1.30))
+        && n_dec == d_dec
+        && m_dec == d_dec
+        && Dsv41Hist1024Wire::default().is_overflow()
+        && NcHist1024Wire::default().is_overflow()
+        && MuseHist1024Wire::default().is_overflow()
+        && DSV41_LOGITS_HIST1024_S2_SMEM_BYTES == 8192
+        && validate_compact_shortlist_smem_caps().is_ok()
+        && nc_validate_smem_caps().is_ok()
+        && muse_validate_smem_caps().is_ok()
+        && (lay.total_bytes & 255) == 0
+        && samp_ok;
+
+    let mut pol = VcachePolicy::from_per_layer_slots(
+        &[1024, 1024],
+        &[2, 2],
+        8,
+        None,
+        VcachePolicyConfig {
+            mode: VcacheMode::Global,
+            min_floor_slots: 1,
+            max_swaps_per_layer: 2,
+            admit_min_score: 0.0,
+            ema_decay_override: None,
+            deterministic: false,
+        },
+    );
+    let mut soa_entries = Vec::new();
+    let mut pf20_promotes = 0u64;
+    let r_prot = vcache_policy_try_admit_d2d_soa16(
+        &mut pol,
+        false,
+        true,
+        0,
+        5,
+        8,
+        1.25,
+        &mut soa_entries,
+        &mut pf20_promotes,
+    );
+    let r_pin = vcache_policy_try_admit_d2d_soa16(
+        &mut pol,
+        true,
+        false,
+        0,
+        5,
+        8,
+        1.25,
+        &mut soa_entries,
+        &mut pf20_promotes,
+    );
+    let r_ok = vcache_policy_try_admit_d2d_soa16(
+        &mut pol,
+        false,
+        false,
+        0,
+        5,
+        8,
+        1.25,
+        &mut soa_entries,
+        &mut pf20_promotes,
+    );
+    let r_dup = vcache_policy_try_admit_d2d_soa16(
+        &mut pol,
+        false,
+        false,
+        0,
+        5,
+        8,
+        1.25,
+        &mut soa_entries,
+        &mut pf20_promotes,
+    );
+    let pf20_ok = r_prot.is_none()
+        && r_pin.is_none()
+        && r_ok.is_some()
+        && r_dup.is_none()
+        && pf20_promotes == 1
+        && soa_entries == vec![(0, 5)]
+        && pol.lookup_slot(0, 5).is_some()
+        && pol.verify_invariants().is_ok();
+    fold_digest(&mut digest, pf20_promotes ^ (pol.swaps << 8));
+
+    let dsv_cfg = Dsv41RuntimeConfig::default();
+    let dsv_on = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_PF20_D2D" | "TI_DSV41_DDIO_MAILBOX" | "TI_DSV41_HIST1024" => {
+            Some("1".to_string())
+        }
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "dsv_on", e))?;
+    let nc_cfg = NemoChonkRuntimeConfig::default();
+    let nc_on = NemoChonkRuntimeConfig::parse_from(|k| match k {
+        "TI_NEMOCHONK_HIST1024" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "nc_on", e))?;
+    let muse_cfg = MuseRuntimeConfig::from_env_with(|_| None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "muse_cfg", e))?;
+    let muse_on = MuseRuntimeConfig::from_env_with(|k| match k {
+        "TI_MUSE_HIST1024" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "muse_on", e))?;
+    let tel = Dsv41PhaseTelemetry::default();
+    let cfg_ok = !dsv_cfg.pf20_d2d
+        && !dsv_cfg.ddio_mailbox
+        && !dsv_cfg.hist1024_sampling
+        && dsv_on.pf20_d2d
+        && dsv_on.ddio_mailbox
+        && dsv_on.hist1024_sampling
+        && !nc_cfg.hist1024_sampling
+        && nc_on.hist1024_sampling
+        && !muse_cfg.hist1024_sampling
+        && muse_on.hist1024_sampling
+        && tel.pf20_d2d_promotes == 0
+        && tel.ddio_mailbox_layers == 0;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        mb_ok && hist_ok && pf20_ok && cfg_ok,
+        "Miri Wave A10 Dsv41HostMailbox alloc/atomics, 3-engine Hist1024Wire, PF-20 vcache admission, and config toggles are UB-free",
+        || format!("mb={mb_ok} hist={hist_ok} pf20={pf20_ok} cfg={cfg_ok}"),
+    )?;
+    checks += 1;
+
+    Ok((checks, digest))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(8) };
@@ -5313,6 +5572,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c7, d7) = run_miri_inkling2_q2_0(seed)?;
         let (c8, d8) = run_miri_nemochonk_wave_a4(seed)?;
         let (c9, d9) = run_miri_wave_a9_nemosand_and_steer(seed)?;
+        let (c10, d10) = run_miri_wave_a10_mailbox_and_hist(seed)?;
         let mut combined = 0u64;
         fold_digest(&mut combined, d1);
         fold_digest(&mut combined, d2);
@@ -5323,12 +5583,13 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut combined, d7);
         fold_digest(&mut combined, d8);
         fold_digest(&mut combined, d9);
+        fold_digest(&mut combined, d10);
         if first_digest.is_none() {
             first_digest = Some((seed, combined));
         }
         report.seeds_run += 1;
         report.ticks_total += 64;
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10;
     }
 
     if let Some((seed0, exp_digest)) = first_digest {
@@ -5341,6 +5602,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r7) = run_miri_inkling2_q2_0(seed0)?;
         let (_, r8) = run_miri_nemochonk_wave_a4(seed0)?;
         let (_, r9) = run_miri_wave_a9_nemosand_and_steer(seed0)?;
+        let (_, r10) = run_miri_wave_a10_mailbox_and_hist(seed0)?;
         let mut replay = 0u64;
         fold_digest(&mut replay, r1);
         fold_digest(&mut replay, r2);
@@ -5351,6 +5613,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut replay, r7);
         fold_digest(&mut replay, r8);
         fold_digest(&mut replay, r9);
+        fold_digest(&mut replay, r10);
         check_invariant(
             SUITE,
             "deterministic_replay",

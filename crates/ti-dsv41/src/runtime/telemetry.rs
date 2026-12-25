@@ -35,6 +35,8 @@ pub struct Dsv41PhaseTelemetry {
     pub r4_misses: u64,
     pub r4_cold_bypasses: u64,
     pub r4_evictions: u64,
+    pub pf20_d2d_promotes: u64,
+    pub ddio_mailbox_layers: u64,
 }
 
 impl Dsv41PhaseTelemetry {
@@ -81,6 +83,12 @@ impl Dsv41PhaseTelemetry {
             .r4_cold_bypasses
             .saturating_add(other.r4_cold_bypasses);
         self.r4_evictions = self.r4_evictions.saturating_add(other.r4_evictions);
+        self.pf20_d2d_promotes = self
+            .pf20_d2d_promotes
+            .saturating_add(other.pf20_d2d_promotes);
+        self.ddio_mailbox_layers = self
+            .ddio_mailbox_layers
+            .saturating_add(other.ddio_mailbox_layers);
     }
 
     pub fn vcache_hit_ratio(&self) -> f64 {

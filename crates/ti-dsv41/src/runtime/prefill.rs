@@ -2468,7 +2468,30 @@ impl Dsv41Runtime {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn launch_pf20_d2d_copy(
+        &mut self,
+        il: usize,
+        src: VramExpertLoc,
+        dst: VramExpertLoc,
+    ) -> Result<(), String> {
+        let lr = &self.moe.layers[il];
+        let gate_b = lr.gate_mat_bytes;
+        let up_b = lr.up_mat_bytes;
+        let down_b = lr.down_mat_bytes;
+        // SAFETY: src is a valid SoA16-staged expert in d_pcie_scratch[buf] ready on self.stream, dst is a disjoint vcache slot whose prior consumer in layer il is already queued on self.stream, and ev_pcie_done[buf] is recorded immediately after.
+        unsafe {
+            self.stream.copy_dtod_raw_async(dst.gate_ptr, src.gate_ptr, gate_b)?;
+            self.stream.copy_dtod_raw_async(dst.up_ptr, src.up_ptr, up_b)?;
+            self.stream.copy_dtod_raw_async(dst.down_ptr, src.down_ptr, down_b)?;
+        }
+        let moved = ((gate_b + up_b + down_b) as u64).saturating_mul(2);
+        self.phase_telemetry.vram_bytes_moved =
+            self.phase_telemetry.vram_bytes_moved.saturating_add(moved);
+        self.phase_telemetry.pf20_d2d_promotes =
+            self.phase_telemetry.pf20_d2d_promotes.saturating_add(1);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_moe_batched_general(
         &mut self,
@@ -2479,6 +2502,7 @@ impl Dsv41Runtime {
         cur_len: usize,
         defer_hc_ffn: bool,
         use_dg: bool,
+        use_ddio: bool,
         cap: &mut GraphCaptureState,
         pf_prof: &PrefillProfileState,
     ) -> Result<(), String> {
@@ -2489,9 +2513,13 @@ impl Dsv41Runtime {
         let r4_before = self.moe.r4_stats_snapshot();
         let t_cpu = Instant::now();
         if run_cpu_bg {
-            // SAFETY: stream_d2h synchronized pin_cur and cur_len fits in allocated pinned host buffer.
-            let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
-            // SAFETY: pin_moe_out is disjoint from pin_cur and holds >= cur_len f32s.
+            let cur_sl: &[f32] = if use_ddio {
+                &self.host_mailbox.host_ref().cur_f32[..cur_len]
+            } else {
+                // SAFETY: stream_d2h synchronized pin_cur and cur_len fits in allocated pinned host buffer.
+                unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) }
+            };
+            // SAFETY: pin_moe_out is disjoint from pin_cur/host_mailbox and holds >= cur_len f32s.
             let moe_out_sl = unsafe {
                 core::slice::from_raw_parts_mut(self.pin_moe_out.as_mut_ptr() as *mut f32, cur_len)
             };
@@ -2576,18 +2604,50 @@ impl Dsv41Runtime {
                 for step in 0..n_pcie {
                     while gpu_cursor * n_pcie < (step + 1) * rem_gpu {
                         let (loc, sp_off, m_exp) = gpu_spans[initial_gpu + gpu_cursor];
-                        let idxs_p = self.dev_row_idxs.as_device_ptr() + (sp_off * 4) as u64;
-                        let wts_p = self.dev_row_weights.as_device_ptr() + (sp_off * 4) as u64;
-                        self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, self.opt_gpu_soa)?;
+                        if m_exp > 0 {
+                            let idxs_p = self.dev_row_idxs.as_device_ptr() + (sp_off * 4) as u64;
+                            let wts_p = self.dev_row_weights.as_device_ptr() + (sp_off * 4) as u64;
+                            self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, self.opt_gpu_soa)?;
+                        }
                         gpu_cursor += 1;
                     }
                     let buf = step & 3;
                     self.stream.wait_event(&self.ev_pcie_ready[buf])?;
-                    let (_, sp_off, m_exp) = pcie_spans[step];
+                    let (eid, sp_off, m_exp) = pcie_spans[step];
                     let idxs_p = self.dev_row_idxs.as_device_ptr() + (sp_off * 4) as u64;
                     let wts_p = self.dev_row_weights.as_device_ptr() + (sp_off * 4) as u64;
                     if let Some((loc, is_soa)) = staged_locs[buf] {
                         self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, is_soa)?;
+                        if nt >= 16
+                            && is_soa
+                            && self.opt_gpu_soa
+                            && self.runtime_cfg.pf20_d2d
+                            && !self.deterministic
+                        {
+                            let hyst = self.runtime_cfg.vcache_hysteresis.max(1.0);
+                            if let Some(dst_loc) =
+                                self.vcache.try_admit_d2d_soa16(il, eid, m_exp as u32, hyst)
+                            {
+                                for g in &mut gpu_spans[initial_gpu + gpu_cursor..] {
+                                    if g.2 > 0 && g.0.gate_ptr == dst_loc.gate_ptr {
+                                        let g_idxs_p = self.dev_row_idxs.as_device_ptr()
+                                            + (g.1 * 4) as u64;
+                                        let g_wts_p = self.dev_row_weights.as_device_ptr()
+                                            + (g.1 * 4) as u64;
+                                        self.launch_iq_expert_m(
+                                            g.0,
+                                            g.2,
+                                            g_idxs_p,
+                                            g_wts_p,
+                                            clamp,
+                                            self.opt_gpu_soa,
+                                        )?;
+                                        g.2 = 0;
+                                    }
+                                }
+                                self.launch_pf20_d2d_copy(il, loc, dst_loc)?;
+                            }
+                        }
                     }
                     self.ev_pcie_done[buf].record(&self.stream)?;
                     if step + PCIE_PREFETCH_DEPTH < n_pcie {
@@ -2623,8 +2683,12 @@ impl Dsv41Runtime {
                 t_cpu.elapsed().as_micros() as u64
             } else {
                 let t_fg = Instant::now();
-                // SAFETY: pin_cur and pin_moe_out hold >= cur_len f32s and are disjoint pinned host buffers.
-                let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
+                let cur_sl: &[f32] = if use_ddio {
+                    &self.host_mailbox.host_ref().cur_f32[..cur_len]
+                } else {
+                    // SAFETY: pin_cur and pin_moe_out hold >= cur_len f32s and are disjoint pinned host buffers.
+                    unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) }
+                };
                 // SAFETY: pin_moe_out holds >= cur_len f32s and is uniquely borrowed here.
                 let moe_out_sl = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -5378,6 +5442,7 @@ impl Dsv41Runtime {
                 sub_m,
                 false,
                 false,
+                false,
                 &mut cap,
             )?;
             self.ev_router_ready.record(&self.stream)?;
@@ -5813,28 +5878,32 @@ impl Dsv41Runtime {
         let rem_gpu = gpu_spans.len() - initial_gpu;
         let n_pcie = pcie_spans.len();
         let mut gpu_cursor = 0usize;
+        let mut gpu_done = vec![false; rem_gpu];
         for step in 0..n_pcie {
             while gpu_cursor * n_pcie < (step + 1) * rem_gpu {
-                let (loc, eid, sp_off) = gpu_spans[initial_gpu + gpu_cursor];
-                let g_p = g_base + (sp_off * 4) as u64;
-                let l_p = l_base + (sp_off * 4) as u64;
-                let w_p = w_base + (sp_off * 4) as u64;
-                self.launch_iq_expert_m_span(
-                    loc,
-                    &self.exp_pairs[eid],
-                    src_base,
-                    out_slabs,
-                    g_p,
-                    l_p,
-                    w_p,
-                    clamp,
-                    self.opt_gpu_soa,
-                )?;
+                if !gpu_done[gpu_cursor] {
+                    let (loc, eid, sp_off) = gpu_spans[initial_gpu + gpu_cursor];
+                    let g_p = g_base + (sp_off * 4) as u64;
+                    let l_p = l_base + (sp_off * 4) as u64;
+                    let w_p = w_base + (sp_off * 4) as u64;
+                    self.launch_iq_expert_m_span(
+                        loc,
+                        &self.exp_pairs[eid],
+                        src_base,
+                        out_slabs,
+                        g_p,
+                        l_p,
+                        w_p,
+                        clamp,
+                        self.opt_gpu_soa,
+                    )?;
+                    gpu_done[gpu_cursor] = true;
+                }
                 gpu_cursor += 1;
             }
             let buf = step & 3;
             self.stream.wait_event(&self.ev_pcie_ready[buf])?;
-            let (eid, sp_off, _) = pcie_spans[step];
+            let (eid, sp_off, m_exp) = pcie_spans[step];
             let g_p = g_base + (sp_off * 4) as u64;
             let l_p = l_base + (sp_off * 4) as u64;
             let w_p = w_base + (sp_off * 4) as u64;
@@ -5850,6 +5919,38 @@ impl Dsv41Runtime {
                     clamp,
                     is_soa,
                 )?;
+                if is_soa
+                    && self.opt_gpu_soa
+                    && self.runtime_cfg.pf20_d2d
+                    && !self.deterministic
+                {
+                    let hyst = self.runtime_cfg.vcache_hysteresis.max(1.0);
+                    if let Some(dst_loc) =
+                        self.vcache.try_admit_d2d_soa16(il, eid, m_exp as u32, hyst)
+                    {
+                        for j in gpu_cursor..rem_gpu {
+                            if !gpu_done[j] && gpu_spans[initial_gpu + j].0.gate_ptr == dst_loc.gate_ptr {
+                                let (g_loc, g_eid, g_sp_off) = gpu_spans[initial_gpu + j];
+                                let gg_p = g_base + (g_sp_off * 4) as u64;
+                                let gl_p = l_base + (g_sp_off * 4) as u64;
+                                let gw_p = w_base + (g_sp_off * 4) as u64;
+                                self.launch_iq_expert_m_span(
+                                    g_loc,
+                                    &self.exp_pairs[g_eid],
+                                    src_base,
+                                    out_slabs,
+                                    gg_p,
+                                    gl_p,
+                                    gw_p,
+                                    clamp,
+                                    self.opt_gpu_soa,
+                                )?;
+                                gpu_done[j] = true;
+                            }
+                        }
+                        self.launch_pf20_d2d_copy(il, loc, dst_loc)?;
+                    }
+                }
             }
             self.ev_pcie_done[buf].record(&self.stream)?;
             if step + PCIE_PREFETCH_DEPTH < n_pcie {

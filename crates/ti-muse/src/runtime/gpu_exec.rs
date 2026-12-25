@@ -11,8 +11,9 @@ use crate::config::{
     MUSE_PREFILL_CHUNK_MAX, MUSE_SWA_RING_SLACK,
 };
 use crate::ptx::{
-    MuseDflash2StepParams, MusePtx, MUSE_BLOCK_Q8_1_BYTES, MUSE_DFLASH2_BLOCK_MAX,
-    MUSE_DFLASH2_TOPK_MAX, MUSE_L2_W_TILE_MAX_ELEMS, MUSE_LOGITS_TOPK_MAX,
+    MuseDflash2StepParams, MuseHist1024Wire, MusePtx, MUSE_BLOCK_Q8_1_BYTES,
+    MUSE_DFLASH2_BLOCK_MAX, MUSE_DFLASH2_TOPK_MAX, MUSE_HIST1024_PARTS, MUSE_L2_W_TILE_MAX_ELEMS,
+    MUSE_LOGITS_TOPK_MAX,
 };
 use crate::runtime::cuda_graphs::{MuseDecodeGraphs, MuseGraphKey};
 use crate::runtime::gpu_weights::{
@@ -41,7 +42,9 @@ const HEAD_OUT_TOTAL_BYTES: usize = HEAD_OUT_TOPK_IDX_OFF + MAX_LOGIT_ROWS * MUS
 const STEP_IN_POS_OFF: usize = 0;
 const STEP_IN_TOK_OFF: usize = MAX_LOGIT_ROWS * 4;
 const STEP_IN_INV_T_OFF: usize = MAX_LOGIT_ROWS * 8;
-const STEP_IN_TOTAL_BYTES: usize = MAX_LOGIT_ROWS * 12;
+const STEP_IN_TOP_P_OFF: usize = MAX_LOGIT_ROWS * 12;
+const STEP_IN_TOP_K_OFF: usize = MAX_LOGIT_ROWS * 16;
+const STEP_IN_TOTAL_BYTES: usize = MAX_LOGIT_ROWS * 20;
 
 const CHECKPOINT_L_OUT_LAYERS: [usize; 9] = [0, 1, 2, 3, 14, 26, 38, 50, 51];
 
@@ -58,6 +61,7 @@ pub enum MuseHeadMode {
     FullLogits,
     ArgmaxOnly,
     CompactTopK64,
+    Hist1024,
 }
 
 #[derive(Clone, Debug)]
@@ -349,14 +353,27 @@ pub struct MuseGpuScratch {
     pub d_topk_part_val: CudaBuffer,
     pub d_topk_part_idx: CudaBuffer,
     pub d_inv_temps: CudaBuffer,
+    pub d_hist_part_max: CudaBuffer,
+    pub d_hist_part_sum: CudaBuffer,
+    pub d_hist_part_best_id: CudaBuffer,
+    pub d_hist_top_ps: CudaBuffer,
+    pub d_hist_top_ks: CudaBuffer,
+    pub d_hist_out: CudaBuffer,
     pub d_ckpt_tmp: CudaBuffer,
     pub d_proj_scales: CudaBuffer,
     pub h_head_out_pinned: CudaPinnedBuffer,
+    pub h_hist_out_pinned: CudaPinnedBuffer,
     pub h_step_in_pinned: CudaPinnedBuffer,
     pub h_full_logits_pinned: CudaPinnedBuffer,
     pub h_proj_scales_pinned: CudaPinnedBuffer,
     pub last_inv_temps: [f32; MAX_LOGIT_ROWS],
     pub last_inv_temps_len: usize,
+    pub pending_hist_top_ps: [f32; MAX_LOGIT_ROWS],
+    pub pending_hist_top_ks: [u32; MAX_LOGIT_ROWS],
+    pub pending_hist_len: usize,
+    pub last_hist_top_ps: [f32; MAX_LOGIT_ROWS],
+    pub last_hist_top_ks: [u32; MAX_LOGIT_ROWS],
+    pub last_hist_params_len: usize,
     pub last_proj_scales: [f32; MAX_LOGIT_ROWS],
     pub last_proj_scales_len: usize,
     pub d_taps: Option<CudaBuffer>,
@@ -523,9 +540,32 @@ impl MuseGpuScratch {
         let d_topk_part_val = alloc_tracked(ctx, topk_part_elems * 4, vram_used, vram_cap)?;
         let d_topk_part_idx = alloc_tracked(ctx, topk_part_elems * 4, vram_used, vram_cap)?;
         let d_inv_temps = alloc_tracked(ctx, MAX_LOGIT_ROWS * 4, vram_used, vram_cap)?;
+        let d_hist_part_max = alloc_tracked(
+            ctx,
+            MAX_LOGIT_ROWS * MUSE_HIST1024_PARTS * 4,
+            vram_used,
+            vram_cap,
+        )?;
+        let d_hist_part_sum = alloc_tracked(
+            ctx,
+            MAX_LOGIT_ROWS * MUSE_HIST1024_PARTS * 8,
+            vram_used,
+            vram_cap,
+        )?;
+        let d_hist_part_best_id = alloc_tracked(
+            ctx,
+            MAX_LOGIT_ROWS * MUSE_HIST1024_PARTS * 4,
+            vram_used,
+            vram_cap,
+        )?;
+        let d_hist_top_ps = alloc_tracked(ctx, MAX_LOGIT_ROWS * 4, vram_used, vram_cap)?;
+        let d_hist_top_ks = alloc_tracked(ctx, MAX_LOGIT_ROWS * 4, vram_used, vram_cap)?;
+        let hist_out_bytes = MAX_LOGIT_ROWS * core::mem::size_of::<MuseHist1024Wire>();
+        let d_hist_out = alloc_tracked(ctx, hist_out_bytes, vram_used, vram_cap)?;
         let d_ckpt_tmp = alloc_tracked(ctx, m * max_d_qd * 4, vram_used, vram_cap)?;
         let d_proj_scales = alloc_tracked(ctx, m * 4, vram_used, vram_cap)?;
         let h_head_out_pinned = ctx.alloc_pinned_bytes(HEAD_OUT_TOTAL_BYTES)?;
+        let h_hist_out_pinned = ctx.alloc_pinned_bytes(hist_out_bytes)?;
         let h_step_in_pinned = ctx.alloc_pinned_bytes(STEP_IN_TOTAL_BYTES)?;
         let h_full_logits_pinned = ctx.alloc_pinned_bytes(vocab.saturating_mul(4).max(4))?;
         let h_proj_scales_pinned = ctx.alloc_pinned_bytes(m * 4)?;
@@ -668,14 +708,27 @@ impl MuseGpuScratch {
             d_topk_part_val,
             d_topk_part_idx,
             d_inv_temps,
+            d_hist_part_max,
+            d_hist_part_sum,
+            d_hist_part_best_id,
+            d_hist_top_ps,
+            d_hist_top_ks,
+            d_hist_out,
             d_ckpt_tmp,
             d_proj_scales,
             h_head_out_pinned,
+            h_hist_out_pinned,
             h_step_in_pinned,
             h_full_logits_pinned,
             h_proj_scales_pinned,
             last_inv_temps: [f32::NAN; MAX_LOGIT_ROWS],
             last_inv_temps_len: 0,
+            pending_hist_top_ps: [1.0f32; MAX_LOGIT_ROWS],
+            pending_hist_top_ks: [0u32; MAX_LOGIT_ROWS],
+            pending_hist_len: 0,
+            last_hist_top_ps: [f32::NAN; MAX_LOGIT_ROWS],
+            last_hist_top_ks: [u32::MAX; MAX_LOGIT_ROWS],
+            last_hist_params_len: 0,
             last_proj_scales: [f32::NAN; MAX_LOGIT_ROWS],
             last_proj_scales_len: 0,
             d_taps,
@@ -814,6 +867,68 @@ impl MuseGpuScratch {
         self.d_inv_temps.upload_at_async(
             0,
             &self.h_step_in_pinned.as_slice()[STEP_IN_INV_T_OFF..STEP_IN_INV_T_OFF + nbytes],
+            stream,
+        )
+    }
+
+    pub fn set_pending_hist1024_params(&mut self, top_ps: &[f32], top_ks: &[u32]) {
+        let n = top_ps.len().min(top_ks.len()).min(MAX_LOGIT_ROWS);
+        self.pending_hist_len = n;
+        for i in 0..n {
+            self.pending_hist_top_ps[i] = top_ps[i];
+            self.pending_hist_top_ks[i] = top_ks[i];
+        }
+    }
+
+    pub fn upload_hist1024_params_pinned_if_changed(
+        &mut self,
+        offset: usize,
+        n_rows: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let n = n_rows.min(MAX_LOGIT_ROWS);
+        if n == 0 {
+            return Ok(());
+        }
+        let mut tp_stage = [1.0f32; MAX_LOGIT_ROWS];
+        let mut tk_stage = [0u32; MAX_LOGIT_ROWS];
+        for i in 0..n {
+            let src_i = offset + i;
+            if src_i < self.pending_hist_len {
+                tp_stage[i] = self.pending_hist_top_ps[src_i];
+                tk_stage[i] = self.pending_hist_top_ks[src_i];
+            }
+        }
+        let unchanged = self.last_hist_params_len >= n
+            && (0..n).all(|i| {
+                self.last_hist_top_ps[i].to_bits() == tp_stage[i].to_bits()
+                    && self.last_hist_top_ks[i] == tk_stage[i]
+            });
+        if unchanged {
+            return Ok(());
+        }
+        let nbytes = n * 4;
+        {
+            let sl = self.h_step_in_pinned.as_mut_slice();
+            for i in 0..n {
+                sl[STEP_IN_TOP_P_OFF + i * 4..STEP_IN_TOP_P_OFF + i * 4 + 4]
+                    .copy_from_slice(&tp_stage[i].to_le_bytes());
+                sl[STEP_IN_TOP_K_OFF + i * 4..STEP_IN_TOP_K_OFF + i * 4 + 4]
+                    .copy_from_slice(&tk_stage[i].to_le_bytes());
+                self.last_hist_top_ps[i] = tp_stage[i];
+                self.last_hist_top_ks[i] = tk_stage[i];
+            }
+        }
+        self.last_hist_params_len = n;
+        let sl = self.h_step_in_pinned.as_slice();
+        self.d_hist_top_ps.upload_at_async(
+            0,
+            &sl[STEP_IN_TOP_P_OFF..STEP_IN_TOP_P_OFF + nbytes],
+            stream,
+        )?;
+        self.d_hist_top_ks.upload_at_async(
+            0,
+            &sl[STEP_IN_TOP_K_OFF..STEP_IN_TOP_K_OFF + nbytes],
             stream,
         )
     }
@@ -1450,7 +1565,7 @@ fn run_head_on_stream(
         cfg.final_logit_softcapping,
         stream,
     )?;
-    let d_inv_temps_ptr = if head_mode == MuseHeadMode::CompactTopK64 {
+    let d_inv_temps_ptr = if matches!(head_mode, MuseHeadMode::CompactTopK64 | MuseHeadMode::Hist1024) {
         scratch.d_inv_temps.as_device_ptr()
     } else {
         0
@@ -1482,6 +1597,24 @@ fn run_head_on_stream(
             LOGITS_TOPK_BLOCKS,
             stream,
         )?;
+    } else if head_mode == MuseHeadMode::Hist1024 {
+        ptx.logits_hist1024(
+            scratch.d_logits.as_device_ptr(),
+            scratch.d_inv_temps.as_device_ptr(),
+            scratch.d_hist_top_ps.as_device_ptr(),
+            scratch.d_hist_top_ks.as_device_ptr(),
+            0.0,
+            1.0,
+            0,
+            scratch.d_hist_part_max.as_device_ptr(),
+            scratch.d_hist_part_sum.as_device_ptr(),
+            scratch.d_hist_part_best_id.as_device_ptr(),
+            scratch.d_hist_out.as_device_ptr(),
+            n_rows,
+            vocab,
+            MUSE_HIST1024_PARTS,
+            stream,
+        )?;
     }
     Ok(())
 }
@@ -1509,6 +1642,14 @@ fn readback_head_outputs(
         &mut scratch.h_head_out_pinned.as_mut_slice()[..copy_bytes],
         stream,
     )?;
+    if head_mode == MuseHeadMode::Hist1024 {
+        let hist_bytes = n_rows.saturating_mul(core::mem::size_of::<MuseHist1024Wire>());
+        scratch.d_hist_out.download_at_async(
+            0,
+            &mut scratch.h_hist_out_pinned.as_mut_slice()[..hist_bytes],
+            stream,
+        )?;
+    }
 
     let need_full = head_mode == MuseHeadMode::FullLogits || download_full_for_ckpt;
     let mut full_logits = if need_full {
@@ -1560,6 +1701,26 @@ fn readback_head_outputs(
                     0.0
                 };
                 compact_rows.push(MuseCompactLogitRow { pairs, sum_exp_all });
+            }
+        }
+        MuseHeadMode::Hist1024 => {
+            compact_rows.reserve(n_rows);
+            // SAFETY: h_hist_out_pinned is page-aligned (4 KiB >= 16 B) and stream.synchronize() completed DMA of n_rows MuseHist1024Wire entries.
+            let wires = unsafe {
+                core::slice::from_raw_parts(
+                    scratch.h_hist_out_pinned.as_ptr() as *const MuseHist1024Wire,
+                    n_rows,
+                )
+            };
+            for w in wires {
+                if let Some((pairs, sum_exp_all)) = w.to_pairs_and_z(vocab) {
+                    compact_rows.push(MuseCompactLogitRow { pairs, sum_exp_all });
+                } else {
+                    compact_rows.push(MuseCompactLogitRow {
+                        pairs: Vec::new(),
+                        sum_exp_all: 0.0,
+                    });
+                }
             }
         }
         MuseHeadMode::ArgmaxOnly => {
@@ -3123,8 +3284,11 @@ pub fn forward_batch_gpu_with_proj(
                     } else {
                         &[]
                     };
-                    if eff_head_mode == MuseHeadMode::CompactTopK64 {
+                    if matches!(eff_head_mode, MuseHeadMode::CompactTopK64 | MuseHeadMode::Hist1024) {
                         scratch.upload_inv_temps_pinned_if_changed(sub_inv, sub_n, stream)?;
+                    }
+                    if eff_head_mode == MuseHeadMode::Hist1024 {
+                        scratch.upload_hist1024_params_pinned_if_changed(inv_slice_start, sub_n, stream)?;
                     }
                     run_head_on_stream(
                         ptx,
@@ -3201,8 +3365,13 @@ pub fn forward_batch_gpu_with_proj(
             } else {
                 scratch.d_pos.upload_async(positions, stream)?;
             }
-            if eff_head_mode == MuseHeadMode::CompactTopK64 && !logit_rows.is_empty() {
+            if matches!(eff_head_mode, MuseHeadMode::CompactTopK64 | MuseHeadMode::Hist1024)
+                && !logit_rows.is_empty()
+            {
                 scratch.upload_inv_temps_pinned_if_changed(inv_temps, logit_rows.len(), stream)?;
+            }
+            if eff_head_mode == MuseHeadMode::Hist1024 && !logit_rows.is_empty() {
+                scratch.upload_hist1024_params_pinned_if_changed(0, logit_rows.len(), stream)?;
             }
             if has_proj {
                 scratch.upload_proj_scales_pinned(row_proj_scales, 0, m, stream)?;
@@ -3248,7 +3417,11 @@ pub fn forward_batch_gpu_with_proj(
                     m: m as u16,
                     kv_bucket,
                     tap_dflash2: u8::from(!tap_layers.is_empty()),
-                    topk_mode: u8::from(eff_head_mode == MuseHeadMode::CompactTopK64),
+                    topk_mode: match eff_head_mode {
+                        MuseHeadMode::CompactTopK64 => 1,
+                        MuseHeadMode::Hist1024 => 2,
+                        _ => 0,
+                    },
                 };
                 graphs.run_or_capture(key, stream, |s| {
                     if let TokenEmbdStorage::Gpu {
@@ -3469,8 +3642,13 @@ pub fn forward_batch_gpu_with_proj(
             } else {
                 scratch.d_pos.upload_async(positions, stream)?;
             }
-            if eff_head_mode == MuseHeadMode::CompactTopK64 && !logit_rows.is_empty() {
+            if matches!(eff_head_mode, MuseHeadMode::CompactTopK64 | MuseHeadMode::Hist1024)
+                && !logit_rows.is_empty()
+            {
                 scratch.upload_inv_temps_pinned_if_changed(inv_temps, logit_rows.len(), stream)?;
+            }
+            if eff_head_mode == MuseHeadMode::Hist1024 && !logit_rows.is_empty() {
+                scratch.upload_hist1024_params_pinned_if_changed(0, logit_rows.len(), stream)?;
             }
             if has_proj {
                 scratch.upload_proj_scales_pinned(row_proj_scales, 0, m, stream)?;
@@ -3513,7 +3691,11 @@ pub fn forward_batch_gpu_with_proj(
                 let key = MuseGraphKey::TargetMultiSlot {
                     m: m as u16,
                     active_mask: kv_bucket,
-                    topk_mode: u8::from(eff_head_mode == MuseHeadMode::CompactTopK64),
+                    topk_mode: match eff_head_mode {
+                        MuseHeadMode::CompactTopK64 => 1,
+                        MuseHeadMode::Hist1024 => 2,
+                        _ => 0,
+                    },
                 };
                 graphs.run_or_capture(key, stream, |s| {
                     if let TokenEmbdStorage::Gpu {

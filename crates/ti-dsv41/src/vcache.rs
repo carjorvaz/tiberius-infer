@@ -21,6 +21,7 @@ use crate::moe::CpuMoeExperts;
 
 pub const DSV41_VRAM_HARD_CAP_BYTES: usize = 20_700usize * 1024 * 1024;
 pub const R4_PIN_MEMLOCK_HEADROOM_BYTES: usize = 512 * 1024 * 1024;
+pub const PF20_MAX_HIT_WEIGHT: usize = 16;
 const VPROM_RING_LEN: usize = 40;
 const PRELOAD_BATCH: usize = 8;
 const HOST_PAGE_SIZE: usize = 4096;
@@ -79,6 +80,55 @@ pub fn vcache_policy_touch_scan(policy: &mut VcachePolicy, il: usize, eids: &[us
     }
     let _ = policy.record_and_plan_promotions(il, eids, false, 0, 1.0, 1.0);
     eids.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn vcache_policy_try_admit_d2d_soa16(
+    policy: &mut VcachePolicy,
+    is_pinned: bool,
+    protect_prefill: bool,
+    il: usize,
+    eid: usize,
+    hit_count: u32,
+    hysteresis: f32,
+    already_soa_entries: &mut Vec<(usize, usize)>,
+    pf20_d2d_promotes: &mut u64,
+) -> Option<PromoteCmd> {
+    if !policy.enabled
+        || policy.deterministic
+        || protect_prefill
+        || is_pinned
+        || hit_count == 0
+        || !hysteresis.is_finite()
+        || hysteresis < 1.0
+        || il >= policy.n_layers()
+        || eid >= policy.n_expert()
+    {
+        return None;
+    }
+    if policy.lookup_slot(il, eid).is_some() || policy.layers()[il].promoting_exp[eid] {
+        return None;
+    }
+    let weight = (hit_count as usize).min(PF20_MAX_HIT_WEIGHT);
+    let eids = [eid; PF20_MAX_HIT_WEIGHT];
+    let cmds = policy.record_and_plan_promotions(il, &eids[..weight], true, 1, 1.0, hysteresis);
+    let cmd = cmds.into_iter().next()?;
+    if cmd.new_il != il || cmd.new_eid != eid {
+        policy.complete_promotion(cmd);
+        return None;
+    }
+    if let Some(pos) = already_soa_entries
+        .iter()
+        .position(|&x| x == (cmd.victim_il, cmd.victim_eid))
+    {
+        already_soa_entries.swap_remove(pos);
+    }
+    policy.complete_promotion(cmd);
+    if !already_soa_entries.contains(&(il, eid)) {
+        already_soa_entries.push((il, eid));
+    }
+    *pf20_d2d_promotes = pf20_d2d_promotes.saturating_add(1);
+    Some(cmd)
 }
 
 #[cfg(target_os = "linux")]
@@ -328,6 +378,9 @@ struct LayerSlabOffsets {
     up_off: usize,
     down_off: usize,
     slot_stride: usize,
+    gate_ty: GgmlType,
+    up_ty: GgmlType,
+    down_ty: GgmlType,
 }
 
 pub struct VcacheR4DmaHooks<'a> {
@@ -610,6 +663,7 @@ pub struct Dsv41Vcache {
     pub cross_layer_swaps: u64,
     pub zero_copy_promotes: u64,
     pub r4_dma_promotes: u64,
+    pub pf20_d2d_promotes: u64,
     pub scan_touches: u64,
 }
 
@@ -758,6 +812,7 @@ impl Dsv41Vcache {
                 cross_layer_swaps: 0,
                 zero_copy_promotes: 0,
                 r4_dma_promotes: 0,
+                pf20_d2d_promotes: 0,
                 scan_touches: 0,
             });
         }
@@ -864,6 +919,9 @@ impl Dsv41Vcache {
                 up_off,
                 down_off,
                 slot_stride,
+                gate_ty: lr.gate_ty,
+                up_ty: lr.up_ty,
+                down_ty: lr.down_ty,
             });
         }
 
@@ -941,6 +999,7 @@ impl Dsv41Vcache {
             cross_layer_swaps: 0,
             zero_copy_promotes: 0,
             r4_dma_promotes: 0,
+            pf20_d2d_promotes: 0,
             scan_touches: 0,
         };
         vcache.preload_all(ctx, moe, pool, max_slot_bytes)?;
@@ -1122,6 +1181,61 @@ impl Dsv41Vcache {
         self.hits = self.policy.hits.saturating_add(self.pinned_hits);
         self.accesses = self.policy.accesses.saturating_add(self.pinned_accesses);
         self.scan_touches = self.scan_touches.saturating_add(eids.len() as u64);
+    }
+
+    #[inline]
+    pub fn pf20_d2d_promotes(&self) -> u64 {
+        self.pf20_d2d_promotes
+    }
+
+    #[inline]
+    pub fn is_pending_soa16(&self, il: usize, eid: usize) -> bool {
+        self.already_soa_entries.contains(&(il, eid))
+    }
+
+    pub fn try_admit_d2d_soa16(
+        &mut self,
+        il: usize,
+        eid: usize,
+        hit_count: u32,
+        hysteresis: f32,
+    ) -> Option<VramExpertLoc> {
+        if !self.enabled
+            || self.deterministic
+            || il >= self.layer_offsets.len()
+            || eid >= self.pinned_n_expert
+        {
+            return None;
+        }
+        let protect_prefill =
+            should_protect_warm_decode_from_prefill_scan(self.decode_steps, self.warmup_steps);
+        let is_pinned = self.is_pinned(il, eid);
+        let cmd = vcache_policy_try_admit_d2d_soa16(
+            &mut self.policy,
+            is_pinned,
+            protect_prefill,
+            il,
+            eid,
+            hit_count,
+            hysteresis,
+            &mut self.already_soa_entries,
+            &mut self.pf20_d2d_promotes,
+        )?;
+        self.hits = self.policy.hits.saturating_add(self.pinned_hits);
+        self.accesses = self.policy.accesses.saturating_add(self.pinned_accesses);
+        self.swaps = self.policy.swaps;
+        self.cross_layer_swaps = self.policy.cross_layer_swaps;
+        let lo = &self.layer_offsets[il];
+        let slot_base =
+            self.slabs[cmd.pool_idx].as_device_ptr() + (cmd.slot * lo.slot_stride) as u64;
+        Some(VramExpertLoc {
+            gate_ptr: slot_base + lo.gate_off as u64,
+            up_ptr: slot_base + lo.up_off as u64,
+            down_ptr: slot_base + lo.down_off as u64,
+            gate_ty: lo.gate_ty,
+            up_ty: lo.up_ty,
+            down_ty: lo.down_ty,
+        })
     }
 
     pub fn pool_layer_groups(&self) -> Vec<Vec<usize>> {

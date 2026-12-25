@@ -50,8 +50,72 @@ pub const MUSE_IQ3_S_BLOCK_BYTES: usize = 110;
 pub const MUSE_IQ4_XS_BLOCK_BYTES: usize = 136;
 
 pub const MUSE_LOGITS_TOPK_MAX: usize = 64;
+pub const MUSE_HIST1024_BINS: usize = 1024;
+pub const MUSE_HIST1024_PARTS: usize = 64;
+pub const MUSE_HIST1024_MAX_CANDS: usize = 2048;
+pub const MUSE_HIST1024_RANGE_LOGITS: f32 = 16.0;
 pub const MUSE_DFLASH2_TOPK_MAX: usize = 32;
 pub const MUSE_DFLASH2_BLOCK_MAX: usize = 16;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub struct MuseHist1024Wire {
+    pub sum_exp_all: f64,
+    pub global_max: f32,
+    pub cutoff_bin: i32,
+    pub count: u32,
+    pub overflow: u32,
+    pub log_z: f64,
+    pub ids: [i32; MUSE_HIST1024_MAX_CANDS],
+    pub vals: [f32; MUSE_HIST1024_MAX_CANDS],
+}
+
+const _: () = assert!(core::mem::size_of::<MuseHist1024Wire>() == 16416);
+const _: () = assert!(core::mem::align_of::<MuseHist1024Wire>() == 16);
+
+impl Default for MuseHist1024Wire {
+    fn default() -> Self {
+        Self {
+            sum_exp_all: 0.0,
+            global_max: f32::NEG_INFINITY,
+            cutoff_bin: 0,
+            count: 0,
+            overflow: 1,
+            log_z: 0.0,
+            ids: [-1; MUSE_HIST1024_MAX_CANDS],
+            vals: [f32::NEG_INFINITY; MUSE_HIST1024_MAX_CANDS],
+        }
+    }
+}
+
+impl MuseHist1024Wire {
+    #[inline]
+    pub const fn is_overflow(&self) -> bool {
+        self.overflow != 0 || (self.count as usize) > MUSE_HIST1024_MAX_CANDS
+    }
+
+    pub fn to_pairs_and_z(&self, vocab_size: usize) -> Option<(Vec<(usize, f32)>, f64)> {
+        if self.is_overflow() || !self.sum_exp_all.is_finite() || self.sum_exp_all <= 0.0 {
+            return None;
+        }
+        let n = (self.count as usize).min(MUSE_HIST1024_MAX_CANDS);
+        if n == 0 {
+            return None;
+        }
+        let mut pairs = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = self.ids[i];
+            let v = self.vals[i];
+            if id >= 0 && (id as usize) < vocab_size && v.is_finite() {
+                pairs.push((id as usize, v));
+            }
+        }
+        if pairs.is_empty() {
+            return None;
+        }
+        Some((pairs, self.sum_exp_all))
+    }
+}
 
 pub const MUSE_DFLASH2_CB_F32: i32 = 0;
 pub const MUSE_DFLASH2_CB_BF16: i32 = 1;
@@ -250,6 +314,8 @@ pub const MUSE_K_ARGMAX_PROB_S1: &str = "k_muse_argmax_prob_s1";
 pub const MUSE_K_ARGMAX_PROB_S2: &str = "k_muse_argmax_prob_s2";
 pub const MUSE_K_LOGITS_TOPK_S1: &str = "k_muse_logits_topk_s1";
 pub const MUSE_K_LOGITS_TOPK_S2: &str = "k_muse_logits_topk_s2";
+pub const MUSE_K_LOGITS_HIST1024_S1: &str = "k_muse_logits_hist1024_s1";
+pub const MUSE_K_LOGITS_HIST1024_S2: &str = "k_muse_logits_hist1024_s2";
 
 pub const MUSE_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: MUSE_K_EMBED_GATHER_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
@@ -371,6 +437,8 @@ pub const MUSE_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: MUSE_K_ARGMAX_PROB_S2, static_smem_bytes: 96, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_LOGITS_TOPK_S1, static_smem_bytes: 3_088, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_LOGITS_TOPK_S2, static_smem_bytes: 584, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_LOGITS_HIST1024_S1, static_smem_bytes: 128, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_LOGITS_HIST1024_S2, static_smem_bytes: 8_192, dynamic_smem_bytes: 0 },
 ];
 
 pub fn validate_smem_caps() -> Result<(), String> {
@@ -622,6 +690,8 @@ pub struct MusePtx {
     pub argmax_prob_s2: CudaFunction,
     pub logits_topk_s1: CudaFunction,
     pub logits_topk_s2: CudaFunction,
+    pub logits_hist1024_s1: CudaFunction,
+    pub logits_hist1024_s2: CudaFunction,
 }
 
 impl MusePtx {
@@ -763,6 +833,8 @@ impl MusePtx {
         let argmax_prob_s2 = module.function(MUSE_K_ARGMAX_PROB_S2)?;
         let logits_topk_s1 = module.function(MUSE_K_LOGITS_TOPK_S1)?;
         let logits_topk_s2 = module.function(MUSE_K_LOGITS_TOPK_S2)?;
+        let logits_hist1024_s1 = module.function(MUSE_K_LOGITS_HIST1024_S1)?;
+        let logits_hist1024_s2 = module.function(MUSE_K_LOGITS_HIST1024_S2)?;
 
         Ok(Self {
             d_iq3s_grid,
@@ -891,6 +963,8 @@ impl MusePtx {
             argmax_prob_s2,
             logits_topk_s1,
             logits_topk_s2,
+            logits_hist1024_s1,
+            logits_hist1024_s2,
         })
     }
 
@@ -6351,6 +6425,83 @@ impl MusePtx {
         // SAFETY: Parameter layout matches k_muse_logits_topk_s2 ABI.
         unsafe {
             self.logits_topk_s2
+                .launch((grid_y, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn logits_hist1024(
+        &self,
+        logits: CUdeviceptr,
+        inv_temps: CUdeviceptr,
+        top_ps: CUdeviceptr,
+        top_ks: CUdeviceptr,
+        scalar_inv_temp: f32,
+        scalar_top_p: f32,
+        scalar_top_k: u32,
+        part_max: CUdeviceptr,
+        part_sum: CUdeviceptr,
+        part_best_id: CUdeviceptr,
+        out_wire: CUdeviceptr,
+        m: usize,
+        vocab_size: usize,
+        n_parts: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || vocab_size == 0 {
+            return Ok(());
+        }
+        let np = n_parts.clamp(1, MUSE_HIST1024_PARTS);
+        let grid_x = to_u32_nonzero(np, "n_parts")?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut l_p = logits;
+        let mut it_p = inv_temps;
+        let mut tp_p = top_ps;
+        let mut tk_p = top_ks;
+        let mut sit_f = scalar_inv_temp;
+        let mut stp_f = scalar_top_p;
+        let mut stk_u = scalar_top_k;
+        let mut pm_p = part_max;
+        let mut ps_p = part_sum;
+        let mut pbi_p = part_best_id;
+        let mut ow_p = out_wire;
+        let mut m_i = to_i32(m, "m")?;
+        let mut np_i = to_i32(np, "n_parts")?;
+        let mut v_i = to_i32(vocab_size, "vocab_size")?;
+        let mut p1 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut sit_f as *mut f32 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pbi_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_logits_hist1024_s1 ABI.
+        unsafe {
+            self.logits_hist1024_s1
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut p1)?;
+        }
+        let mut p2 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pbi_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut tp_p as *mut u64 as *mut c_void,
+            &mut tk_p as *mut u64 as *mut c_void,
+            &mut sit_f as *mut f32 as *mut c_void,
+            &mut stp_f as *mut f32 as *mut c_void,
+            &mut stk_u as *mut u32 as *mut c_void,
+            &mut ow_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut np_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_logits_hist1024_s2 ABI and MuseHist1024WireDevice.
+        unsafe {
+            self.logits_hist1024_s2
                 .launch((grid_y, 1, 1), (256, 1, 1), 0, stream, &mut p2)
         }
     }

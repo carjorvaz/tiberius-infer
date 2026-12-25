@@ -1029,7 +1029,162 @@ __device__ __forceinline__ void moe_route_warp_impl(
     }
 }
 
+template<int EPL>
+__device__ __forceinline__ void moe_route_warp_ddio_impl(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    int steer_in_logit_space,
+    float* warp_probs,
+    uint32_t* __restrict__ dev_out_ids,
+    float* __restrict__ dev_out_weights,
+    uint32_t* __restrict__ mb_out_ids,
+    float* __restrict__ mb_out_weights,
+    int row, int n_exp, int top_k, float w_scale
+) {
+    const int lane = (int)threadIdx.x & 31;
+    const float* lg = logits + (size_t)row * (size_t)n_exp;
+    const float ss = (steer_bias != nullptr && row_steer_scales != nullptr)
+        ? __ldg(row_steer_scales + row)
+        : 0.0f;
+    float sel[EPL];
+    #pragma unroll
+    for (int i = 0; i < EPL; ++i) {
+        const int e = i * 32 + lane;
+        if (e < n_exp) {
+            const float lv_raw = __ldg(lg + e);
+            const float sb = (ss != 0.0f) ? (ss * __ldg(steer_bias + e)) : 0.0f;
+            const float lv = (ss != 0.0f && steer_in_logit_space != 0) ? (lv_raw + sb) : lv_raw;
+            const float sp = (lv > 20.0f) ? lv : log1pf(expf(lv));
+            const float p = sqrtf(sp);
+            warp_probs[e] = p;
+            const float base_sel = p + ((bias != nullptr) ? __ldg(bias + e) : 0.0f);
+            sel[i] = (ss != 0.0f && steer_in_logit_space == 0) ? (base_sel + sb) : base_sel;
+        } else {
+            sel[i] = -3.402823466e+38f;
+        }
+    }
+
+    uint32_t my_id = 0u;
+    float my_p = 0.0f;
+    float w_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -3.402823466e+38f;
+        int best_e = 0x7fffffff;
+        #pragma unroll
+        for (int i = 0; i < EPL; ++i) {
+            const int e = i * 32 + lane;
+            if (e < n_exp && (sel[i] > best_v || (sel[i] == best_v && e < best_e))) {
+                best_v = sel[i];
+                best_e = e;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+            const int oe = __shfl_down_sync(0xffffffffu, best_e, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+            }
+        }
+        const int win_e = __shfl_sync(0xffffffffu, best_e, 0);
+        const int safe_e = ((unsigned)win_e < (unsigned)n_exp) ? win_e : 0;
+        const int owner_lane = safe_e & 31;
+        const float own_p = (lane == owner_lane) ? warp_probs[safe_e] : 0.0f;
+        const float win_p = __shfl_sync(0xffffffffu, own_p, owner_lane);
+        w_sum += win_p;
+        if (lane == k) {
+            my_id = (uint32_t)safe_e;
+            my_p = win_p;
+        }
+        #pragma unroll
+        for (int i = 0; i < EPL; ++i) {
+            if (i * 32 + lane == safe_e) {
+                sel[i] = -3.402823466e+38f;
+            }
+        }
+    }
+    if (lane < top_k) {
+        const float denom = w_sum + 1e-20f;
+        const float wt = (my_p / denom) * w_scale;
+        const size_t idx = (size_t)row * (size_t)top_k + (size_t)lane;
+        if (dev_out_ids != nullptr) dev_out_ids[idx] = my_id;
+        if (dev_out_weights != nullptr) dev_out_weights[idx] = wt;
+        if (mb_out_ids != nullptr) mb_out_ids[idx] = my_id;
+        if (mb_out_weights != nullptr) mb_out_weights[idx] = wt;
+    }
+}
+
 extern "C" {
+
+__global__ void __launch_bounds__(128) k_moe_route_warp_ddio(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    const float* __restrict__ steer_bias,
+    const float* __restrict__ row_steer_scales,
+    const float* __restrict__ cur_f32,
+    uint32_t* __restrict__ dev_out_ids,
+    float* __restrict__ dev_out_weights,
+    uint32_t* __restrict__ mb_out_ids,
+    float* __restrict__ mb_out_weights,
+    float* __restrict__ mb_cur_f32,
+    uint64_t* __restrict__ d_seq_counter,
+    uint64_t* __restrict__ d_mailbox_seq,
+    int nt, int n_exp, int top_k, int cur_len, float w_scale, int steer_in_logit_space
+) {
+    __shared__ float s_probs[4][512];
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    if (warp < 4) {
+        float* wp = &s_probs[warp][0];
+        for (int row = warp; row < nt; row += 4) {
+            if (n_exp <= 384) {
+                moe_route_warp_ddio_impl<12>(
+                    logits, bias, steer_bias, row_steer_scales, steer_in_logit_space, wp,
+                    dev_out_ids, dev_out_weights, mb_out_ids, mb_out_weights,
+                    row, n_exp, top_k, w_scale
+                );
+            } else {
+                moe_route_warp_ddio_impl<16>(
+                    logits, bias, steer_bias, row_steer_scales, steer_in_logit_space, wp,
+                    dev_out_ids, dev_out_weights, mb_out_ids, mb_out_weights,
+                    row, n_exp, top_k, w_scale
+                );
+            }
+        }
+    }
+    if (cur_f32 != nullptr && mb_cur_f32 != nullptr && cur_len > 0) {
+        const bool vec4_ok = ((cur_len & 3) == 0)
+            && ((((uintptr_t)cur_f32 | (uintptr_t)mb_cur_f32) & 15u) == 0u);
+        if (vec4_ok) {
+            const int n4 = cur_len >> 2;
+            const float4* s4 = reinterpret_cast<const float4*>(cur_f32);
+            float4* d4 = reinterpret_cast<float4*>(mb_cur_f32);
+            #pragma unroll 1
+            for (int i = tid; i < n4; i += 128) {
+                d4[i] = __ldg(s4 + i);
+            }
+        } else {
+            #pragma unroll 1
+            for (int i = tid; i < cur_len; i += 128) {
+                mb_cur_f32[i] = __ldg(cur_f32 + i);
+            }
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0 && d_mailbox_seq != nullptr) {
+        const uint64_t next_seq = (d_seq_counter != nullptr) ? ((*d_seq_counter) + 1ull) : 1ull;
+        if (d_seq_counter != nullptr) {
+            *d_seq_counter = next_seq;
+        }
+        uint64_t gaddr;
+        asm volatile("cvta.to.global.u64 %0, %1;" : "=l"(gaddr) : "l"((uint64_t)(uintptr_t)d_mailbox_seq));
+        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(gaddr), "l"(next_seq) : "memory");
+    }
+}
 
 __global__ void __launch_bounds__(128) k_moe_route_warp(
     const float* __restrict__ logits,

@@ -224,23 +224,24 @@ impl Dsv41Runtime {
         sub_m: usize,
         defer_hc_ffn: bool,
         use_dg: bool,
+        write_ddio: bool,
         cap: &mut GraphCaptureState,
     ) -> Result<(), String> {
         if use_dg {
             if let Some(dg) = self.get_decode_graphs(target, nt) {
                 dg.post_attn[il].launch(&self.stream)
             } else if cap.active {
-                let g = self
-                    .stream
-                    .capture_graph(|_| self.launch_layer_post_attn(il, 0, nt, defer_hc_ffn))?;
+                let g = self.stream.capture_graph(|_| {
+                    self.launch_layer_post_attn_ext(il, 0, nt, defer_hc_ffn, write_ddio)
+                })?;
                 g.launch(&self.stream)?;
                 cap.cap_post.push(g);
                 Ok(())
             } else {
-                self.launch_layer_post_attn(il, 0, nt, defer_hc_ffn)
+                self.launch_layer_post_attn_ext(il, 0, nt, defer_hc_ffn, write_ddio)
             }
         } else {
-            self.launch_layer_post_attn(il, sub0, sub_m, defer_hc_ffn)
+            self.launch_layer_post_attn_ext(il, sub0, sub_m, defer_hc_ffn, write_ddio)
         }
     }
 

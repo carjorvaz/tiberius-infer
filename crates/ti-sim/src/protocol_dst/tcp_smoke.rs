@@ -442,6 +442,8 @@ pub(super) fn run_atomic_phase_telemetry_and_prometheus_dst(
         r4_misses: rng.range_usize(0, 10_000) as u64,
         r4_cold_bypasses: rng.range_usize(0, 5_000) as u64,
         r4_evictions: rng.range_usize(0, 1_000) as u64,
+        pf20_d2d_promotes: rng.range_usize(0, 256) as u64,
+        ddio_mailbox_layers: rng.range_usize(0, 1024) as u64,
     };
 
     let toxic_mock = PhaseTelemetryData {
@@ -683,6 +685,8 @@ pub(super) fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, 
             r4_misses: 15,
             r4_cold_bypasses: 10,
             r4_evictions: 1,
+            pf20_d2d_promotes: 4,
+            ddio_mailbox_layers: 80,
         }),
     };
     let sched_cfg = SchedulerConfig {
@@ -1083,6 +1087,8 @@ pub(super) fn run_server_saturation_and_roofline_metrics_dst(seed: u64) -> Resul
         r4_misses: 40,
         r4_cold_bypasses: 28,
         r4_evictions: 2,
+        pf20_d2d_promotes: 6,
+        ddio_mailbox_layers: 960,
     };
     let gate_b = StepGate::new(false);
     let tok_b = Hy4Tokenizer::mock_tokenizer();

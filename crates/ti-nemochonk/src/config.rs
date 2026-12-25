@@ -2071,6 +2071,7 @@ pub struct NemoChonkRuntimeConfig {
     pub hugetlb_1g: bool,
     pub router_steer_path: Option<PathBuf>,
     pub router_steer_strength: f32,
+    pub hist1024_sampling: bool,
 }
 
 impl Default for NemoChonkRuntimeConfig {
@@ -2107,6 +2108,7 @@ impl Default for NemoChonkRuntimeConfig {
             hugetlb_1g: false,
             router_steer_path: None,
             router_steer_strength: ROUTER_STEER_DEFAULT_STRENGTH,
+            hist1024_sampling: false,
         }
     }
 }
@@ -2254,6 +2256,9 @@ impl NemoChonkRuntimeConfig {
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ROUTER_STEER_STRENGTH")) {
             cfg.router_steer_strength =
                 parse_env_f32("TI_NEMOCHONK_ROUTER_STEER_STRENGTH", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_HIST1024")) {
+            cfg.hist1024_sampling = parse_env_bool("TI_NEMOCHONK_HIST1024", &v)?;
         }
         cfg.validate()?;
         Ok(cfg)

@@ -2192,7 +2192,7 @@ fn run() -> Result<(), (i32, String)> {
                     "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
                 ));
             }
-            let mut rt_cfg = MuseRuntimeConfig::default();
+            let mut rt_cfg = MuseRuntimeConfig::from_env().map_err(|e| (2, e))?;
             rt_cfg.host_stage_token_embd = match std::env::var("TI_MUSE_HOST_EMBD") {
                 Ok(raw) => {
                     let s = raw.trim().to_ascii_lowercase();

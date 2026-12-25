@@ -793,6 +793,8 @@ pub(super) fn run_dsv41_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure
             r4_misses: p(),
             r4_cold_bypasses: p(),
             r4_evictions: p(),
+            pf20_d2d_promotes: p(),
+            ddio_mailbox_layers: p(),
         }
     };
 
@@ -842,7 +844,11 @@ pub(super) fn run_dsv41_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure
                 && ab.r4_hits == a.r4_hits.saturating_add(b.r4_hits)
                 && ab.r4_misses == a.r4_misses.saturating_add(b.r4_misses)
                 && ab.r4_cold_bypasses == a.r4_cold_bypasses.saturating_add(b.r4_cold_bypasses)
-                && ab.r4_evictions == a.r4_evictions.saturating_add(b.r4_evictions),
+                && ab.r4_evictions == a.r4_evictions.saturating_add(b.r4_evictions)
+                && ab.pf20_d2d_promotes
+                    == a.pf20_d2d_promotes.saturating_add(b.pf20_d2d_promotes)
+                && ab.ddio_mailbox_layers
+                    == a.ddio_mailbox_layers.saturating_add(b.ddio_mailbox_layers),
             "Dsv41PhaseTelemetry extreme saturation add_assign and total_us never wrap",
             || format!("a={a:?} b={b:?} ab={ab:?}"),
         )?;
@@ -904,6 +910,8 @@ pub(super) fn run_dsv41_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure
             r4_misses: rng.next_u64() & mask,
             r4_cold_bypasses: rng.next_u64() & mask,
             r4_evictions: rng.next_u64() & mask,
+            pf20_d2d_promotes: rng.next_u64() & mask,
+            ddio_mailbox_layers: rng.next_u64() & mask,
         };
         let b = Dsv41PhaseTelemetry {
             prefill_tokens: rng.next_u64() & mask,
@@ -929,6 +937,8 @@ pub(super) fn run_dsv41_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure
             r4_misses: rng.next_u64() & mask,
             r4_cold_bypasses: rng.next_u64() & mask,
             r4_evictions: rng.next_u64() & mask,
+            pf20_d2d_promotes: rng.next_u64() & mask,
+            ddio_mailbox_layers: rng.next_u64() & mask,
         };
         let mut c = a;
         c.add_assign(&b);
