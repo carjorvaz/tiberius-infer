@@ -737,7 +737,7 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
         Some("enabled") | Some("adaptive") => ReasoningEffort::High,
         _ if matches!(
             engine.tokenizer.dialect,
-            ChatDialect::Glm4 | ChatDialect::NemoChonk | ChatDialect::Muse
+            ChatDialect::Hy4 | ChatDialect::Glm4 | ChatDialect::NemoChonk | ChatDialect::Muse
         ) =>
         {
             ReasoningEffort::NoThink

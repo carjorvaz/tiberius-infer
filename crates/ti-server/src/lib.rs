@@ -3,6 +3,7 @@
 pub mod dsv41_runner;
 pub mod glm53_runner;
 pub mod http;
+pub mod hy4_gguf_runner;
 pub mod inkling2_runner;
 pub mod muse_runner;
 pub mod nemochonk_runner;

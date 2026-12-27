@@ -4,9 +4,9 @@ use std::sync::{Arc, RwLock};
 use ti_format::json::{parse_json, JVal};
 
 use super::completion::{
-    parse_assistant_completion, parse_dsv41_completion, parse_glm4_completion_with_tools,
-    parse_glm4_tool_call_block_with_tools, parse_muse_completion_with_tools,
-    parse_nemochonk_completion_with_tools,
+    parse_assistant_completion_with_tags, parse_dsv41_completion,
+    parse_glm4_completion_with_tools, parse_glm4_tool_call_block_with_tools,
+    parse_muse_completion_with_tools, parse_nemochonk_completion_with_tools,
     parse_qwen_completion_with_tools, parse_qwen_tool_call_block_with_tools, ParsedCompletion,
 };
 use super::pretok::{
@@ -15,13 +15,13 @@ use super::pretok::{
 };
 use super::templates::{
     build_glm4_segments, build_muse_segments, build_nemochonk_segments, build_qwen35_segments,
-    build_qwen4_segments, format_dsv41_prompt, format_glm4_prompt, format_hy4_prompt,
+    build_qwen4_segments, format_dsv41_prompt, format_glm4_prompt, format_hy4_prompt_with_tags,
     format_muse_prompt, format_nemochonk_prompt, format_qwen35_prompt, format_qwen4_prompt,
 };
 use super::{
-    split_gpt4o, split_tekken_num3, ChatDialect, ChatMessage, PreTokenizerKind, ReasoningEffort,
-    ToolCall, ToolSpec, DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_OPEN,
-    QWEN_TOOL_CALL_OPEN, TEKKEN_TOOL_CALLS_STR, TOK_TOOL_CALL_OPEN,
+    split_gpt4o, split_tekken_num3, ChatDialect, ChatMessage, Hy4TagSet, PreTokenizerKind,
+    ReasoningEffort, ToolCall, ToolSpec, DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_CLOSE,
+    GLM4_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN, TEKKEN_TOOL_CALLS_STR,
 };
 
 #[derive(Clone, Debug)]
@@ -105,6 +105,7 @@ pub struct Hy4Tokenizer {
     pub tool_call_close_id: Option<i32>,
     pub think_open_str: &'static str,
     pub think_close_str: &'static str,
+    pub hy4_tags: &'static Hy4TagSet,
     pub stop_tokens: Vec<i32>,
 }
 
@@ -153,6 +154,14 @@ impl Hy4Tokenizer {
         self.ignore_merges
     }
 
+    pub fn hy4_tags(&self) -> &'static Hy4TagSet {
+        self.hy4_tags
+    }
+
+    pub fn hy4_tag_namespace(&self) -> &'static str {
+        self.hy4_tags.namespace
+    }
+
     pub fn format_prompt(
         &self,
         messages: &[ChatMessage],
@@ -161,7 +170,13 @@ impl Hy4Tokenizer {
         add_generation_prompt: bool,
     ) -> String {
         match self.dialect {
-            ChatDialect::Hy4 => format_hy4_prompt(messages, tools, effort, add_generation_prompt),
+            ChatDialect::Hy4 => format_hy4_prompt_with_tags(
+                messages,
+                tools,
+                effort,
+                add_generation_prompt,
+                self.hy4_tags,
+            ),
             ChatDialect::DeepSeekV41 => {
                 format_dsv41_prompt(messages, tools, effort, add_generation_prompt)
             }
@@ -279,7 +294,9 @@ impl Hy4Tokenizer {
         tools: &[ToolSpec],
     ) -> ParsedCompletion {
         match self.dialect {
-            ChatDialect::Hy4 => parse_assistant_completion(raw, started_in_think),
+            ChatDialect::Hy4 => {
+                parse_assistant_completion_with_tags(raw, started_in_think, self.hy4_tags)
+            }
             ChatDialect::DeepSeekV41 => parse_dsv41_completion(raw, started_in_think),
             ChatDialect::Qwen35 | ChatDialect::Qwen4 => {
                 parse_qwen_completion_with_tools(raw, started_in_think, tools)
@@ -503,7 +520,10 @@ impl Hy4Tokenizer {
 
     pub fn is_tool_call_marker(&self, piece: &str, raw_full: &str) -> bool {
         match self.dialect {
-            ChatDialect::Hy4 => piece.contains(TOK_TOOL_CALL_OPEN),
+            ChatDialect::Hy4 => {
+                piece.contains(self.hy4_tags.tool_call_open)
+                    || piece.contains(self.hy4_tags.tool_calls_open)
+            }
             ChatDialect::DeepSeekV41 => {
                 piece.contains(DSV41_DSML_CALLS_OPEN) || raw_full.contains(DSV41_DSML_CALLS_OPEN)
             }

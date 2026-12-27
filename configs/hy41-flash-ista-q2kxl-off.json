@@ -1,0 +1,34 @@
+{
+  "name": "hy41-flash-ista-q2kxl-off",
+  "track": "hy41-flash-ista-q2kxl-off",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "hy4.1-flash",
+  "reps": 6,
+  "sustained_30s": true,
+  "concurrencies": [4],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "vram_cap_mib": 21504,
+  "ram_cap_gib": 145.0,
+  "log_path": "/tmp/ti_hy41-flash-ista-q2kxl-off.log",
+  "env": {
+    "TI_CPU_SPIN_US": "2500"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--hy4-gguf", "${TI_HY41_ISTA_Q2KXL_GGUF:-/optane-pool/models/hy41-flash/Hy4.1-flash-GSQ-RCO-Q2_K_XL.gguf}",
+    "--hy4-engram", "${TI_HY41_ENGRAM:-/optane/models/hy41-flash/Hy4.1-flash-Q5_K_M-00002-of-00002.gguf}",
+    "--model-id", "hy4.1-flash",
+    "--threads", "11",
+    "--max-slots", "4",
+    "--max-kv-tokens", "33280",
+    "--prefill-chunk", "2048",
+    "--vram-cap-mib", "21504",
+    "--draft", "off",
+    "--port", "8080"
+  ]
+}

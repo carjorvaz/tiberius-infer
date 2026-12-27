@@ -7,8 +7,8 @@ mod templates;
 
 pub use bpe::{Hy4Tokenizer, StreamUtf8Decoder};
 pub use completion::{
-    parse_assistant_completion, parse_dsv41_completion, parse_glm4_completion,
-    parse_glm4_completion_with_tools, parse_muse_completion_with_tools,
+    parse_assistant_completion, parse_assistant_completion_with_tags, parse_dsv41_completion,
+    parse_glm4_completion, parse_glm4_completion_with_tools, parse_muse_completion_with_tools,
     parse_nemochonk_completion_with_tools, parse_qwen_completion, parse_qwen_completion_with_tools,
     ParsedCompletion,
 };
@@ -19,8 +19,8 @@ pub use prompt_cache::{BILLING_HEADER_PREFIX, PromptEncoder, ToolOrderStabilizer
 pub use templates::{
     build_glm4_segments, build_muse_segments, build_nemochonk_segments, build_qwen35_segments,
     build_qwen4_segments, format_dsv41_prompt, format_glm4_prompt, format_hy4_prompt,
-    format_muse_prompt, format_nemochonk_prompt, format_qwen35_prompt, format_qwen4_prompt,
-    json_escape, jval_to_json, parse_json_object_ordered_raw,
+    format_hy4_prompt_with_tags, format_muse_prompt, format_nemochonk_prompt, format_qwen35_prompt,
+    format_qwen4_prompt, json_escape, jval_to_json, parse_json_object_ordered_raw,
 };
 pub use ti_muse::config::{
     MUSE_BOS_TOKEN_ID, MUSE_EOM_TOKEN_ID, MUSE_EOS_TOKEN_ID, MUSE_EOT_TOKEN_ID,
@@ -70,6 +70,8 @@ pub const QWEN_VOCAB_SIZE: usize = 248_320;
 pub const TOK_BOS: &str = "<｜hy_start:opensource｜>";
 pub const TOK_MID: &str = "<｜hy_middle:opensource｜>";
 pub const TOK_EOS: &str = "<｜hy_end:opensource｜>";
+pub const TOK_PAD: &str = "<｜hy_pad:opensource｜>";
+pub const HY4_EOT_STR: &str = "<｜hy_EOT｜>";
 pub const TOK_REASON_MODE: &str = "<｜reasoning_mode:opensource｜>";
 pub const TOK_THINK_OPEN: &str = "<think:opensource>";
 pub const TOK_THINK_CLOSE: &str = "</think:opensource>";
@@ -83,6 +85,96 @@ pub const TOK_ARG_KEY_OPEN: &str = "<arg_key:opensource>";
 pub const TOK_ARG_KEY_CLOSE: &str = "</arg_key:opensource>";
 pub const TOK_ARG_VAL_OPEN: &str = "<arg_value:opensource>";
 pub const TOK_ARG_VAL_CLOSE: &str = "</arg_value:opensource>";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hy4TagSet {
+    pub namespace: &'static str,
+    pub bos: &'static str,
+    pub mid: &'static str,
+    pub eos: &'static str,
+    pub pad: &'static str,
+    pub reason_mode: &'static str,
+    pub think_open: &'static str,
+    pub think_close: &'static str,
+    pub tool_call_open: &'static str,
+    pub tool_call_close: &'static str,
+    pub tool_calls_open: &'static str,
+    pub tool_calls_close: &'static str,
+    pub tool_resp_open: &'static str,
+    pub tool_resp_close: &'static str,
+    pub arg_key_open: &'static str,
+    pub arg_key_close: &'static str,
+    pub arg_val_open: &'static str,
+    pub arg_val_close: &'static str,
+}
+
+impl Hy4TagSet {
+    pub fn is_markup_piece(&self, piece: &str) -> bool {
+        piece == self.think_open
+            || piece == self.think_close
+            || piece == self.tool_call_open
+            || piece == self.tool_call_close
+            || piece == self.tool_calls_open
+            || piece == self.tool_calls_close
+            || piece == self.tool_resp_open
+            || piece == self.tool_resp_close
+            || piece == self.arg_key_open
+            || piece == self.arg_key_close
+            || piece == self.arg_val_open
+            || piece == self.arg_val_close
+    }
+
+    pub fn is_control_piece(&self, piece: &str) -> bool {
+        piece == self.bos
+            || piece == self.mid
+            || piece == self.eos
+            || piece == self.pad
+            || piece == self.reason_mode
+            || piece == HY4_EOT_STR
+    }
+}
+
+pub const HY4_TAGS_OPENSOURCE: Hy4TagSet = Hy4TagSet {
+    namespace: "opensource",
+    bos: TOK_BOS,
+    mid: TOK_MID,
+    eos: TOK_EOS,
+    pad: TOK_PAD,
+    reason_mode: TOK_REASON_MODE,
+    think_open: TOK_THINK_OPEN,
+    think_close: TOK_THINK_CLOSE,
+    tool_call_open: TOK_TOOL_CALL_OPEN,
+    tool_call_close: TOK_TOOL_CALL_CLOSE,
+    tool_calls_open: TOK_TOOL_CALLS_OPEN,
+    tool_calls_close: TOK_TOOL_CALLS_CLOSE,
+    tool_resp_open: TOK_TOOL_RESP_OPEN,
+    tool_resp_close: TOK_TOOL_RESP_CLOSE,
+    arg_key_open: TOK_ARG_KEY_OPEN,
+    arg_key_close: TOK_ARG_KEY_CLOSE,
+    arg_val_open: TOK_ARG_VAL_OPEN,
+    arg_val_close: TOK_ARG_VAL_CLOSE,
+};
+
+pub const HY4_TAGS_ANGELSLIM: Hy4TagSet = Hy4TagSet {
+    namespace: "6124c78e",
+    bos: "<｜hy_start:6124c78e｜>",
+    mid: "<｜hy_middle:6124c78e｜>",
+    eos: "<｜hy_end:6124c78e｜>",
+    pad: "<｜hy_pad:6124c78e｜>",
+    reason_mode: "<｜reasoning_mode:6124c78e｜>",
+    think_open: "<think:6124c78e>",
+    think_close: "</think:6124c78e>",
+    tool_call_open: "<tool_call:6124c78e>",
+    tool_call_close: "</tool_call:6124c78e>",
+    tool_calls_open: "<tool_calls:6124c78e>",
+    tool_calls_close: "</tool_calls:6124c78e>",
+    tool_resp_open: "<tool_response:6124c78e>",
+    tool_resp_close: "</tool_response:6124c78e>",
+    arg_key_open: "<arg_key:6124c78e>",
+    arg_key_close: "</arg_key:6124c78e>",
+    arg_val_open: "<arg_value:6124c78e>",
+    arg_val_close: "</arg_value:6124c78e>",
+};
 
 pub const DSV41_TOK_BOS: &str = "<｜begin▁of▁sentence｜>";
 pub const DSV41_TOK_EOS: &str = "<｜end▁of▁sentence｜>";

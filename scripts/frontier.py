@@ -816,6 +816,120 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "top1_agree_min": 85.0,
         "require_fidelity_metrics": True,
     },
+    "hy41-flash-q5km-off": {
+        "model": "hy4.1-flash",
+        "crate": "ti-hy4",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "Q5_K_M",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: Hy4.1-flash 220B Q5_K_M (7.45 GiB dense + 98.1 GiB Zone-A/VRAM MoE, 0% Optane MoE) + 33.2 GiB IQ4_NL FSDAX Engram (draft=off)",
+        "label": "Hy4.1-flash Q5_K_M + IQ4_NL Engram (draft=off)",
+        "ref_quality_index": 72.0,
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "hy41-flash-q5km-dfly21": {
+        "model": "hy4.1-flash",
+        "crate": "ti-hy4",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "Q5_K_M",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: Hy4.1-flash 220B Q5_K_M + 33.2 GiB IQ4_NL FSDAX Engram + 0.49 GiB DFly2.1 Q4_K_M GGUF (fuse012 + rank-128 logit_correction)",
+        "label": "Hy4.1-flash Q5_K_M + DFly2.1 (spec)",
+        "ref_quality_index": 72.0,
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "hy41-flash-ista-q3ks-off": {
+        "model": "hy4.1-flash",
+        "crate": "ti-hy4",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "GSQ-RCO-Q3_K_S",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: ISTA-DASLab Hy4.1-flash 220B GSQ-RCO-Q3_K_S (63.95 GiB VRAM+Zone-A _R4, 0% Optane MoE) + FSDAX Engram (draft=off)",
+        "label": "Hy4.1-flash ISTA GSQ-RCO Q3_K_S + Engram (draft=off)",
+        "ref_quality_index": 72.0,
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "hy41-flash-ista-q3ks-dfly21": {
+        "model": "hy4.1-flash",
+        "crate": "ti-hy4",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "GSQ-RCO-Q3_K_S",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: ISTA-DASLab Hy4.1-flash 220B GSQ-RCO-Q3_K_S (63.95 GiB) + FSDAX Engram + 0.49 GiB DFly2.1 Q4_K_M GGUF (spec)",
+        "label": "Hy4.1-flash ISTA GSQ-RCO Q3_K_S + DFly2.1 (spec)",
+        "ref_quality_index": 72.0,
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "hy41-flash-ista-q2kxl-off": {
+        "model": "hy4.1-flash",
+        "crate": "ti-hy4",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "GSQ-RCO-Q2_K_XL",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: ISTA-DASLab Hy4.1-flash 220B GSQ-RCO-Q2_K_XL (54.88 GiB VRAM+Zone-A _R4, 0% Optane MoE) + FSDAX Engram (draft=off)",
+        "label": "Hy4.1-flash ISTA GSQ-RCO Q2_K_XL + Engram (draft=off)",
+        "ref_quality_index": 72.0,
+        "kld_max": 0.12,
+        "ppl_delta_max_pct": 6.0,
+        "logit_cos_min": 0.95,
+        "top1_agree_min": 75.0,
+        "require_fidelity_metrics": True,
+    },
+    "hy41-flash-ista-q2kxl-dfly21": {
+        "model": "hy4.1-flash",
+        "crate": "ti-hy4",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "GSQ-RCO-Q2_K_XL",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: ISTA-DASLab Hy4.1-flash 220B GSQ-RCO-Q2_K_XL (54.88 GiB) + FSDAX Engram + 0.49 GiB DFly2.1 Q4_K_M GGUF (spec)",
+        "label": "Hy4.1-flash ISTA GSQ-RCO Q2_K_XL + DFly2.1 (spec)",
+        "ref_quality_index": 72.0,
+        "kld_max": 0.12,
+        "ppl_delta_max_pct": 6.0,
+        "logit_cos_min": 0.95,
+        "top1_agree_min": 75.0,
+        "require_fidelity_metrics": True,
+    },
 }
 
 
@@ -3324,6 +3438,27 @@ def run_self_test() -> int:
             assert spec["zone_b_spill_max_gib"] == 0.0 and spec["ref_quality_index"] == 68.0, spec
             assert spec["kld_max"] == 0.05 and spec["ppl_delta_max_pct"] == 2.5, spec
             assert spec["logit_cos_min"] == 0.97 and spec["top1_agree_min"] == 85.0, spec
+        for hy41_t in ("hy41-flash-q5km-off", "hy41-flash-q5km-dfly21"):
+            spec = TRACKS[hy41_t]
+            assert spec["crate"] == "ti-hy4" and spec["formula"] == "dsv41", spec
+            assert spec["quant_tier"] == "Q5_K_M" and spec["memory_tier"] == "vram+zone-a+optane-engram", spec
+            assert spec["require_engram"] is True and spec["zone_b_spill_max_gib"] == 0.0, spec
+            assert spec["kld_max"] == 0.03 and spec["ppl_delta_max_pct"] == 1.5, spec
+            assert spec["logit_cos_min"] == 0.98 and spec["top1_agree_min"] == 85.0, spec
+        for hy41_q3_t in ("hy41-flash-ista-q3ks-off", "hy41-flash-ista-q3ks-dfly21"):
+            spec = TRACKS[hy41_q3_t]
+            assert spec["crate"] == "ti-hy4" and spec["formula"] == "dsv41", spec
+            assert spec["quant_tier"] == "GSQ-RCO-Q3_K_S" and spec["memory_tier"] == "vram+zone-a+optane-engram", spec
+            assert spec["require_engram"] is True and spec["zone_b_spill_max_gib"] == 0.0, spec
+            assert spec["kld_max"] == 0.05 and spec["ppl_delta_max_pct"] == 2.5, spec
+            assert spec["logit_cos_min"] == 0.97 and spec["top1_agree_min"] == 80.0, spec
+        for hy41_q2_t in ("hy41-flash-ista-q2kxl-off", "hy41-flash-ista-q2kxl-dfly21"):
+            spec = TRACKS[hy41_q2_t]
+            assert spec["crate"] == "ti-hy4" and spec["formula"] == "dsv41", spec
+            assert spec["quant_tier"] == "GSQ-RCO-Q2_K_XL" and spec["memory_tier"] == "vram+zone-a+optane-engram", spec
+            assert spec["require_engram"] is True and spec["zone_b_spill_max_gib"] == 0.0, spec
+            assert spec["kld_max"] == 0.12 and spec["ppl_delta_max_pct"] == 6.0, spec
+            assert spec["logit_cos_min"] == 0.95 and spec["top1_agree_min"] == 75.0, spec
 
         # inbox --next (CLI + JSON + category filter)
         buf_next = io.StringIO()

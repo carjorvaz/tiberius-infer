@@ -44,7 +44,58 @@ pub enum GgmlType {
     TQ2_0 = 35,
     MXFP4 = 39,
     Q2_0 = 42,
+    F8E4M3 = 43,
 }
+
+pub const fn f8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = ((b as u32) & 0x80) << 24;
+    let exp = (b >> 3) & 0x0f;
+    let mant = b & 0x07;
+    if exp == 15 && mant == 7 {
+        return 0.0f32;
+    }
+    if exp == 0 {
+        if mant == 0 {
+            return 0.0f32;
+        }
+        let bits = match mant {
+            1 => 118u32 << 23,
+            2 => 119u32 << 23,
+            3 => (119u32 << 23) | (1u32 << 22),
+            4 => 120u32 << 23,
+            5 => (120u32 << 23) | (1u32 << 21),
+            6 => (120u32 << 23) | (2u32 << 21),
+            _ => (120u32 << 23) | (3u32 << 21),
+        };
+        return f32::from_bits(sign | bits);
+    }
+    let f32_exp = (exp as u32) + 120;
+    let f32_frac = (mant as u32) << 20;
+    f32::from_bits(sign | (f32_exp << 23) | f32_frac)
+}
+
+const fn build_f8_e4m3_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = f8_e4m3_to_f32(i as u8);
+        i += 1;
+    }
+    lut
+}
+
+const fn build_f8_e4m3_bf16_lut() -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = (f8_e4m3_to_f32(i as u8).to_bits() >> 16) as u16;
+        i += 1;
+    }
+    lut
+}
+
+pub const F8_E4M3_LUT: [f32; 256] = build_f8_e4m3_lut();
+pub const F8_E4M3_BF16_LUT: [u16; 256] = build_f8_e4m3_bf16_lut();
 
 impl GgmlType {
     pub fn from_u32(v: u32) -> io::Result<Self> {
@@ -77,6 +128,7 @@ impl GgmlType {
             35 => Ok(Self::TQ2_0),
             39 => Ok(Self::MXFP4),
             42 => Ok(Self::Q2_0),
+            43 => Ok(Self::F8E4M3),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported ggml_type id {v}"),
@@ -114,6 +166,7 @@ impl GgmlType {
             Self::TQ2_0 => (256, 66),
             Self::MXFP4 => (32, 17),
             Self::Q2_0 => (64, 18),
+            Self::F8E4M3 => (1, 1),
         }
     }
 
@@ -822,7 +875,10 @@ fn parse_shard_header(
         let key = cur.str()?;
         let vty = cur.u32()?;
         let is_extra_engram_key = keep_extra_engram_meta
-            && (key.starts_with("deepseek41.ple.") || key.starts_with("deepseek41.engram."));
+            && (key.starts_with("deepseek41.ple.")
+                || key.starts_with("deepseek41.engram.")
+                || key.starts_with("hy_v4_flash.ple.")
+                || key.starts_with("hy_v4_flash.engram."));
         let keep_full = shard_idx == 0 || key == "general.alignment" || is_extra_engram_key;
         let val = cur.value(vty, keep_full)?;
         if key == "general.alignment" {
@@ -1167,5 +1223,96 @@ impl GgufModel {
         self.tensors
             .get(name)
             .is_some_and(|info| self.shard_is_dax(info.shard_idx))
+    }
+}
+
+pub struct GgufMemoryModel {
+    bytes: Vec<u8>,
+    pub metadata: BTreeMap<String, GgufValue>,
+    pub tensors: BTreeMap<String, GgufTensorInfo>,
+    pub tensor_order: Vec<String>,
+    pub alignment: usize,
+    pub data_start: usize,
+}
+
+impl GgufMemoryModel {
+    pub fn from_bytes(bytes: Vec<u8>) -> io::Result<Self> {
+        let file_len = bytes.len();
+        if file_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "memory GGUF buffer is empty",
+            ));
+        }
+        let spath = Path::new("<memory.gguf>");
+        let (metadata, alignment, data_start, _kv_count, _tensor_count, raw_tensors) =
+            parse_shard_header(&bytes, spath, 0, false, file_len)?;
+        let mut tensors = BTreeMap::new();
+        let mut tensor_order = Vec::with_capacity(raw_tensors.len());
+        for (name, dims, ggml_type, rel_off, nbytes) in raw_tensors {
+            let file_offset = data_start.checked_add(rel_off).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "tensor file_offset overflow")
+            })?;
+            let end = file_offset.checked_add(nbytes).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "tensor end overflow")
+            })?;
+            if end > file_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "<memory.gguf>: tensor {name} [{file_offset}..{end}] exceeds len {file_len}"
+                    ),
+                ));
+            }
+            let info = GgufTensorInfo {
+                name: name.clone(),
+                dims,
+                ggml_type,
+                shard_idx: 0,
+                file_offset,
+                nbytes,
+            };
+            if tensors.insert(name.clone(), info).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate GGUF tensor {name}"),
+                ));
+            }
+            tensor_order.push(name);
+        }
+        Ok(Self {
+            bytes,
+            metadata,
+            tensors,
+            tensor_order,
+            alignment,
+            data_start,
+        })
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[inline]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn meta(&self, key: &str) -> Option<&GgufValue> {
+        self.metadata.get(key)
+    }
+
+    #[inline]
+    pub fn tensor_info(&self, name: &str) -> Option<&GgufTensorInfo> {
+        self.tensors.get(name)
+    }
+
+    #[inline]
+    pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {
+        let info = self.tensors.get(name)?;
+        self.bytes.get(info.file_offset..info.file_offset + info.nbytes)
     }
 }

@@ -2319,6 +2319,7 @@ pub use crate::bmc_qwen4::run_bmc_qwen4;
 pub use crate::bmc_server::{
     run_bmc_server, run_bmc_server_anthropic_sse, run_bmc_server_openai_sse,
 };
+pub use crate::hy41_gguf_oracle::run_bmc_hy41_gguf;
 pub use crate::lora_dst::run_bmc_lora;
 pub use crate::nemosand_oracle::run_bmc_nemosand;
 pub use crate::ortho_proj_oracle::run_bmc_ortho_proj;
@@ -2343,7 +2344,8 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let nemosand = run_bmc_nemosand()?;
     let router_steer = run_bmc_router_steer()?;
     let wave_a10 = run_bmc_wave_a10()?;
-    report.seeds_run = 16;
+    let hy41_gguf = run_bmc_hy41_gguf()?;
+    report.seeds_run = 17;
     report.ticks_total = kv.transitions_checked
         + sched.transitions_checked
         + moe.transitions_checked
@@ -2359,7 +2361,8 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + ortho.transitions_checked
         + nemosand.transitions_checked
         + router_steer.transitions_checked
-        + wave_a10.transitions_checked;
+        + wave_a10.transitions_checked
+        + hy41_gguf.transitions_checked;
     report.checks_passed = kv.checks_passed
         + sched.checks_passed
         + moe.checks_passed
@@ -2375,6 +2378,7 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + ortho.checks_passed
         + nemosand.checks_passed
         + router_steer.checks_passed
-        + wave_a10.checks_passed;
+        + wave_a10.checks_passed
+        + hy41_gguf.checks_passed;
     Ok(report)
 }

@@ -1,18 +1,15 @@
 use ti_format::json::{parse_json, JVal};
 
 use super::{
-    ChatMessage, Qwen4Segment, ReasoningEffort, ToolCall, ToolSpec, DSV41_DSML_CALLS_CLOSE,
-    DSV41_DSML_CALLS_OPEN, DSV41_DSML_INVOKE_CLOSE, DSV41_DSML_PARAM_CLOSE, DSV41_THINK_CLOSE,
-    DSV41_THINK_OPEN, DSV41_TOK_ASST, DSV41_TOK_BOS, DSV41_TOK_EOS, DSV41_TOK_SYS,
-    DSV41_TOK_USER, GLM4_ARG_KEY_CLOSE, GLM4_ARG_KEY_OPEN, GLM4_ARG_VAL_CLOSE, GLM4_ARG_VAL_OPEN,
-    GLM4_GMASK, GLM4_SOP, GLM4_THINK_CLOSE, GLM4_THINK_OPEN, GLM4_TOK_ASST, GLM4_TOK_OBS,
-    GLM4_TOK_SYS, GLM4_TOK_USER, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_OPEN, GLM4_TOOL_RESP_CLOSE,
-    GLM4_TOOL_RESP_OPEN, QWEN_IM_END, QWEN_IM_START, QWEN_THINK_CLOSE, QWEN_THINK_OPEN,
-    QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN, QWEN_TOOL_RESP_CLOSE, QWEN_TOOL_RESP_OPEN,
-    TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_BOS, TOK_EOS,
-    TOK_MID, TOK_REASON_MODE, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALLS_CLOSE,
-    TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN, TOK_TOOL_RESP_CLOSE,
-    TOK_TOOL_RESP_OPEN,
+    ChatMessage, Hy4TagSet, Qwen4Segment, ReasoningEffort, ToolCall, ToolSpec,
+    DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN, DSV41_DSML_INVOKE_CLOSE,
+    DSV41_DSML_PARAM_CLOSE, DSV41_THINK_CLOSE, DSV41_THINK_OPEN, DSV41_TOK_ASST, DSV41_TOK_BOS,
+    DSV41_TOK_EOS, DSV41_TOK_SYS, DSV41_TOK_USER, GLM4_ARG_KEY_CLOSE, GLM4_ARG_KEY_OPEN,
+    GLM4_ARG_VAL_CLOSE, GLM4_ARG_VAL_OPEN, GLM4_GMASK, GLM4_SOP, GLM4_THINK_CLOSE, GLM4_THINK_OPEN,
+    GLM4_TOK_ASST, GLM4_TOK_OBS, GLM4_TOK_SYS, GLM4_TOK_USER, GLM4_TOOL_CALL_CLOSE,
+    GLM4_TOOL_CALL_OPEN, GLM4_TOOL_RESP_CLOSE, GLM4_TOOL_RESP_OPEN, HY4_TAGS_OPENSOURCE,
+    QWEN_IM_END, QWEN_IM_START, QWEN_THINK_CLOSE, QWEN_THINK_OPEN, QWEN_TOOL_CALL_CLOSE,
+    QWEN_TOOL_CALL_OPEN, QWEN_TOOL_RESP_CLOSE, QWEN_TOOL_RESP_OPEN,
 };
 
 fn skip_ws_bytes(b: &[u8], mut i: usize) -> usize {
@@ -132,6 +129,22 @@ pub fn format_hy4_prompt(
     effort: ReasoningEffort,
     add_generation_prompt: bool,
 ) -> String {
+    format_hy4_prompt_with_tags(
+        messages,
+        tools,
+        effort,
+        add_generation_prompt,
+        &HY4_TAGS_OPENSOURCE,
+    )
+}
+
+pub fn format_hy4_prompt_with_tags(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+    tags: &Hy4TagSet,
+) -> String {
     let mut out = String::new();
     let mut idx = 0usize;
     let mut sys_body = String::new();
@@ -154,12 +167,26 @@ pub fn format_hy4_prompt(
                 if t.parameters_json.is_empty() { "{}" } else { &t.parameters_json },
             ));
         }
-        sys_body.push_str("</tools>\n\nFor function call returns, you should first print <tool_calls:opensource>\nFor each function call, you should return object like:\n<tool_call:opensource>{function-name}<arg_key:opensource>{arg-key-1}</arg_key:opensource><arg_value:opensource>{arg-value-1}</arg_value:opensource><arg_key:opensource>{arg-key-2}</arg_key:opensource><arg_value:opensource>{arg-value-2}</arg_value:opensource>...</tool_call:opensource>\nAt the end of function call returns, you should print </tool_calls:opensource>");
+        sys_body.push_str(&format!(
+            "</tools>\n\nFor function call returns, you should first print {}\nFor each function call, you should return object like:\n{}{{function-name}}{}{{arg-key-1}}{}{}{{arg-value-1}}{}{}{{arg-key-2}}{}{}{{arg-value-2}}{}...{}\nAt the end of function call returns, you should print {}",
+            tags.tool_calls_open,
+            tags.tool_call_open,
+            tags.arg_key_open,
+            tags.arg_key_close,
+            tags.arg_val_open,
+            tags.arg_val_close,
+            tags.arg_key_open,
+            tags.arg_key_close,
+            tags.arg_val_open,
+            tags.arg_val_close,
+            tags.tool_call_close,
+            tags.tool_calls_close,
+        ));
     }
     if !sys_body.is_empty() {
         sys_body.push('\n');
     }
-    sys_body.push_str(TOK_REASON_MODE);
+    sys_body.push_str(tags.reason_mode);
     sys_body.push_str("reasoning_effort:");
     let hy4_effort = match effort {
         ReasoningEffort::Max => "max",
@@ -168,11 +195,11 @@ pub fn format_hy4_prompt(
     };
     sys_body.push_str(hy4_effort);
 
-    out.push_str(TOK_BOS);
+    out.push_str(tags.bos);
     out.push_str("system");
-    out.push_str(TOK_MID);
+    out.push_str(tags.mid);
     out.push_str(&sys_body);
-    out.push_str(TOK_EOS);
+    out.push_str(tags.eos);
 
     let last_user_idx = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
     let keep_prev_thinking = !tools.is_empty();
@@ -180,35 +207,35 @@ pub fn format_hy4_prompt(
         let m = &messages[idx];
         match m.role.as_str() {
             "user" => {
-                out.push_str(TOK_BOS);
+                out.push_str(tags.bos);
                 out.push_str("user");
-                out.push_str(TOK_MID);
+                out.push_str(tags.mid);
                 out.push_str(&m.content);
-                out.push_str(TOK_EOS);
+                out.push_str(tags.eos);
             }
             "assistant" => {
-                out.push_str(TOK_BOS);
+                out.push_str(tags.bos);
                 out.push_str("assistant");
-                out.push_str(TOK_MID);
-                out.push_str(TOK_THINK_OPEN);
+                out.push_str(tags.mid);
+                out.push_str(tags.think_open);
                 if keep_prev_thinking || idx > last_user_idx {
                     if let Some(rc) = &m.reasoning_content {
                         out.push_str(rc);
                     }
                 }
-                out.push_str(TOK_THINK_CLOSE);
+                out.push_str(tags.think_close);
                 out.push_str(&m.content);
                 if !m.tool_calls.is_empty() {
-                    out.push_str(TOK_TOOL_CALLS_OPEN);
+                    out.push_str(tags.tool_calls_open);
                     for tc in &m.tool_calls {
-                        out.push_str(TOK_TOOL_CALL_OPEN);
+                        out.push_str(tags.tool_call_open);
                         out.push_str(&tc.name);
                         if let Some(ordered) = parse_json_object_ordered_raw(&tc.arguments_json) {
                             for (k, raw_v) in ordered {
-                                out.push_str(TOK_ARG_KEY_OPEN);
+                                out.push_str(tags.arg_key_open);
                                 out.push_str(&k);
-                                out.push_str(TOK_ARG_KEY_CLOSE);
-                                out.push_str(TOK_ARG_VAL_OPEN);
+                                out.push_str(tags.arg_key_close);
+                                out.push_str(tags.arg_val_open);
                                 if raw_v.starts_with('"') {
                                     if let Ok(JVal::Str(s)) = parse_json(raw_v.as_bytes(), true) {
                                         out.push_str(&s);
@@ -218,16 +245,16 @@ pub fn format_hy4_prompt(
                                 } else {
                                     out.push_str(&raw_v);
                                 }
-                                out.push_str(TOK_ARG_VAL_CLOSE);
+                                out.push_str(tags.arg_val_close);
                             }
                         } else if let Ok(JVal::Obj(args)) =
                             parse_json(tc.arguments_json.as_bytes(), true)
                         {
                             for (k, v) in args {
-                                out.push_str(TOK_ARG_KEY_OPEN);
+                                out.push_str(tags.arg_key_open);
                                 out.push_str(&k);
-                                out.push_str(TOK_ARG_KEY_CLOSE);
-                                out.push_str(TOK_ARG_VAL_OPEN);
+                                out.push_str(tags.arg_key_close);
+                                out.push_str(tags.arg_val_open);
                                 match v {
                                     JVal::Str(s) => out.push_str(&s),
                                     JVal::Int(n) => out.push_str(&n.to_string()),
@@ -236,44 +263,44 @@ pub fn format_hy4_prompt(
                                     JVal::Null => out.push_str("null"),
                                     other => out.push_str(&jval_to_json(&other)),
                                 }
-                                out.push_str(TOK_ARG_VAL_CLOSE);
+                                out.push_str(tags.arg_val_close);
                             }
                         } else if !tc.arguments_json.is_empty() {
                             out.push_str(&tc.arguments_json);
                         }
-                        out.push_str(TOK_TOOL_CALL_CLOSE);
+                        out.push_str(tags.tool_call_close);
                     }
-                    out.push_str(TOK_TOOL_CALLS_CLOSE);
+                    out.push_str(tags.tool_calls_close);
                 }
-                out.push_str(TOK_EOS);
+                out.push_str(tags.eos);
             }
             "tool" => {
-                out.push_str(TOK_BOS);
+                out.push_str(tags.bos);
                 out.push_str("user");
-                out.push_str(TOK_MID);
-                out.push_str(TOK_TOOL_RESP_OPEN);
+                out.push_str(tags.mid);
+                out.push_str(tags.tool_resp_open);
                 out.push_str(&m.content);
-                out.push_str(TOK_TOOL_RESP_CLOSE);
-                out.push_str(TOK_EOS);
+                out.push_str(tags.tool_resp_close);
+                out.push_str(tags.eos);
             }
             other => {
-                out.push_str(TOK_BOS);
+                out.push_str(tags.bos);
                 out.push_str(other);
-                out.push_str(TOK_MID);
+                out.push_str(tags.mid);
                 out.push_str(&m.content);
-                out.push_str(TOK_EOS);
+                out.push_str(tags.eos);
             }
         }
         idx += 1;
     }
 
     if add_generation_prompt {
-        out.push_str(TOK_BOS);
+        out.push_str(tags.bos);
         out.push_str("assistant");
-        out.push_str(TOK_MID);
-        out.push_str(TOK_THINK_OPEN);
+        out.push_str(tags.mid);
+        out.push_str(tags.think_open);
         if effort == ReasoningEffort::NoThink {
-            out.push_str(TOK_THINK_CLOSE);
+            out.push_str(tags.think_close);
         }
     }
     out

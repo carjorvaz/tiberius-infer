@@ -4,14 +4,12 @@ use ti_format::json::{parse_json, JVal};
 
 use super::templates::{json_escape, jval_to_json};
 use super::{
-    ToolCall, ToolSpec, DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN, DSV41_DSML_INVOKE_CLOSE,
-    DSV41_DSML_INVOKE_PREFIX, DSV41_DSML_PARAM_CLOSE, DSV41_DSML_PARAM_PREFIX, DSV41_THINK_CLOSE,
-    DSV41_THINK_OPEN, GLM4_ARG_KEY_CLOSE, GLM4_ARG_KEY_OPEN, GLM4_ARG_VAL_CLOSE, GLM4_ARG_VAL_OPEN,
-    GLM4_THINK_CLOSE, GLM4_THINK_OPEN, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_OPEN,
-    QWEN_THINK_CLOSE, QWEN_THINK_OPEN, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN,
-    TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_THINK_CLOSE,
-    TOK_THINK_OPEN, TOK_TOOL_CALLS_CLOSE, TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE,
-    TOK_TOOL_CALL_OPEN,
+    Hy4TagSet, ToolCall, ToolSpec, DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN,
+    DSV41_DSML_INVOKE_CLOSE, DSV41_DSML_INVOKE_PREFIX, DSV41_DSML_PARAM_CLOSE,
+    DSV41_DSML_PARAM_PREFIX, DSV41_THINK_CLOSE, DSV41_THINK_OPEN, GLM4_ARG_KEY_CLOSE,
+    GLM4_ARG_KEY_OPEN, GLM4_ARG_VAL_CLOSE, GLM4_ARG_VAL_OPEN, GLM4_THINK_CLOSE, GLM4_THINK_OPEN,
+    GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_OPEN, HY4_TAGS_OPENSOURCE, QWEN_THINK_CLOSE,
+    QWEN_THINK_OPEN, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN,
 };
 
 fn strip_single_leading_eol(s: &str) -> &str {
@@ -693,14 +691,22 @@ pub struct ParsedCompletion {
 }
 
 pub fn parse_assistant_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {
+    parse_assistant_completion_with_tags(raw, started_in_think, &HY4_TAGS_OPENSOURCE)
+}
+
+pub fn parse_assistant_completion_with_tags(
+    raw: &str,
+    started_in_think: bool,
+    tags: &Hy4TagSet,
+) -> ParsedCompletion {
     let mut out = ParsedCompletion::default();
-    let work = if let Some(rest) = raw.strip_prefix(TOK_THINK_OPEN) {
+    let work = if let Some(rest) = raw.strip_prefix(tags.think_open) {
         rest
     } else {
         raw
     };
-    let after_think = if started_in_think || raw.contains(TOK_THINK_OPEN) {
-        if let Some((think, rest)) = work.split_once(TOK_THINK_CLOSE) {
+    let after_think = if started_in_think || raw.contains(tags.think_open) {
+        if let Some((think, rest)) = work.split_once(tags.think_close) {
             out.reasoning_content = think.trim_matches('\n').to_string();
             rest
         } else {
@@ -712,20 +718,21 @@ pub fn parse_assistant_completion(raw: &str, started_in_think: bool) -> ParsedCo
     };
 
     let cleaned = after_think
-        .replace(TOK_TOOL_CALLS_OPEN, "")
-        .replace(TOK_TOOL_CALLS_CLOSE, "");
+        .replace(tags.tool_calls_open, "")
+        .replace(tags.tool_calls_close, "");
 
     let mut pos = 0usize;
     let mut text_buf = String::new();
     let mut call_seq = 0usize;
-    while let Some(rel) = cleaned[pos..].find(TOK_TOOL_CALL_OPEN) {
+    while let Some(rel) = cleaned[pos..].find(tags.tool_call_open) {
         text_buf.push_str(&cleaned[pos..pos + rel]);
-        let call_start = pos + rel + TOK_TOOL_CALL_OPEN.len();
-        if let Some(end_rel) = cleaned[call_start..].find(TOK_TOOL_CALL_CLOSE) {
+        let call_start = pos + rel + tags.tool_call_open.len();
+        if let Some(end_rel) = cleaned[call_start..].find(tags.tool_call_close) {
             let block = &cleaned[call_start..call_start + end_rel];
             call_seq += 1;
-            out.tool_calls.push(parse_tool_call_block(block, call_seq));
-            pos = call_start + end_rel + TOK_TOOL_CALL_CLOSE.len();
+            out.tool_calls
+                .push(parse_tool_call_block_with_tags(block, call_seq, tags));
+            pos = call_start + end_rel + tags.tool_call_close.len();
         } else {
             text_buf.push_str(&cleaned[pos + rel..]);
             pos = cleaned.len();
@@ -738,7 +745,7 @@ pub fn parse_assistant_completion(raw: &str, started_in_think: bool) -> ParsedCo
     out
 }
 
-fn parse_tool_call_block(block: &str, seq: usize) -> ToolCall {
+fn parse_tool_call_block_with_tags(block: &str, seq: usize, tags: &Hy4TagSet) -> ToolCall {
     let b = block.trim();
     if b.starts_with('{') {
         if let Ok(JVal::Obj(obj)) = parse_json(b.as_bytes(), true) {
@@ -759,22 +766,22 @@ fn parse_tool_call_block(block: &str, seq: usize) -> ToolCall {
             };
         }
     }
-    let first_key = b.find(TOK_ARG_KEY_OPEN).unwrap_or(b.len());
+    let first_key = b.find(tags.arg_key_open).unwrap_or(b.len());
     let name = b[..first_key].trim().to_string();
     let mut args = Vec::new();
     let mut cur = first_key;
-    while let Some(ks) = b[cur..].find(TOK_ARG_KEY_OPEN) {
-        let k_start = cur + ks + TOK_ARG_KEY_OPEN.len();
-        let Some(ke) = b[k_start..].find(TOK_ARG_KEY_CLOSE) else {
+    while let Some(ks) = b[cur..].find(tags.arg_key_open) {
+        let k_start = cur + ks + tags.arg_key_open.len();
+        let Some(ke) = b[k_start..].find(tags.arg_key_close) else {
             break;
         };
         let key = b[k_start..k_start + ke].trim();
-        let after_k = k_start + ke + TOK_ARG_KEY_CLOSE.len();
-        let Some(vs) = b[after_k..].find(TOK_ARG_VAL_OPEN) else {
+        let after_k = k_start + ke + tags.arg_key_close.len();
+        let Some(vs) = b[after_k..].find(tags.arg_val_open) else {
             break;
         };
-        let v_start = after_k + vs + TOK_ARG_VAL_OPEN.len();
-        let Some(ve) = b[v_start..].find(TOK_ARG_VAL_CLOSE) else {
+        let v_start = after_k + vs + tags.arg_val_open.len();
+        let Some(ve) = b[v_start..].find(tags.arg_val_close) else {
             break;
         };
         let val_raw = b[v_start..v_start + ve].trim();
@@ -790,7 +797,7 @@ fn parse_tool_call_block(block: &str, seq: usize) -> ToolCall {
             json_escape(val_raw)
         };
         args.push(format!("{}:{}", json_escape(key), val_json));
-        cur = v_start + ve + TOK_ARG_VAL_CLOSE.len();
+        cur = v_start + ve + tags.arg_val_close.len();
     }
     ToolCall {
         id: format!("call_{seq}"),

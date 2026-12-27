@@ -1069,7 +1069,7 @@ pub(super) fn run_http_in_memory_dst(seed: u64, run_dispatch: bool) -> Result<(u
             method: "POST".to_string(),
             path: "/v1/messages".to_string(),
             headers: Vec::new(),
-            body: br#"{"model":"mem-http-model","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+            body: br#"{"model":"mem-http-model","max_tokens":16,"stream":true,"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
             close_conn: true,
         })?;
         let sse_sum = parse_openai_sse_summary(&s_sse, scenario, seed, 31)?;
@@ -1272,6 +1272,124 @@ pub(super) fn run_http_in_memory_dst(seed: u64, run_dispatch: bool) -> Result<(u
             },
         )?;
         checks += 2;
+
+        let tok_hy4_nt = Hy4Tokenizer::mock_tokenizer();
+        let hy4_ok_ids = vec![b'O' as i32, b'K' as i32];
+        let hy4_nt_runner =
+            MockModelRunner::new(tok_hy4_nt.vocab_size(), hy4_ok_ids.clone(), HY4_EOS_ID);
+        let hy4_nt_engine = EngineHandle::spawn(
+            hy4_nt_runner,
+            SchedulerConfig::default(),
+            tok_hy4_nt,
+            ServerConfig {
+                model_id: "hy41-flash".to_string(),
+                max_context: 4096,
+                vram_experts_loaded: 0,
+                total_vram_bytes: 0,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 34, "hy4 nt EngineHandle::spawn", e))?;
+        let dispatch_hy4_nt = |req: &HttpRequest| -> Result<String, SimFailure> {
+            let mut out = Vec::new();
+            let _ = dispatch_request_to_writer(req, &mut out, &hy4_nt_engine);
+            String::from_utf8(out).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 34, "hy4 nt dispatch utf8", e.to_string())
+            })
+        };
+        let s_hy4_anth_sse = dispatch_hy4_nt(&HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            headers: Vec::new(),
+            body: br#"{"model":"hy41-flash","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"Reply with OK."}]}"#.to_vec(),
+            close_conn: true,
+        })?;
+        let s_hy4_anth_sync = dispatch_hy4_nt(&HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            headers: Vec::new(),
+            body: br#"{"model":"hy41-flash","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"Reply with OK."}]}"#.to_vec(),
+            close_conn: true,
+        })?;
+        let s_hy4_anth_dis = dispatch_hy4_nt(&HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            headers: Vec::new(),
+            body: br#"{"model":"hy41-flash","max_tokens":32,"stream":true,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Reply with OK."}]}"#.to_vec(),
+            close_conn: true,
+        })?;
+        hy4_nt_engine.shutdown();
+        let hy4_sse_sum = parse_anthropic_sse_summary(&s_hy4_anth_sse, scenario, seed, 34)?;
+        let hy4_dis_sum = parse_anthropic_sse_summary(&s_hy4_anth_dis, scenario, seed, 34)?;
+
+        let tok_hy4_think = Hy4Tokenizer::mock_tokenizer();
+        let mut hy4_think_reply: Vec<i32> = b"plan".iter().map(|&b| b as i32).collect();
+        hy4_think_reply.push(HY4_THINK_CLOSE_ID);
+        hy4_think_reply.extend_from_slice(&hy4_ok_ids);
+        let hy4_think_runner =
+            MockModelRunner::new(tok_hy4_think.vocab_size(), hy4_think_reply, HY4_EOS_ID);
+        let hy4_think_engine = EngineHandle::spawn(
+            hy4_think_runner,
+            SchedulerConfig::default(),
+            tok_hy4_think,
+            ServerConfig {
+                model_id: "hy41-flash".to_string(),
+                max_context: 4096,
+                vram_experts_loaded: 0,
+                total_vram_bytes: 0,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 34, "hy4 think EngineHandle::spawn", e))?;
+        let mut out_hy4_think = Vec::new();
+        let _ = dispatch_request_to_writer(
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                headers: Vec::new(),
+                body: br#"{"model":"hy41-flash","max_tokens":32,"stream":true,"thinking":{"type":"enabled","budget_tokens":16},"messages":[{"role":"user","content":"Reply with OK."}]}"#.to_vec(),
+                close_conn: true,
+            },
+            &mut out_hy4_think,
+            &hy4_think_engine,
+        );
+        hy4_think_engine.shutdown();
+        let s_hy4_anth_en = String::from_utf8(out_hy4_think).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 34, "hy4 think utf8", e.to_string())
+        })?;
+        let hy4_en_sum = parse_anthropic_sse_summary(&s_hy4_anth_en, scenario, seed, 34)?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            34,
+            hy4_sse_sum.stop_seen
+                && hy4_sse_sum.thinking.is_empty()
+                && hy4_sse_sum.text == "OK"
+                && hy4_sse_sum.text_blocks_opened >= 1
+                && s_hy4_anth_sync.starts_with("HTTP/1.1 200 OK")
+                && s_hy4_anth_sync.contains("\"type\":\"text\",\"text\":\"OK\"")
+                && !s_hy4_anth_sync.contains("\"type\":\"thinking\"")
+                && hy4_dis_sum.stop_seen
+                && hy4_dis_sum.thinking.is_empty()
+                && hy4_dis_sum.text == "OK"
+                && hy4_en_sum.stop_seen
+                && hy4_en_sum.thinking == "plan"
+                && hy4_en_sum.text == "OK",
+            "Anthropic /v1/messages on ChatDialect::Hy4 defaults omitted thinking to NoThink (non-empty text_delta) while explicit thinking.enabled separates thinking_delta + text_delta",
+            || {
+                format!(
+                    "hy4 omit=({:?},{:?}) dis=({:?},{:?}) en=({:?},{:?}) sync={}",
+                    hy4_sse_sum.thinking,
+                    hy4_sse_sum.text,
+                    hy4_dis_sum.thinking,
+                    hy4_dis_sum.text,
+                    hy4_en_sum.thinking,
+                    hy4_en_sum.text,
+                    s_hy4_anth_sync.lines().next().unwrap_or("")
+                )
+            },
+        )?;
+        checks += 1;
 
         let glm_tools_req = br#"{"model":"glm-5.3","stream":true,"max_tokens":64,"temperature":0.0,"enable_thinking":false,"tools":[{"type":"function","function":{"name":"lookup_secret","description":"Retrieve verification token","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}}],"messages":[{"role":"user","content":"Call lookup_secret with key=alpha."}]}"#;
         let tok_glm_t1 = Hy4Tokenizer::mock_glm4_tokenizer();

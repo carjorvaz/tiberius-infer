@@ -27,6 +27,7 @@ pub mod ergo_dst;
 pub mod format_dst;
 pub mod glm53_dst;
 pub mod harness;
+pub mod hy41_gguf_oracle;
 pub mod inkling2_dst;
 pub mod kv_dst;
 pub mod lora_dst;
@@ -83,6 +84,7 @@ pub const SUITE_NAMES: &[&str] = &[
     "diff_nemochonk",
     "diff_qwen4",
     "diff_roofline_cuda",
+    "hy41_gguf_oracle",
     "nemosand_oracle",
     "ortho_proj_oracle",
     "router_steer_oracle",
@@ -151,6 +153,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "diff_nemochonk" => Ok(vec![diff_nemochonk::run(cfg)?]),
         "diff_qwen4" => Ok(vec![diff_qwen4::run(cfg)?]),
         "diff_roofline_cuda" => Ok(vec![diff_roofline_cuda::run(cfg)?]),
+        "hy41_gguf_oracle" => Ok(vec![hy41_gguf_oracle::run(cfg)?]),
         "nemosand_oracle" => Ok(vec![nemosand_oracle::run(cfg)?]),
         "ortho_proj_oracle" => Ok(vec![ortho_proj_oracle::run(cfg)?]),
         "router_steer_oracle" => Ok(vec![router_steer_oracle::run(cfg)?]),

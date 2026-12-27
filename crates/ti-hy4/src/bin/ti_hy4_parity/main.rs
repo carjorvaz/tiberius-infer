@@ -1,5 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod gguf_parity;
+mod gguf_self_test;
 mod self_test;
 
 use std::ffi::c_void;
@@ -14,6 +16,7 @@ use ti_cuda::{CudaContext, CudaModule, CudaStream};
 use ti_hy4::attn::AttnPrecision;
 use ti_hy4::dfly2::{DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
 use ti_hy4::fast_moe::{has_fast_avx512, verify_r4_vs_row_parity, FastMoePool};
+use ti_hy4::gguf::DFly21QuantMode;
 use ti_hy4::gpu_runtime::{
     load_or_compile_ptx, GpuMoeTask, GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK, HC_PRE_SPLITS,
 };
@@ -77,8 +80,20 @@ fn main() {
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut strata: Option<PathBuf> = None;
+    let mut gguf: Option<PathBuf> = None;
     let mut engram: Option<PathBuf> = None;
+    let mut dfly21: Option<PathBuf> = None;
+    let mut dfly21_quant = DFly21QuantMode::Auto;
+    let mut ref_json: Option<PathBuf> = None;
     let mut oracle: Option<PathBuf> = None;
+    let mut decensor_basis: Option<PathBuf> = None;
+    let mut decensor_strength = 0.0f32;
+    let mut router_steer: Option<PathBuf> = None;
+    let mut router_steer_strength = 0.0f32;
+    let mut hist1024 = false;
+    let mut hugetlb_1g = false;
+    let mut check_determinism = false;
+    let mut kernel_self_test_gguf = false;
     let mut mmap_experts = false;
     let mut kv_q8 = false;
     let mut fp16_act = false;
@@ -110,6 +125,34 @@ fn run() -> Result<(), String> {
             "--strata" => {
                 strata = Some(PathBuf::from(next_arg(&args, &mut i, "--strata")?));
             }
+            "--gguf" => {
+                gguf = Some(PathBuf::from(next_arg(&args, &mut i, "--gguf")?));
+            }
+            "--dfly21" => {
+                dfly21 = Some(PathBuf::from(next_arg(&args, &mut i, "--dfly21")?));
+            }
+            "--dfly21-quant" => {
+                dfly21_quant = DFly21QuantMode::parse(next_arg(&args, &mut i, "--dfly21-quant")?)?;
+            }
+            "--ref-json" => {
+                ref_json = Some(PathBuf::from(next_arg(&args, &mut i, "--ref-json")?));
+            }
+            "--decensor-basis" => {
+                decensor_basis = Some(PathBuf::from(next_arg(&args, &mut i, "--decensor-basis")?));
+            }
+            "--decensor-strength" => {
+                decensor_strength = parse_arg(&args, &mut i, "--decensor-strength")?;
+            }
+            "--router-steer" => {
+                router_steer = Some(PathBuf::from(next_arg(&args, &mut i, "--router-steer")?));
+            }
+            "--router-steer-strength" => {
+                router_steer_strength = parse_arg(&args, &mut i, "--router-steer-strength")?;
+            }
+            "--hist1024" => hist1024 = true,
+            "--hugetlb-1g" => hugetlb_1g = true,
+            "--check-determinism" => check_determinism = true,
+            "--kernel-self-test-gguf" => kernel_self_test_gguf = true,
             "--engram" => {
                 engram = Some(PathBuf::from(next_arg(&args, &mut i, "--engram")?));
             }
@@ -182,7 +225,7 @@ fn run() -> Result<(), String> {
             "--self-test-gpu-kernels" => self_test_gpu_kernels = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--prefill-cpu-frac 0.70] [--vcache-frac 0.35] [--moe-act hi|q8] [--draft off|dfly2] [--dfly-max-k 3] [--dfly-conf 0.30] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
+                    "Usage: ti-hy4-parity (--strata PATH --oracle DIR | --gguf PATH [--dfly21 PATH] [--dfly21-quant auto|q8_0|q4_0|native] [--ref-json PATH] [--check-determinism] | --kernel-self-test-gguf) [--engram PATH] [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
                 );
                 return Ok(());
             }
@@ -198,6 +241,38 @@ fn run() -> Result<(), String> {
     }
     if self_test_gpu_kernels {
         return run_gpu_kernels_self_test();
+    }
+    if kernel_self_test_gguf {
+        return gguf_self_test::run_hy4_gguf_kernel_self_tests();
+    }
+    if let Some(gguf_path) = gguf {
+        return gguf_parity::run_gguf_parity(gguf_parity::GgufParityArgs {
+            gguf: gguf_path,
+            engram,
+            dfly21,
+            dfly21_quant,
+            ref_json,
+            use_gpu,
+            check_determinism,
+            kv_q8,
+            fp16_act,
+            use_cuda_graphs,
+            prefill_chunk,
+            vram_experts_mib,
+            max_kv_tokens,
+            gen_steps,
+            threads,
+            dfly_max_k,
+            dfly_conf,
+            expert_profile,
+            record_expert_profile,
+            decensor_basis,
+            decensor_strength,
+            router_steer,
+            router_steer_strength,
+            hist1024,
+            hugetlb_1g,
+        });
     }
 
     let strata_path = strata.ok_or_else(|| "--strata is required".to_string())?;

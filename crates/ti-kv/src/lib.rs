@@ -881,6 +881,7 @@ pub struct PagedKvPool {
     pub n_dsa_layers: usize,
     pub n_swa_layers: usize,
     pub window: usize,
+    swa_ring_cap: usize,
     pub dtype: KvDtype,
     pub max_dsa_blocks: usize,
     pub max_swa_rings: usize,
@@ -920,6 +921,7 @@ impl PagedKvPool {
             n_dsa_layers,
             n_swa_layers,
             window,
+            swa_ring_cap: window,
             dtype,
             max_dsa_blocks,
             max_swa_rings,
@@ -958,16 +960,33 @@ impl PagedKvPool {
         if n_full == 0 {
             return Vec::new();
         }
-        let min_b = if seq.seq_len <= self.window {
+        let min_b = if seq.seq_len <= self.swa_ring_cap {
             0
         } else {
-            (seq.seq_len - self.window + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE
+            (seq.seq_len - self.swa_ring_cap + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE
         };
         if min_b >= n_full {
             return Vec::new();
         }
         self.radix
             .missing_swa_blocks_for_range(full_tokens, &seq.block_table, min_b, n_full)
+    }
+
+    pub fn swa_ring_cap(&self) -> usize {
+        self.swa_ring_cap
+    }
+
+    pub fn set_swa_ring_cap(&mut self, cap: usize) {
+        assert!(
+            cap >= self.window,
+            "swa_ring_cap {cap} must be >= window {}",
+            self.window
+        );
+        assert!(
+            self.ring_in_use.iter().all(|&in_use| !in_use),
+            "cannot change swa_ring_cap while SWA rings are active"
+        );
+        self.swa_ring_cap = cap;
     }
 
     pub fn set_require_swa_snapshots(&mut self, require: bool) {
@@ -977,7 +996,7 @@ impl PagedKvPool {
     pub fn total_vram_bytes(&self) -> usize {
         let sb = self.dtype.slot_bytes();
         let dsa_bytes = self.n_dsa_layers * self.max_dsa_blocks * KV_BLOCK_SIZE * sb;
-        let swa_bytes = self.n_swa_layers * self.max_swa_rings * self.window * sb;
+        let swa_bytes = self.n_swa_layers * self.max_swa_rings * self.swa_ring_cap * sb;
         dsa_bytes + swa_bytes
     }
 
@@ -1028,6 +1047,12 @@ impl PagedKvPool {
     pub fn check_invariants(&self) -> Result<(), String> {
         if self.window == 0 {
             return Err("window must be > 0".to_string());
+        }
+        if self.swa_ring_cap < self.window {
+            return Err(format!(
+                "swa_ring_cap {} < window {}",
+                self.swa_ring_cap, self.window
+            ));
         }
         if self.n_dsa_layers + self.n_swa_layers != self.is_swa.len() {
             return Err("layer count mismatch".to_string());
@@ -1239,7 +1264,7 @@ impl PagedKvPool {
             }
             let dsa_slot =
                 (seq.block_table[blk_idx] as usize) * KV_BLOCK_SIZE + (pos % KV_BLOCK_SIZE);
-            let swa_slot = seq.swa_ring_id * self.window + (pos % self.window);
+            let swa_slot = seq.swa_ring_id * self.swa_ring_cap + (pos % self.swa_ring_cap);
             slots.push((dsa_slot, swa_slot));
         }
         seq.seq_len += add_tokens;

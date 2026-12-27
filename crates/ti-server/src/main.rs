@@ -22,6 +22,7 @@ use ti_glm53::config::{Glm53KvQuant, Glm53RuntimeConfig, Glm53Track};
 use ti_glm53::gpu_runtime::spec_mtp::GLM53_MAX_MTP_K;
 use ti_glm53::gpu_runtime::{Glm53GpuConfig, Glm53ModelSource};
 use ti_hy4::dfly2::{DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
+use ti_hy4::gguf::{DFly21QuantMode, Hy4GgufRuntimeConfig, Hy4GgufRuntimeOptions};
 use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::Hy4GpuRuntime;
 use ti_inkling2::config::{Inkling2KvQuant, Inkling2RuntimeConfig, INKLING2_VRAM_HARD_CAP_MIB};
@@ -42,6 +43,7 @@ use ti_server::http::{
     serve, EngineHandle, ServerConfig, ServerEngramConfig, ServerLoraConfig, ServerOrthoProjConfig,
     ServerRouterSteerConfig, MAX_ENGINE_QUEUE,
 };
+use ti_server::hy4_gguf_runner::Hy4GgufModelRunner;
 use ti_server::inkling2_runner::Inkling2ModelRunner;
 use ti_server::muse_runner::MuseModelRunner;
 use ti_server::nemochonk_runner::NemoChonkModelRunner;
@@ -54,6 +56,7 @@ fn print_help() {
          \n\
          USAGE:\n\
            ti-server --strata <PATH> [OPTIONS]\n\
+           ti-server --hy4-gguf <PATH> [--hy4-engram <PATH>] [--hy4-dfly21 <PATH>] [OPTIONS]\n\
            ti-server --gguf <PATH> [OPTIONS]\n\
            ti-server --qwen4-gguf <PATH> [OPTIONS]\n\
            ti-server --glm53-exlr8 <MANIFEST> [OPTIONS]\n\
@@ -68,7 +71,11 @@ fn print_help() {
          \n\
          OPTIONS:\n\
            --strata <PATH>             Path to Hy4-Flash .strata v1.0 container\n\
-           --gguf <PATH>               Path to GGUF (auto-detects DeepSeek-V4.1 / qwen4exp / glm-dsa / glm5-next / nemochonk / muse-glimmer / inkling2_loop)\n\
+           --hy4-gguf <PATH>           Path to Hy4.1-flash (hy_v4_flash) GGUF shard 1\n\
+           --hy4-engram <PATH>         Path to Hy4.1-flash Engram GGUF shard 2 (IQ4_NL/F8_E4M3/Q8_0/BF16)\n\
+           --hy4-dfly21 <PATH>         Path to Hy4.1-flash DFly2.1 (.gguf or .safetensors)\n\
+           --dfly21-quant <MODE>       DFly2.1 quant mode: auto|q8_0|q4_0|native (default: auto)\n\
+           --gguf <PATH>               Path to GGUF (auto-detects DeepSeek-V4.1 / hy_v4_flash / qwen4exp / glm-dsa / glm5-next / nemochonk / muse-glimmer / inkling2_loop)\n\
            --qwen4-gguf <PATH>         Path to Qwen3.8 / Qwen4 (qwen4exp) GGUF shard 1\n\
            --glm53-exlr8 <MANIFEST>    Path to GLM-5.3 EXLR8 JSON or QAT safetensors manifest\n\
            --glm53-model-dir <DIR>     Explicit model root dir for --glm53-exlr8 (default: inferred from manifest)\n\
@@ -115,7 +122,7 @@ fn print_help() {
            --lora-alias <NAME>         Served model alias enabling LoRA (default: <model-id>-uncensored)\n\
            --lora-default-scale <F32>  Default LoRA scale for --lora-alias requests (default: 1.0, range 0.0..=2.0)\n\
            --lora-include-experts      Attempt loading 3D routed-expert LoRA tensors (DeepSeek-V4.1; default: skip)\n\
-           --decensor-basis <PATH>     Optional live half-space ortho_proj GGUF basis (DeepSeek-V4.1 / NemoChonk / Muse)\n\
+           --decensor-basis <PATH>     Optional live half-space ortho_proj GGUF basis (DeepSeek-V4.1 / NemoChonk / Muse / Hy4.1-flash)\n\
            --decensor-alias <NAME>     Served model alias enabling --decensor-basis (default: <model-id>-decensored)\n\
            --decensor-default-strength <F32>  Default decensor strength for --decensor-alias (default: 1.0, range 0.0..=2.0)\n\
            --decensor-mode <half|full> Override ortho_proj mode (half_space|full_space; default: basis GGUF metadata)\n\
@@ -131,7 +138,7 @@ fn print_help() {
            --engram-window <N>         Causal recipient suffix window 1..=64 (default: 8)\n\
            --engram-alias <NAME>       Served model alias activating NemoSand (default: <model-id>-engram)\n\
            --engram-default-on         Activate NemoSand on base <model-id> alias by default (default: off)\n\
-           --router-steer <PATH>       Optional zero-FLOP SteerMoE router_steer GGUF (DeepSeek-V4.1 / NemoChonk)\n\
+           --router-steer <PATH>       Optional zero-FLOP SteerMoE router_steer GGUF (DeepSeek-V4.1 / NemoChonk / Hy4.1-flash)\n\
            --router-steer-strength <F> Default router steer strength in 0.0..=10.0 (default: GGUF metadata / 1.0)\n\
            --router-steer-alias <NAME> Served model alias activating SteerMoE (default: <model-id>-steered)\n\
            --router-steer-default-on   Activate SteerMoE on base <model-id> alias by default (default: off)\n\
@@ -156,7 +163,7 @@ fn print_help() {
            --vcache-max-swaps <N>      Max vcache swaps per layer per step (default: 2, range 0..=512)\n\
            --pcie-miss-frac <F32>      Fraction of decode misses computed over PCIe (Hy4)\n\
            --moe-act <q8|hi>           MoE activation precision: q8 (1-term) or hi (2-term, Hy4 default)\n\
-           --draft <off|dfly2>         Speculative decoder mode (Hy4 default: off)\n\
+           --draft <off|dfly2|dfly21>  Speculative decoder mode (Hy4 default: off)\n\
            --dfly-max-k <N>            Max DFly2 draft depth 1..=7 (default: 3)\n\
            --dfly-conf <F32>           DFly2 early-stop confidence threshold (default: 0.30)\n\
            --think-wrap-frac <F32>     Near-cap soft </think> budget fraction (default: 0.80; 0.0 disables)\n\
@@ -198,10 +205,32 @@ fn parse_finite_f64(args: &[String], i: &mut usize, flag: &str) -> Result<f64, S
     Ok(v)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum CliDraftMode {
+    #[default]
+    Off,
+    Dfly2,
+    Dfly21,
+}
+
+impl CliDraftMode {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(Self::Off),
+            "dfly2" | "dflash2" => Ok(Self::Dfly2),
+            "dfly21" | "dfly2.1" => Ok(Self::Dfly21),
+            other => Err(format!(
+                "unknown --draft mode '{other}' (expected off|dfly2|dfly21)"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ModelTarget {
     Mock,
     Strata(PathBuf),
+    Hy4Gguf(PathBuf),
     GgufAuto(PathBuf),
     Qwen4Gguf(PathBuf),
     Glm53Exlr8(PathBuf),
@@ -216,6 +245,10 @@ enum ModelTarget {
 enum ResolvedModelTarget {
     Mock,
     Strata(PathBuf),
+    Hy4Gguf {
+        path: PathBuf,
+        tokenizer_dir: Option<PathBuf>,
+    },
     Dsv41Gguf(PathBuf),
     Qwen4Gguf(PathBuf),
     Glm53 {
@@ -272,6 +305,7 @@ fn set_model_target(slot: &mut Option<ModelTarget>, next: ModelTarget) -> Result
         (None, _)
         | (Some(ModelTarget::Mock), ModelTarget::Mock)
         | (Some(ModelTarget::Strata(_)), ModelTarget::Strata(_))
+        | (Some(ModelTarget::Hy4Gguf(_)), ModelTarget::Hy4Gguf(_))
         | (Some(ModelTarget::GgufAuto(_)), ModelTarget::GgufAuto(_))
         | (Some(ModelTarget::Qwen4Gguf(_)), ModelTarget::Qwen4Gguf(_))
         | (Some(ModelTarget::Glm53Exlr8(_)), ModelTarget::Glm53Exlr8(_))
@@ -285,11 +319,11 @@ fn set_model_target(slot: &mut Option<ModelTarget>, next: ModelTarget) -> Result
         }
         (Some(ModelTarget::Mock), _) | (_, ModelTarget::Mock) => Err((
             2,
-            "--mock is mutually exclusive with --strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, --nemochonk-gguf, --muse-gguf, and --inkling2-gguf".to_string(),
+            "--mock is mutually exclusive with --strata, --hy4-gguf, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, --nemochonk-gguf, --muse-gguf, and --inkling2-gguf".to_string(),
         )),
         _ => Err((
             2,
-            "--strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, --nemochonk-gguf, --muse-gguf, and --inkling2-gguf are mutually exclusive".to_string(),
+            "--strata, --hy4-gguf, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, --nemochonk-gguf, --muse-gguf, and --inkling2-gguf are mutually exclusive".to_string(),
         )),
     }
 }
@@ -298,6 +332,9 @@ fn run() -> Result<(), (i32, String)> {
     let args: Vec<String> = std::env::args().collect();
     let mut model_target: Option<ModelTarget> = None;
     let mut engram_path: Option<PathBuf> = None;
+    let mut hy4_engram_path: Option<PathBuf> = None;
+    let mut hy4_dfly21_path: Option<PathBuf> = None;
+    let mut dfly21_quant_override: Option<DFly21QuantMode> = None;
     let mut dsv41_engram_path: Option<PathBuf> = None;
     let mut model_id_override: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
@@ -350,14 +387,18 @@ fn run() -> Result<(), (i32, String)> {
     let mut use_cuda_graphs: bool = true;
     let mut cuda_graphs_explicit: Option<bool> = None;
     let mut vcache_frac: f32 = 0.35;
+    let mut vcache_frac_explicit: Option<f32> = None;
     let mut vcache_decay: f64 = 0.992;
+    let mut vcache_decay_explicit: Option<f64> = None;
     let mut vcache_max_swaps: usize = 2;
     let mut vcache_max_swaps_explicit: Option<usize> = None;
     let mut pcie_miss_frac: f32 = -1.0;
     let mut moe_hi: bool = true;
-    let mut draft_mode = DraftMode::Off;
+    let mut cli_draft_mode = CliDraftMode::Off;
     let mut dfly_max_k: usize = DFLY_DEFAULT_MAX_K;
+    let mut dfly_max_k_explicit: Option<usize> = None;
     let mut dfly_conf: f32 = 0.30;
+    let mut dfly_conf_explicit: Option<f32> = None;
     let mut think_wrap_frac: f32 = DEFAULT_THINK_WRAP_FRAC;
     let mut expert_profile: Option<PathBuf> = None;
     let mut record_expert_profile: Option<PathBuf> = None;
@@ -398,6 +439,24 @@ fn run() -> Result<(), (i32, String)> {
             "--strata" => {
                 let p = PathBuf::from(req_arg(&args, &mut i, "--strata").map_err(|e| (2, e))?);
                 set_model_target(&mut model_target, ModelTarget::Strata(p))?;
+            }
+            "--hy4-gguf" => {
+                let p = PathBuf::from(req_arg(&args, &mut i, "--hy4-gguf").map_err(|e| (2, e))?);
+                set_model_target(&mut model_target, ModelTarget::Hy4Gguf(p))?;
+            }
+            "--hy4-engram" => {
+                hy4_engram_path = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--hy4-engram").map_err(|e| (2, e))?,
+                ));
+            }
+            "--hy4-dfly21" => {
+                hy4_dfly21_path = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--hy4-dfly21").map_err(|e| (2, e))?,
+                ));
+            }
+            "--dfly21-quant" => {
+                let raw = req_arg(&args, &mut i, "--dfly21-quant").map_err(|e| (2, e))?;
+                dfly21_quant_override = Some(DFly21QuantMode::parse(raw).map_err(|e| (2, e))?);
             }
             "--gguf" => {
                 let p = PathBuf::from(req_arg(&args, &mut i, "--gguf").map_err(|e| (2, e))?);
@@ -647,10 +706,12 @@ fn run() -> Result<(), (i32, String)> {
                 vcache_frac = parse_finite_f32(&args, &mut i, "--vcache-frac")
                     .map_err(|e| (2, e))?
                     .clamp(0.0, 0.98);
+                vcache_frac_explicit = Some(vcache_frac);
             }
             "--vcache-decay" => {
                 vcache_decay =
                     parse_finite_f64(&args, &mut i, "--vcache-decay").map_err(|e| (2, e))?;
+                vcache_decay_explicit = Some(vcache_decay);
             }
             "--vcache-max-swaps" => {
                 let swaps = parse_arg::<usize>(&args, &mut i, "--vcache-max-swaps")
@@ -685,13 +746,15 @@ fn run() -> Result<(), (i32, String)> {
                 dfly_max_k = parse_arg::<usize>(&args, &mut i, "--dfly-max-k")
                     .map_err(|e| (2, e))?
                     .clamp(1, DFLY_KMAX);
+                dfly_max_k_explicit = Some(dfly_max_k);
             }
             "--draft" => {
                 let raw = req_arg(&args, &mut i, "--draft").map_err(|e| (2, e))?;
-                draft_mode = DraftMode::parse(raw).map_err(|e| (2, e))?;
+                cli_draft_mode = CliDraftMode::parse(raw).map_err(|e| (2, e))?;
             }
             "--dfly-conf" => {
                 dfly_conf = parse_finite_f32(&args, &mut i, "--dfly-conf").map_err(|e| (2, e))?;
+                dfly_conf_explicit = Some(dfly_conf);
             }
             "--think-wrap-frac" => {
                 think_wrap_frac = parse_finite_f32(&args, &mut i, "--think-wrap-frac")
@@ -896,6 +959,7 @@ fn run() -> Result<(), (i32, String)> {
     if let Some(text) = verify_tok {
         match model_target {
             Some(ModelTarget::GgufAuto(gp))
+            | Some(ModelTarget::Hy4Gguf(gp))
             | Some(ModelTarget::Qwen4Gguf(gp))
             | Some(ModelTarget::Glm53Gguf(gp))
             | Some(ModelTarget::NemoChonkGguf(gp))
@@ -909,6 +973,9 @@ fn run() -> Result<(), (i32, String)> {
                 let ids_bos = tok.encode(&text, true);
                 let dec = tok.decode(&ids, false);
                 println!("dialect={:?}", tok.dialect);
+                if tok.dialect == ChatDialect::Hy4 {
+                    println!("hy4_tag_namespace={}", tok.hy4_tag_namespace());
+                }
                 println!("vocab_size={}", tok.vocab_size());
                 println!(
                     "bos={:?} eos={} think={:?}/{:?} stops={:?}",
@@ -1095,6 +1162,10 @@ fn run() -> Result<(), (i32, String)> {
     let resolved_target = match model_target {
         Some(ModelTarget::Mock) => ResolvedModelTarget::Mock,
         Some(ModelTarget::Strata(sp)) => ResolvedModelTarget::Strata(sp),
+        Some(ModelTarget::Hy4Gguf(gp)) => ResolvedModelTarget::Hy4Gguf {
+            path: gp,
+            tokenizer_dir,
+        },
         Some(ModelTarget::Qwen4Gguf(gp)) => ResolvedModelTarget::Qwen4Gguf(gp),
         Some(ModelTarget::Glm53Exlr8(mp)) => {
             let default_track = infer_exlr8_default_track(&mp);
@@ -1142,6 +1213,10 @@ fn run() -> Result<(), (i32, String)> {
             let hdr = GgufModel::open_with_mmap_limit(&gp, 0)
                 .map_err(|e| (1, format!("open GGUF headers {}: {e}", gp.display())))?;
             match hdr.meta("general.architecture").and_then(|v| v.as_str()) {
+                Some("hy_v4_flash" | "hy_v4") => ResolvedModelTarget::Hy4Gguf {
+                    path: gp,
+                    tokenizer_dir,
+                },
                 Some("qwen4exp") => ResolvedModelTarget::Qwen4Gguf(gp),
                 Some("nemochonk") => ResolvedModelTarget::NemoChonkGguf(gp),
                 Some("muse-glimmer") => ResolvedModelTarget::MuseGguf(gp),
@@ -1171,6 +1246,12 @@ fn run() -> Result<(), (i32, String)> {
 
     let gguf_slots = max_slots.unwrap_or(1);
     match &resolved_target {
+        ResolvedModelTarget::Hy4Gguf { .. } if gguf_slots == 0 || gguf_slots > 16 => {
+            return Err((
+                2,
+                format!("--hy4-gguf supports --max-slots 1..=16 (got {gguf_slots})"),
+            ));
+        }
         ResolvedModelTarget::Dsv41Gguf(_) if gguf_slots == 0 || gguf_slots > DSV41_MAX_SPEC_M => {
             return Err((
                 2,
@@ -1234,10 +1315,11 @@ fn run() -> Result<(), (i32, String)> {
                 ResolvedModelTarget::Dsv41Gguf(_)
                     | ResolvedModelTarget::NemoChonkGguf(_)
                     | ResolvedModelTarget::MuseGguf(_)
+                    | ResolvedModelTarget::Hy4Gguf { .. }
             ) {
                 return Err((
                     2,
-                    "--decensor-basis is supported only for DeepSeek-V4.1 (--gguf), NemoChonk (--nemochonk-gguf), and Muse (--muse-gguf)".to_string(),
+                    "--decensor-basis is supported only for DeepSeek-V4.1 (--gguf), NemoChonk (--nemochonk-gguf), Muse (--muse-gguf), and Hy4.1-flash (--hy4-gguf)".to_string(),
                 ));
             }
             Some(
@@ -1273,12 +1355,14 @@ fn run() -> Result<(), (i32, String)> {
     if any_steer_cli
         && !matches!(
             resolved_target,
-            ResolvedModelTarget::Dsv41Gguf(_) | ResolvedModelTarget::NemoChonkGguf(_)
+            ResolvedModelTarget::Dsv41Gguf(_)
+                | ResolvedModelTarget::NemoChonkGguf(_)
+                | ResolvedModelTarget::Hy4Gguf { .. }
         )
     {
         return Err((
             2,
-            "--router-steer* flags are supported only for DeepSeek-V4.1 (--gguf) and NemoChonk (--nemochonk-gguf)".to_string(),
+            "--router-steer* flags are supported only for DeepSeek-V4.1 (--gguf), NemoChonk (--nemochonk-gguf), and Hy4.1-flash (--hy4-gguf)".to_string(),
         ));
     }
     let loaded_router_steer = match &router_steer_path {
@@ -2451,6 +2535,210 @@ fn run() -> Result<(), (i32, String)> {
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
             Ok(())
         }
+        ResolvedModelTarget::Hy4Gguf {
+            path: gp,
+            tokenizer_dir,
+        } => {
+            if lora_path.is_some() {
+                return Err((
+                    2,
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                ));
+            }
+            if cli_draft_mode == CliDraftMode::Dfly21 && hy4_dfly21_path.is_none() {
+                return Err((2, "--draft dfly21 requires --hy4-dfly21 <PATH>".to_string()));
+            }
+            let hy4_draft_mode = match cli_draft_mode {
+                CliDraftMode::Off => DraftMode::Off,
+                CliDraftMode::Dfly2 | CliDraftMode::Dfly21 => DraftMode::Dfly2,
+            };
+            let env_cfg = Hy4GgufRuntimeConfig::from_env().map_err(|e| (2, e))?;
+            let hy4g_slots = max_slots.unwrap_or(4);
+            let eff_max_kv = max_context_override.unwrap_or(max_kv_tokens);
+            let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK).max(16);
+            let effective_engram = hy4_engram_path.or(engram_path).or_else(|| {
+                std::env::var("TI_HY4_ENGRAM_GGUF")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            });
+
+            let tok = if let Some(td) = tokenizer_dir {
+                Hy4Tokenizer::from_hf_tokenizer_dir(&td)
+                    .map_err(|e| (1, format!("load HF tokenizer from {}: {e}", td.display())))?
+            } else {
+                let hdr = GgufModel::open_with_mmap_limit(&gp, 0)
+                    .map_err(|e| (1, format!("open Hy4 GGUF headers {}: {e}", gp.display())))?;
+                Hy4Tokenizer::from_gguf(&hdr)
+                    .map_err(|e| (1, format!("load Hy4 GGUF tokenizer: {e}")))?
+            };
+
+            let mut opts = Hy4GgufRuntimeOptions::default();
+            opts.threads = threads_explicit.unwrap_or(env_cfg.threads);
+            opts.vram_cap_mib = vram_cap_mib.unwrap_or(env_cfg.vram_cap_mib);
+            opts.zone_a_cap_mib = env_cfg.zone_a_cap_mib;
+            opts.hist1024_sampling = env_cfg.hist1024_sampling;
+            opts.hugetlb_1g = env_cfg.hugetlb_1g;
+            opts.deterministic = env_cfg.deterministic;
+            opts.strict_node0 = env_cfg.strict_node0;
+            if let Some(ve) = vram_experts_mib {
+                opts.vram_experts_mib = ve;
+            }
+            if let Some(vf) = vcache_frac_explicit {
+                opts.vcache_frac = vf;
+            }
+            if let Some(vd) = vcache_decay_explicit {
+                opts.vcache_decay = vd as f32;
+            }
+            if let Some(sw) = vcache_max_swaps_explicit {
+                opts.vcache_max_swaps = sw;
+            }
+            opts.max_kv_tokens = eff_max_kv;
+            opts.kv_dtype = kv_dtype;
+            opts.prec.kv_q8 = kv_dtype == KvDtype::Q8;
+            opts.max_swa_slots = hy4g_slots;
+            opts.dsa_kv_host = dsa_kv_host;
+            opts.use_cuda_graphs = cuda_graphs_explicit.unwrap_or(use_cuda_graphs);
+            opts.prefill_chunk = chunk;
+            opts.draft_mode = hy4_draft_mode;
+            opts.dfly21_path = hy4_dfly21_path;
+            opts.dfly21_quant = dfly21_quant_override.unwrap_or(env_cfg.dfly21_quant);
+            if let Some(dk) = dfly_max_k_explicit {
+                opts.dfly_max_k = dk;
+            }
+            if let Some(dc) = dfly_conf_explicit {
+                opts.dfly_conf_threshold = dc;
+            }
+            opts.expert_profile_path = expert_profile;
+            opts.record_profile_path = record_expert_profile;
+            opts.decensor_basis_path = decensor_basis_path;
+            opts.decensor_strength = 0.0;
+            opts.router_steer_path = router_steer_path;
+            opts.router_steer_strength = 0.0;
+
+            let model_id = model_id_override.unwrap_or_else(|| "hy4.1-flash".to_string());
+            let proj_cfg = if let Some(ref basis) = loaded_decensor_basis {
+                let def_strength = decensor_default_strength.unwrap_or(basis.default_strength);
+                let proj_mode = decensor_mode_override.unwrap_or(basis.mode);
+                Some(build_server_proj_config(
+                    &model_id,
+                    None,
+                    basis.proj_hash_u64(),
+                    proj_mode,
+                    decensor_alias,
+                    combo_alias,
+                    def_strength,
+                )?)
+            } else {
+                None
+            };
+            let steer_cfg = if let Some(ref steer) = loaded_router_steer {
+                let def_strength = router_steer_strength.unwrap_or(steer.default_strength);
+                Some(build_server_steer_config(
+                    &model_id,
+                    None,
+                    proj_cfg.as_ref(),
+                    None,
+                    steer.steer_hash_u64(),
+                    steer.space,
+                    router_steer_alias,
+                    def_strength,
+                    router_steer_default_on,
+                )?)
+            } else {
+                None
+            };
+
+            let dfly_max_k_eff = opts.dfly_max_k;
+            let hist1024_eff = opts.hist1024_sampling;
+            let hugetlb_eff = opts.hugetlb_1g;
+            let dfly21_quant_eff = opts.dfly21_quant;
+            let runner = Hy4GgufModelRunner::open(&gp, effective_engram.as_deref(), opts)
+                .map_err(|e| (1, format!("Hy4GgufModelRunner::open failed: {e}")))?;
+
+            let mut sched_cfg = SchedulerConfig {
+                max_slots: hy4g_slots,
+                max_batch_tokens: runner.max_chunk().max(16),
+                prefill_chunk_size: runner.max_chunk().max(16),
+                interactive_batch_prefill_cap: 16,
+                max_pending: MAX_ENGINE_QUEUE,
+                ..SchedulerConfig::default()
+            };
+            let kv_blocks = runner.rt.kv_budget_blocks();
+            if kv_blocks > 0 {
+                sched_cfg.kv_budget_blocks_override = Some(kv_blocks);
+            }
+            let total_vram_bytes = runner.vram_used_bytes();
+            let vram_experts_loaded = runner.vram_expert_count();
+            let hy4g_max_ctx = runner.max_context();
+            let decensor_label = proj_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (mode={}, strength={:.2})",
+                        c.alias,
+                        c.mode.as_str(),
+                        c.default_strength
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
+            let steer_label = steer_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (space={}, strength={:.2}, default_on={})",
+                        c.alias,
+                        c.space.as_str(),
+                        c.default_strength,
+                        c.default_on
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
+            eprintln!(
+                "[ti-server] loaded Hy4.1 GGUF {} | model={} | tag_ns={} | engram={} | dfly21={} (quant={}, k={}) | decensor={} | steer={} | vram={:.2} GiB | zone_a={:.2} GiB | vram_experts={} | hist1024={} | hugetlb_1g={} | slots={} | chunk={} | max_kv={} | think_wrap={:.2} | queue={} | http://{}",
+                gp.display(),
+                model_id,
+                tok.hy4_tag_namespace(),
+                runner.has_engram(),
+                runner.has_dfly21(),
+                dfly21_quant_eff.as_str(),
+                dfly_max_k_eff,
+                decensor_label,
+                steer_label,
+                total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                runner.zone_a_used_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                vram_experts_loaded,
+                hist1024_eff,
+                hugetlb_eff,
+                hy4g_slots,
+                runner.max_chunk(),
+                hy4g_max_ctx,
+                think_wrap_frac,
+                MAX_ENGINE_QUEUE,
+                addr
+            );
+            let engine = EngineHandle::try_spawn_with_all_adapters(
+                runner,
+                sched_cfg,
+                tok,
+                ServerConfig {
+                    model_id,
+                    max_context: hy4g_max_ctx,
+                    vram_experts_loaded,
+                    total_vram_bytes,
+                },
+                think_wrap_frac,
+                None,
+                proj_cfg,
+                None,
+                steer_cfg,
+            )
+            .map_err(|e| (1, e))?;
+            let res = serve(listener, engine, Arc::clone(&stop));
+            stop.store(true, Ordering::SeqCst);
+            res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+            Ok(())
+        }
         ResolvedModelTarget::Strata(sp) => {
             if lora_path.is_some() {
                 return Err((
@@ -2458,6 +2746,16 @@ fn run() -> Result<(), (i32, String)> {
                     "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
                 ));
             }
+            let draft_mode = match cli_draft_mode {
+                CliDraftMode::Off => DraftMode::Off,
+                CliDraftMode::Dfly2 => DraftMode::Dfly2,
+                CliDraftMode::Dfly21 => {
+                    return Err((
+                        2,
+                        "--draft dfly21 is supported only for Hy4.1-flash (--hy4-gguf)".to_string(),
+                    ));
+                }
+            };
             let hy4_slots = max_slots.unwrap_or(16);
             let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK);
             let mut sched_cfg = SchedulerConfig {

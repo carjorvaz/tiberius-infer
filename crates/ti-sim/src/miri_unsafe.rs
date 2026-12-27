@@ -1,7 +1,19 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use ti_cpu::gguf_kquant::{
+    dequantize_row_any as kq_dequantize_row_any, dequantize_row_q2_k as kq_dequantize_row_q2_k,
+    dequantize_row_q3_k as kq_dequantize_row_q3_k, dot_q2_k_q8_k_scalar as kq_dot_q2_k_q8_k_scalar,
+    dot_q3_k_q8_k_scalar as kq_dot_q3_k_q8_k_scalar, eval_kquant_moe_batch_r4,
+    matmul_kquant_r4_f32, matmul_kquant_r4_q8_k, matmul_q8_0_r4_act, matmul_row_major_f32,
+    plan_kquant_hugetlb_1g_bytes, quantize_row_q8_0_act, quantize_row_q8_k as kq_quantize_row_q8_k,
+    repack_kquant_to_r4_bytes, repack_kquant_to_r4_vec, swiglu_limit_inplace,
+    swiglu_unclamped_inplace, unpack_q3_k_scales as kq_unpack_q3_k_scales, BlockQ8K as KqBlockQ8K,
+    BlockQ8_0Act, KQuantExpertR4View, ZoneAKQuantArena, DEFAULT_ZONE_A_CAP_BYTES,
+    HUGE_PAGE_1GIB as KQ_HUGE_PAGE_1GIB, HY4_ROUTED_SWIGLU_LIMIT, QK_Q8_0 as KQ_QK_Q8_0,
+};
 use ti_cpu::{
     dot_sk_q8_1_row_scalar, dot_sk_r4_q8_1_row_scalar, fp32_to_fp16_bits, fwht64_f32,
     quantize_act_row, quantize_dyn_act_row, quantize_q8_1_g64, quantize_q8_1_g64_scalar,
@@ -47,6 +59,11 @@ use ti_dsv41::runtime::{
     DSV41_THERMAL_PACE_HARD_TEMP_C, DSV41_THERMAL_PACE_MIN_BW_MB_S,
 };
 use ti_engram::donor_bpe::{build_gpt2_byte_tables, DonorBpeTokenizer};
+use ti_engram::gguf_engram::{
+    dequant_bf16_row as gguf_dequant_bf16_row, dequant_f8_e4m3_row as gguf_dequant_f8_e4m3_row,
+    dequant_gguf_engram_row, dequant_iq4_nl_row as gguf_dequant_iq4_nl_row,
+    dequant_q8_0_row as gguf_dequant_q8_0_row, GgufEngramReader,
+};
 use ti_engram::graft::{
     apply_engram_gate_inject_f32, apply_engram_gate_inject_f64, compute_ds41_engram_row_ids,
     dequant_q8_0_row, dequant_q8_0_row_scalar, engram_signed_sqrt_gate_f32,
@@ -62,7 +79,7 @@ use ti_server::http::{
     ServerEngramConfig, ServerLoraConfig, ServerOrthoProjConfig, ServerRouterSteerConfig,
     MAX_CONSECUTIVE_STEP_ERRORS,
 };
-use ti_format::gguf::GgmlType;
+use ti_format::gguf::{f8_e4m3_to_f32, GgmlType, GgufMemoryModel, F8_E4M3_BF16_LUT, F8_E4M3_LUT};
 use ti_format::json::parse_json;
 use ti_format::lora::{adapter_cache_key, validate_lora_scale, LoraAdapter};
 use ti_format::ortho_proj::{
@@ -95,6 +112,18 @@ use ti_glm53::exl3_math::{
     swizzle_trellis_tiles_8band, unswizzle_trellis_tiles_8band, TrellisCodebook,
 };
 use ti_glm53::repack_r4::R4Matrix;
+use ti_hy4::gguf::config::{
+    DFly21QuantMode, Hy4GgufConfig, Hy4GgufRuntimeConfig, Hy4GgufTensorMap,
+};
+use ti_hy4::gguf::cpu_forward::{
+    route_topk_hy4_gguf, Hy4GgufCpuAdapters, Hy4GgufCpuRuntime,
+};
+use ti_hy4::gguf::dfly21::{
+    dfly21_draft_block_cpu, DFly21TargetKvLayerView, DFly21Weights, DFLY21_DEFAULT_MASK_TOKEN_ID,
+};
+use ti_hy4::gguf::ptx::{
+    validate_smem_caps as hy4g_validate_smem_caps, Hy4gCompactTopK64Wire, Hy4gHist1024Wire,
+};
 use ti_inkling2::config::{
     INKLING2_DEFAULT_EXPERT_NORM_EPS, INKLING2_DEFAULT_ROUTE_SCALE, INKLING2_DEFAULT_SITU_BETA,
     INKLING2_DEFAULT_SITU_LINEAR_BETA,
@@ -5557,6 +5586,479 @@ pub fn run_miri_wave_a10_mailbox_and_hist(seed: u64) -> Result<(u64, u64), SimFa
     Ok((checks, digest))
 }
 
+pub fn run_miri_wave_a11_hy41_gguf(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "miri_wave_a11_hy41_gguf";
+    let mut rng = SimRng::new(seed ^ 0xA11_4141_660F);
+    let mut checks = 0u64;
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+
+    let mut f8_ok = GgmlType::from_u32(43).ok() == Some(GgmlType::F8E4M3)
+        && GgmlType::F8E4M3.block_info() == (1, 1)
+        && F8_E4M3_LUT[0x7F] == 0.0
+        && F8_E4M3_LUT[0xFF] == 0.0;
+    for c in 0u16..256u16 {
+        let b = c as u8;
+        let v = f8_e4m3_to_f32(b);
+        if v.to_bits() != F8_E4M3_LUT[b as usize].to_bits()
+            || ((v.to_bits() >> 16) as u16) != F8_E4M3_BF16_LUT[b as usize]
+        {
+            f8_ok = false;
+        }
+    }
+    let all_f8: Vec<u8> = (0u8..=255u8).collect();
+    let mut f8_dq = vec![0.0f32; 256];
+    gguf_dequant_f8_e4m3_row(&all_f8, &mut f8_dq);
+    f8_ok &= f8_dq[0x38].to_bits() == 1.0f32.to_bits() && f8_dq[0x7F] == 0.0;
+    fold_digest(&mut digest, f8_dq[0x38].to_bits() as u64);
+
+    let ple_dim = 64usize;
+    let mut engram_ok = true;
+    for &(ty_id, ty) in &[(20u32, GgmlType::IQ4_NL), (43, GgmlType::F8E4M3), (8, GgmlType::Q8_0), (30, GgmlType::BF16)] {
+        let (gbytes, ref_f64) =
+            crate::hy41_gguf_oracle::build_synth_hy41_engram_gguf_bytes(seed ^ (ty_id as u64), ty_id, 6, ple_dim);
+        let mem = GgufMemoryModel::from_bytes(gbytes.clone())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ty_id as u64, "GgufMemoryModel::from_bytes", e.to_string()))?;
+        let rdr = GgufEngramReader::from_gguf_bytes(gbytes)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ty_id as u64, "GgufEngramReader::from_gguf_bytes", e))?;
+        let mut out_rows = vec![0.0f32; 2 * ple_dim];
+        rdr.fetch_dequant_f32(&[1, 4], &[1, 0], &mut out_rows)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ty_id as u64, "fetch_dequant_f32", e))?;
+        let mut raw_row = vec![0u8; rdr.row_bytes()];
+        rdr.fetch_raw(&[2], &mut raw_row)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ty_id as u64, "fetch_raw", e))?;
+        let mut one = vec![0.0f32; ple_dim];
+        dequant_gguf_engram_row(ty, &raw_row, &mut one)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ty_id as u64, "dequant_gguf_engram_row", e))?;
+        match ty {
+            GgmlType::IQ4_NL => gguf_dequant_iq4_nl_row(&raw_row, &mut one),
+            GgmlType::Q8_0 => gguf_dequant_q8_0_row(&raw_row, &mut one),
+            GgmlType::BF16 => gguf_dequant_bf16_row(&raw_row, &mut one),
+            _ => {}
+        }
+        let err1 = crate::hy41_gguf_oracle::rel_l2_f32_vs_f64(&out_rows[..ple_dim], &ref_f64[ple_dim..2 * ple_dim]);
+        let zeros_ok = out_rows[ple_dim..].iter().all(|&v| v == 0.0);
+        engram_ok &= mem.tensor_info("per_layer_token_embd.weight").is_some()
+            && rdr.dtype() == ty
+            && err1 <= 1e-6
+            && zeros_ok;
+        fold_digest(&mut digest, out_rows[0].to_bits() as u64);
+    }
+
+    let k_cols = 256usize;
+    let rows = 6usize;
+    let mut kq_ok = true;
+    let x_f32: Vec<f32> = (0..(2 * k_cols)).map(|_| rng.signed_f32(1.0)).collect();
+    let mut x_q8k = [KqBlockQ8K::default(); 2];
+    kq_quantize_row_q8_k(&x_f32[..k_cols], &mut x_q8k[..1]);
+    kq_quantize_row_q8_k(&x_f32[k_cols..], &mut x_q8k[1..]);
+    for &ty in &[
+        GgmlType::Q2_K,
+        GgmlType::Q3_K,
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::IQ4_XS,
+    ] {
+        let raw = crate::hy41_gguf_oracle::oracle_make_random_kquant_blocks(&mut rng, ty, rows, k_cols, 0.3);
+        let rb = raw.len() / rows;
+        let mut dq = vec![0.0f32; k_cols];
+        kq_dequantize_row_any(ty, &raw[..rb], &mut dq)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "kq_dequantize_row_any", e))?;
+        if ty == GgmlType::Q2_K {
+            let mut dq2 = vec![0.0f32; k_cols];
+            kq_dequantize_row_q2_k(&raw[..rb], &mut dq2);
+            let dot2 = kq_dot_q2_k_q8_k_scalar(&raw[..rb], &x_q8k[..1]);
+            kq_ok &= dq2.iter().zip(dq.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+                && dot2.is_finite();
+        } else if ty == GgmlType::Q3_K {
+            let mut dq3 = vec![0.0f32; k_cols];
+            kq_dequantize_row_q3_k(&raw[..rb], &mut dq3);
+            let dot3 = kq_dot_q3_k_q8_k_scalar(&raw[..rb], &x_q8k[..1]);
+            let sc3 = kq_unpack_q3_k_scales(&raw[96..108]);
+            kq_ok &= dq3.iter().zip(dq.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+                && dot3.is_finite()
+                && sc3.iter().all(|&s| (-32..=31).contains(&s));
+        }
+        let r4 = repack_kquant_to_r4_vec(ty, &raw, rows, k_cols)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "repack_kquant_to_r4_vec", e))?;
+        let mut arena = ZoneAKQuantArena::new(r4.len() + 64, r4.len() + 128, false, true)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12, "ZoneAKQuantArena::new", e))?;
+        let slot = arena
+            .alloc_slot(r4.len())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 13, "alloc_slot", e))?;
+        repack_kquant_to_r4_bytes(ty, &raw, rows, k_cols, arena.slot_bytes_mut(slot))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 14, "repack_kquant_to_r4_bytes", e))?;
+        let mut out_q8k = vec![0.0f32; 2 * rows];
+        let mut out_f32 = vec![0.0f32; 2 * rows];
+        let mut out_rm = vec![0.0f32; 2 * rows];
+        matmul_kquant_r4_q8_k(ty, arena.slot_bytes(slot), rows, k_cols, &x_q8k, 2, &mut out_q8k)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 15, "matmul_kquant_r4_q8_k", e))?;
+        matmul_kquant_r4_f32(ty, &r4, rows, k_cols, &x_f32, 2, &mut out_f32)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 16, "matmul_kquant_r4_f32", e))?;
+        matmul_row_major_f32(ty, &raw, rows, k_cols, &x_f32, 2, &mut out_rm)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 17, "matmul_row_major_f32", e))?;
+        kq_ok &= arena.slot_bytes(slot) == r4.as_slice()
+            && out_q8k.iter().zip(out_f32.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && out_rm.iter().all(|v| v.is_finite());
+        fold_digest(&mut digest, out_q8k[0].to_bits() as u64);
+    }
+
+    let q8_raw = crate::hy41_gguf_oracle::oracle_make_random_kquant_blocks(&mut rng, GgmlType::Q8_0, rows, k_cols, 0.3);
+    let q8_r4 = repack_kquant_to_r4_vec(GgmlType::Q8_0, &q8_raw, rows, k_cols)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 18, "Q8_0 R4", e))?;
+    let nb8 = k_cols / KQ_QK_Q8_0;
+    let mut act8 = vec![BlockQ8_0Act::default(); nb8];
+    quantize_row_q8_0_act(&x_f32[..k_cols], &mut act8);
+    let mut out_q8 = vec![0.0f32; rows];
+    matmul_q8_0_r4_act(&q8_r4, rows, k_cols, &act8, 1, &mut out_q8)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 19, "matmul_q8_0_r4_act", e))?;
+    fold_digest(&mut digest, out_q8[0].to_bits() as u64);
+
+    let g0_raw = crate::hy41_gguf_oracle::oracle_make_random_kquant_blocks(&mut rng, GgmlType::Q8_0, 32, 32, 0.2);
+    let u0_raw = crate::hy41_gguf_oracle::oracle_make_random_kquant_blocks(&mut rng, GgmlType::Q8_0, 32, 32, 0.2);
+    let d0_raw = crate::hy41_gguf_oracle::oracle_make_random_kquant_blocks(&mut rng, GgmlType::Q8_0, 32, 32, 0.2);
+    let g1_raw = crate::hy41_gguf_oracle::oracle_make_random_kquant_blocks(&mut rng, GgmlType::Q8_0, 32, 32, 0.2);
+    let u1_raw = crate::hy41_gguf_oracle::oracle_make_random_kquant_blocks(&mut rng, GgmlType::Q8_0, 32, 32, 0.2);
+    let d1_raw = crate::hy41_gguf_oracle::oracle_make_random_kquant_blocks(&mut rng, GgmlType::Q8_0, 32, 32, 0.2);
+    let g0_r4 = repack_kquant_to_r4_vec(GgmlType::Q8_0, &g0_raw, 32, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "moe g0 r4", e))?;
+    let u0_r4 = repack_kquant_to_r4_vec(GgmlType::Q8_0, &u0_raw, 32, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 21, "moe u0 r4", e))?;
+    let d0_r4 = repack_kquant_to_r4_vec(GgmlType::Q8_0, &d0_raw, 32, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "moe d0 r4", e))?;
+    let g1_r4 = repack_kquant_to_r4_vec(GgmlType::Q8_0, &g1_raw, 32, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "moe g1 r4", e))?;
+    let u1_r4 = repack_kquant_to_r4_vec(GgmlType::Q8_0, &u1_raw, 32, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 21, "moe u1 r4", e))?;
+    let d1_r4 = repack_kquant_to_r4_vec(GgmlType::Q8_0, &d1_raw, 32, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "moe d1 r4", e))?;
+    let slot_len = g0_r4.len();
+    let arena_cap = 6 * (slot_len + 64) + 256;
+    let mut moe_a_asc = ZoneAKQuantArena::new(arena_cap, arena_cap + 256, false, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "moe_a_asc", e))?;
+    let mut moe_a_rev = ZoneAKQuantArena::new(arena_cap, arena_cap + 256, false, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "moe_a_rev", e))?;
+    let sa_g0 = moe_a_asc.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sa_g0", e))?;
+    let sa_u0 = moe_a_asc.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sa_u0", e))?;
+    let sa_d0 = moe_a_asc.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sa_d0", e))?;
+    let sa_g1 = moe_a_asc.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sa_g1", e))?;
+    let sa_u1 = moe_a_asc.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sa_u1", e))?;
+    let sa_d1 = moe_a_asc.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sa_d1", e))?;
+    moe_a_asc.slot_bytes_mut(sa_g0).copy_from_slice(&g0_r4);
+    moe_a_asc.slot_bytes_mut(sa_u0).copy_from_slice(&u0_r4);
+    moe_a_asc.slot_bytes_mut(sa_d0).copy_from_slice(&d0_r4);
+    moe_a_asc.slot_bytes_mut(sa_g1).copy_from_slice(&g1_r4);
+    moe_a_asc.slot_bytes_mut(sa_u1).copy_from_slice(&u1_r4);
+    moe_a_asc.slot_bytes_mut(sa_d1).copy_from_slice(&d1_r4);
+    let sr_g1 = moe_a_rev.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sr_g1", e))?;
+    let sr_u1 = moe_a_rev.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sr_u1", e))?;
+    let sr_d1 = moe_a_rev.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sr_d1", e))?;
+    let sr_g0 = moe_a_rev.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sr_g0", e))?;
+    let sr_u0 = moe_a_rev.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sr_u0", e))?;
+    let sr_d0 = moe_a_rev.alloc_slot(slot_len).map_err(|e| SimFailure::new(SUITE, scenario, seed, 22, "sr_d0", e))?;
+    moe_a_rev.slot_bytes_mut(sr_g1).copy_from_slice(&g1_r4);
+    moe_a_rev.slot_bytes_mut(sr_u1).copy_from_slice(&u1_r4);
+    moe_a_rev.slot_bytes_mut(sr_d1).copy_from_slice(&d1_r4);
+    moe_a_rev.slot_bytes_mut(sr_g0).copy_from_slice(&g0_r4);
+    moe_a_rev.slot_bytes_mut(sr_u0).copy_from_slice(&u0_r4);
+    moe_a_rev.slot_bytes_mut(sr_d0).copy_from_slice(&d0_r4);
+    let ev_asc = [
+        Some(KQuantExpertR4View {
+            gate_ty: GgmlType::Q8_0,
+            gate_r4: moe_a_asc.slot_bytes(sa_g0),
+            up_ty: GgmlType::Q8_0,
+            up_r4: moe_a_asc.slot_bytes(sa_u0),
+            down_ty: GgmlType::Q8_0,
+            down_r4: moe_a_asc.slot_bytes(sa_d0),
+        }),
+        Some(KQuantExpertR4View {
+            gate_ty: GgmlType::Q8_0,
+            gate_r4: moe_a_asc.slot_bytes(sa_g1),
+            up_ty: GgmlType::Q8_0,
+            up_r4: moe_a_asc.slot_bytes(sa_u1),
+            down_ty: GgmlType::Q8_0,
+            down_r4: moe_a_asc.slot_bytes(sa_d1),
+        }),
+    ];
+    let ev_rev = [
+        Some(KQuantExpertR4View {
+            gate_ty: GgmlType::Q8_0,
+            gate_r4: moe_a_rev.slot_bytes(sr_g0),
+            up_ty: GgmlType::Q8_0,
+            up_r4: moe_a_rev.slot_bytes(sr_u0),
+            down_ty: GgmlType::Q8_0,
+            down_r4: moe_a_rev.slot_bytes(sr_d0),
+        }),
+        Some(KQuantExpertR4View {
+            gate_ty: GgmlType::Q8_0,
+            gate_r4: moe_a_rev.slot_bytes(sr_g1),
+            up_ty: GgmlType::Q8_0,
+            up_r4: moe_a_rev.slot_bytes(sr_u1),
+            down_ty: GgmlType::Q8_0,
+            down_r4: moe_a_rev.slot_bytes(sr_d1),
+        }),
+    ];
+    let mut z_out = vec![0.0f32; 32];
+    let mut z_out_rev = vec![0.0f32; 32];
+    eval_kquant_moe_batch_r4(
+        None,
+        &ev_asc,
+        32,
+        32,
+        2,
+        1,
+        &x_f32[..32],
+        &[1, 0],
+        &[2.5, 1.498],
+        Some(HY4_ROUTED_SWIGLU_LIMIT),
+        &mut z_out,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 23, "eval_kquant_moe_batch_r4 asc", e))?;
+    eval_kquant_moe_batch_r4(
+        None,
+        &ev_rev,
+        32,
+        32,
+        2,
+        1,
+        &x_f32[..32],
+        &[1, 0],
+        &[2.5, 1.498],
+        Some(HY4_ROUTED_SWIGLU_LIMIT),
+        &mut z_out_rev,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 23, "eval_kquant_moe_batch_r4 rev", e))?;
+    let moe_addr_parity = if cfg!(miri) {
+        z_out
+            .iter()
+            .zip(z_out_rev.iter())
+            .all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs().max(1.0))
+    } else {
+        z_out
+            .iter()
+            .zip(z_out_rev.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    };
+
+    let mut sw_c = [15.0f32, -12.0, 2.0, 0.0];
+    let mut sw_u = sw_c;
+    let sw_up = [20.0f32, -15.0, 3.0, 1.0];
+    swiglu_limit_inplace(&mut sw_c, &sw_up, HY4_ROUTED_SWIGLU_LIMIT);
+    swiglu_unclamped_inplace(&mut sw_u, &sw_up);
+    let arena_plan_ok = plan_kquant_hugetlb_1g_bytes(KQ_HUGE_PAGE_1GIB, DEFAULT_ZONE_A_CAP_BYTES, true)
+        == Some(KQ_HUGE_PAGE_1GIB)
+        && plan_kquant_hugetlb_1g_bytes(KQ_HUGE_PAGE_1GIB, DEFAULT_ZONE_A_CAP_BYTES, false).is_none();
+    let sw_ok = sw_c[0] <= 100.0 + 1e-4
+        && sw_u[0] > 250.0
+        && z_out.iter().all(|v| v.is_finite())
+        && moe_addr_parity;
+
+    let mut kv_pool = PagedKvPool::new(vec![false, true, true, false], 512, KvDtype::Fp16, 256, 2);
+    let vram_w512 = kv_pool.total_vram_bytes();
+    kv_pool.set_swa_ring_cap(768);
+    kv_pool.set_require_swa_snapshots(true);
+    let cold_t: Vec<i32> = (0..1408).map(|i| i + 500).collect();
+    let mut warm_t: Vec<i32> = cold_t[..1344].to_vec();
+    warm_t.extend((0..32).map(|j| 80_000 + j));
+    let (mut s_cold, _) = kv_pool
+        .allocate_seq(&cold_t[..1376])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 24, "miri swa cold alloc", e))?;
+    let _ = kv_pool
+        .reserve_positions(&mut s_cold, 1408)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 24, "miri swa cold reserve", e))?;
+    let miss_m = kv_pool.missing_swa_blocks_in_window(&s_cold, &cold_t);
+    let snaps_m: Vec<(usize, Arc<Vec<u8>>)> = miss_m
+        .iter()
+        .map(|&b| (b, Arc::new(vec![b as u8; 8])))
+        .collect();
+    kv_pool.commit_prefix(&s_cold, &cold_t, &snaps_m);
+    kv_pool.free_seq(s_cold);
+    let (s_warm, swa_m) = kv_pool
+        .allocate_seq(&warm_t)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 24, "miri swa warm alloc", e))?;
+    let swa_cap_ok = kv_pool.swa_ring_cap() == 768
+        && kv_pool.total_vram_bytes() > vram_w512
+        && miss_m == (40..88).collect::<Vec<usize>>()
+        && s_warm.cached_tokens == 1344
+        && swa_m.len() == 32
+        && kv_pool.check_invariants().is_ok();
+    fold_digest(&mut digest, s_warm.cached_tokens as u64);
+    kv_pool.free_seq(s_warm);
+
+    let scfg = crate::hy41_gguf_oracle::SynthHy41Cfg::mini_miri(43, true, "6124c78e");
+    let (mbytes, ebytes, _) = crate::hy41_gguf_oracle::build_synth_hy41_gguf_bytes(seed ^ 0xA11_51A0, &scfg);
+    let mmem = GgufMemoryModel::from_bytes(mbytes.clone())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 25, "Hy4Gguf mem", e.to_string()))?;
+    let hcfg = Hy4GgufConfig::from_source(&mmem)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 26, "Hy4GgufConfig::from_source", e))?;
+    let htmap = Hy4GgufTensorMap::from_source(&mmem, &hcfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 27, "Hy4GgufTensorMap::from_source", e))?;
+    let rcfg = Hy4GgufRuntimeConfig::parse_from(|k| match k {
+        "TI_HY4_HIST1024" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 28, "Hy4GgufRuntimeConfig", e))?;
+    let eng_miri = GgufEngramReader::from_gguf_bytes(ebytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 28, "miri engram reader", e))?;
+    let mut cpu_rt = Hy4GgufCpuRuntime::from_gguf_bytes(mbytes, Some(eng_miri))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 28, "Hy4GgufCpuRuntime::from_gguf_bytes", e))?;
+    let miri_toks: &[i32] = if cfg!(miri) { &[4] } else { &[4, 7] };
+    let miri_k_req = if cfg!(miri) { 1usize } else { 2usize };
+    let mut cpu_st = cpu_rt.new_state();
+    let cp_miri = cpu_st.checkpoint();
+    let cpu_out1 = cpu_rt
+        .forward_chunk_with_adapters(&mut cpu_st, miri_toks, &Hy4GgufCpuAdapters::default())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 28, "Hy4GgufCpuRuntime::forward_chunk", e))?;
+    cpu_st.rollback_to(cp_miri);
+    let cpu_out2 = cpu_rt
+        .forward_chunk(&mut cpu_st, miri_toks)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 28, "Hy4GgufCpuRuntime::forward_chunk rb", e))?;
+    let (rt_ids, rt_w) = route_topk_hy4_gguf(
+        &[-30.0f32, -32.0, -40.0, -42.0],
+        &[0.0f32; 4],
+        None,
+        1,
+        4,
+        2,
+        3.998,
+        true,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 28, "route_topk_hy4_gguf", e))?;
+
+    let dcfg = crate::hy41_gguf_oracle::SynthDfly21Cfg::mini_miri();
+    let (dg_bytes, _) = crate::hy41_gguf_oracle::build_synth_dfly21_gguf_bytes(seed ^ 0xDF1, &dcfg, false);
+    let (dst_bytes, _) = crate::hy41_gguf_oracle::build_synth_dfly21_safetensors_bytes(
+        seed ^ 0xDF2,
+        dcfg.n_layers,
+        dcfg.hid,
+        dcfg.q_lora,
+        dcfg.kv_lora,
+        dcfg.n_head,
+        dcfg.qk_nope,
+        dcfg.qk_rope,
+        dcfg.v_head,
+        dcfg.ff,
+        dcfg.lc_rank,
+        dcfg.lc_inter,
+        dcfg.lc_slots,
+        dcfg.vocab,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 29, "synth dfly21 st", e))?;
+    let dw_gguf = DFly21Weights::from_gguf_bytes(dg_bytes, DFly21QuantMode::Auto, &hcfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "DFly21Weights::from_gguf_bytes", e))?;
+    let dw_st = DFly21Weights::from_safetensors_bytes(&dst_bytes, DFly21QuantMode::Auto, &hcfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 31, "DFly21Weights::from_safetensors_bytes", e))?;
+    let d_kv_row = dcfg.kv_lora + dcfg.qk_rope;
+    let d_tkv = vec![0.1f32; 2 * d_kv_row];
+    let d_emb: Vec<f32> = (0..(dcfg.vocab * dcfg.hid)).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+    let d_lm: Vec<f32> = (0..(dcfg.vocab * dcfg.hid)).map(|i| ((i % 11) as f32 - 5.0) * 0.04).collect();
+    let d_th = vec![0.2f32; dcfg.hid];
+    let d_views = [DFly21TargetKvLayerView {
+        kv_cache: &d_tkv,
+        kv_row_stride: d_kv_row,
+        sparse_keys: None,
+    }];
+    let d_out_g = dfly21_draft_block_cpu(
+        &dw_gguf,
+        5,
+        &d_th,
+        2,
+        miri_k_req,
+        &d_views,
+        |tok, dst| {
+            let idx = if tok == DFLY21_DEFAULT_MASK_TOKEN_ID { 9 } else { tok as usize };
+            dst.copy_from_slice(&d_emb[idx * dcfg.hid..(idx + 1) * dcfg.hid]);
+            Ok(())
+        },
+        |hr, m, out_l| {
+            for mi in 0..m {
+                for v in 0..dcfg.vocab {
+                    let mut a = 0.0f32;
+                    for c in 0..dcfg.hid {
+                        a += d_lm[v * dcfg.hid + c] * hr[mi * dcfg.hid + c];
+                    }
+                    out_l[mi * dcfg.vocab + v] = a;
+                }
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 32, "dfly21_draft_block_cpu gguf", e))?;
+    let d_out_s = dfly21_draft_block_cpu(
+        &dw_st,
+        5,
+        &d_th,
+        2,
+        miri_k_req,
+        &d_views,
+        |tok, dst| {
+            let idx = if tok == DFLY21_DEFAULT_MASK_TOKEN_ID { 9 } else { tok as usize };
+            dst.copy_from_slice(&d_emb[idx * dcfg.hid..(idx + 1) * dcfg.hid]);
+            Ok(())
+        },
+        |hr, m, out_l| {
+            for mi in 0..m {
+                for v in 0..dcfg.vocab {
+                    let mut a = 0.0f32;
+                    for c in 0..dcfg.hid {
+                        a += d_lm[v * dcfg.hid + c] * hr[mi * dcfg.hid + c];
+                    }
+                    out_l[mi * dcfg.vocab + v] = a;
+                }
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 33, "dfly21_draft_block_cpu st", e))?;
+
+    cpu_rt.set_dfly21(Some(dw_gguf.clone()));
+    let cpu_draft = cpu_rt
+        .draft_block_dfly21(&cpu_st, 7, miri_k_req)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 33, "cpu_rt.draft_block_dfly21", e))?;
+
+    let hy4g_wire_ok = hy4g_validate_smem_caps().is_ok()
+        && Hy4gCompactTopK64Wire::default().count == 0
+        && Hy4gHist1024Wire::default().is_overflow()
+        && hcfg.n_layers == 2
+        && htmap.layers.len() == 2
+        && rcfg.hist1024_sampling
+        && rcfg.drafter_fits(&[8, 8])
+        && !rcfg.drafter_fits(&[7, 8])
+        && dw_gguf.estimated_vram_bytes() > 0
+        && dw_st.estimated_vram_bytes() > 0
+        && d_out_g.draft_tokens.len() == miri_k_req
+        && d_out_s.draft_tokens.len() == miri_k_req
+        && d_out_g.confs.iter().all(|v| v.is_finite())
+        && d_out_s.confs.iter().all(|v| v.is_finite())
+        && cpu_out1.logits.len() == miri_toks.len() * scfg.vocab
+        && cpu_out2.logits.iter().all(|v| v.is_finite())
+        && cpu_draft.draft_tokens.len() == miri_k_req
+        && rt_ids == vec![0, 1]
+        && rt_w.iter().all(|v| v.is_finite());
+    fold_digest(&mut digest, dw_gguf.estimated_vram_bytes() as u64);
+    fold_digest(&mut digest, dw_st.estimated_vram_bytes() as u64);
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        34,
+        f8_ok
+            && engram_ok
+            && kq_ok
+            && sw_ok
+            && swa_cap_ok
+            && arena_plan_ok
+            && out_q8.iter().all(|v| v.is_finite())
+            && hy4g_wire_ok,
+        "Miri Wave A11/A11.2 F8_E4M3 LUT, GgufEngramReader (incl. BF16), Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS R4 repack/matmul/address-sorted MoE, swa_ring_cap=768 Radix hit, swiglu_limit=10, ZoneAKQuantArena, Hy4GgufConfig, and DFly2.1 dual loader are UB-free",
+        || format!("f8={f8_ok} engram={engram_ok} kq={kq_ok} sw={sw_ok} swa_cap={swa_cap_ok} plan={arena_plan_ok} hy4g={hy4g_wire_ok}"),
+    )?;
+    checks += 1;
+
+    Ok((checks, digest))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(8) };
@@ -5573,6 +6075,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c8, d8) = run_miri_nemochonk_wave_a4(seed)?;
         let (c9, d9) = run_miri_wave_a9_nemosand_and_steer(seed)?;
         let (c10, d10) = run_miri_wave_a10_mailbox_and_hist(seed)?;
+        let (c11, d11) = run_miri_wave_a11_hy41_gguf(seed)?;
         let mut combined = 0u64;
         fold_digest(&mut combined, d1);
         fold_digest(&mut combined, d2);
@@ -5584,12 +6087,13 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut combined, d8);
         fold_digest(&mut combined, d9);
         fold_digest(&mut combined, d10);
+        fold_digest(&mut combined, d11);
         if first_digest.is_none() {
             first_digest = Some((seed, combined));
         }
         report.seeds_run += 1;
         report.ticks_total += 64;
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11;
     }
 
     if let Some((seed0, exp_digest)) = first_digest {
@@ -5603,6 +6107,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r8) = run_miri_nemochonk_wave_a4(seed0)?;
         let (_, r9) = run_miri_wave_a9_nemosand_and_steer(seed0)?;
         let (_, r10) = run_miri_wave_a10_mailbox_and_hist(seed0)?;
+        let (_, r11) = run_miri_wave_a11_hy41_gguf(seed0)?;
         let mut replay = 0u64;
         fold_digest(&mut replay, r1);
         fold_digest(&mut replay, r2);
@@ -5614,6 +6119,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut replay, r8);
         fold_digest(&mut replay, r9);
         fold_digest(&mut replay, r10);
+        fold_digest(&mut replay, r11);
         check_invariant(
             SUITE,
             "deterministic_replay",

@@ -3,6 +3,7 @@
 #[cfg(target_arch = "x86_64")]
 pub mod avx512_sk;
 
+pub mod gguf_kquant;
 pub mod moe_pool;
 pub mod q8_0_r16;
 pub mod q8_act;

@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 
 use ti_dsv41::runtime::Dsv41PhaseTelemetry;
+use ti_hy4::gguf::Hy4GgufRuntime;
 use ti_hy4::gpu_runtime::Hy4PhaseTelemetry;
 use ti_hy4::Hy4GpuRuntime;
 use ti_sched::MockModelRunner;
@@ -213,6 +214,16 @@ pub trait PhaseMetricsSnapshot {
 impl PhaseMetricsSnapshot for MockModelRunner {}
 
 impl PhaseMetricsSnapshot for Hy4GpuRuntime {
+    fn engine_kind(&self) -> EngineKind {
+        EngineKind::Hy4
+    }
+
+    fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {
+        PhaseTelemetryData::from_hy4(self.phase_telemetry())
+    }
+}
+
+impl PhaseMetricsSnapshot for Hy4GgufRuntime {
     fn engine_kind(&self) -> EngineKind {
         EngineKind::Hy4
     }

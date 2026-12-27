@@ -18,7 +18,8 @@ use super::{
     GLM4_TOK_SYS, GLM4_TOK_USER, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_CLOSE_ID,
     GLM4_TOOL_CALL_OPEN, GLM4_TOOL_CALL_OPEN_ID, GLM4_TOOL_RESP_CLOSE, GLM4_TOOL_RESP_CLOSE_ID,
     GLM4_TOOL_RESP_OPEN, GLM4_TOOL_RESP_OPEN_ID, GLM4_USER_ID, GLM4_VOCAB_SIZE, HY4_BOS_ID,
-    HY4_EOS_ID, HY4_EOT_ID, HY4_MID_ID, HY4_PAD_ID, HY4_THINK_CLOSE_ID, HY4_THINK_OPEN_ID,
+    HY4_EOS_ID, HY4_EOT_ID, HY4_EOT_STR, HY4_MID_ID, HY4_PAD_ID, HY4_TAGS_ANGELSLIM,
+    HY4_TAGS_OPENSOURCE, HY4_THINK_CLOSE_ID, HY4_THINK_OPEN_ID,
     MUSE_BOS_STR, MUSE_BOS_TOKEN_ID, MUSE_EOM_STR, MUSE_EOS_STR, MUSE_EOS_TOKEN_ID, MUSE_EOT_STR,
     MUSE_MESSAGE_STR, MUSE_START_STR,
     QWEN_ENDOFTEXT, QWEN_ENDOFTEXT_ID, QWEN_IMAGE_PAD_ID, QWEN_IM_END, QWEN_IM_END_ID,
@@ -228,18 +229,50 @@ impl Hy4Tokenizer {
         let core = parse_hf_tokenizer_core(tok_json)?;
         let n_vocab = core.id_to_piece.len();
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        let hy4_tags = if core.piece_to_id.contains_key(HY4_TAGS_ANGELSLIM.bos) {
+            &HY4_TAGS_ANGELSLIM
+        } else {
+            &HY4_TAGS_OPENSOURCE
+        };
+        let bos_id = core.piece_to_id.get(hy4_tags.bos).copied().or(Some(HY4_BOS_ID));
+        let eos_id = core.piece_to_id.get(hy4_tags.eos).copied().unwrap_or(HY4_EOS_ID);
+        let think_open_id = core
+            .piece_to_id
+            .get(hy4_tags.think_open)
+            .copied()
+            .or(Some(HY4_THINK_OPEN_ID));
+        let think_close_id = core
+            .piece_to_id
+            .get(hy4_tags.think_close)
+            .copied()
+            .or(Some(HY4_THINK_CLOSE_ID));
+        let tool_call_open_id = core.piece_to_id.get(hy4_tags.tool_call_open).copied();
+        let tool_call_close_id = core.piece_to_id.get(hy4_tags.tool_call_close).copied();
         let mut stop_tokens = Vec::new();
-        for &cand in &[HY4_EOS_ID, HY4_EOT_ID] {
-            if (cand as usize) < n_vocab && !core.id_to_piece[cand as usize].is_empty() {
-                stop_tokens.push(cand);
+        for tok_str in [hy4_tags.eos, HY4_EOT_STR] {
+            if let Some(&sid) = core.piece_to_id.get(tok_str) {
+                if !stop_tokens.contains(&sid) {
+                    stop_tokens.push(sid);
+                }
             }
         }
-        if stop_tokens.is_empty() {
+        if core.piece_to_id.get(hy4_tags.eos).is_none()
+            && (HY4_EOS_ID as usize) < n_vocab
+            && !core.id_to_piece[HY4_EOS_ID as usize].is_empty()
+            && !stop_tokens.contains(&HY4_EOS_ID)
+        {
             stop_tokens.push(HY4_EOS_ID);
         }
-
-        let tool_call_open_id = core.piece_to_id.get(TOK_TOOL_CALL_OPEN).copied();
-        let tool_call_close_id = core.piece_to_id.get(TOK_TOOL_CALL_CLOSE).copied();
+        if core.piece_to_id.get(HY4_EOT_STR).is_none()
+            && (HY4_EOT_ID as usize) < n_vocab
+            && !core.id_to_piece[HY4_EOT_ID as usize].is_empty()
+            && !stop_tokens.contains(&HY4_EOT_ID)
+        {
+            stop_tokens.push(HY4_EOT_ID);
+        }
+        if stop_tokens.is_empty() {
+            stop_tokens.push(eos_id);
+        }
         Ok(Self {
             id_to_piece: core.id_to_piece,
             is_special: core.is_special,
@@ -253,14 +286,15 @@ impl Hy4Tokenizer {
             pre_tokenizer: PreTokenizerKind::Hy4OrDeepSeek,
             ignore_merges: true,
             dialect: ChatDialect::Hy4,
-            bos_id: Some(HY4_BOS_ID),
-            eos_id: HY4_EOS_ID,
-            think_open_id: Some(HY4_THINK_OPEN_ID),
-            think_close_id: Some(HY4_THINK_CLOSE_ID),
+            bos_id,
+            eos_id,
+            think_open_id,
+            think_close_id,
             tool_call_open_id,
             tool_call_close_id,
-            think_open_str: TOK_THINK_OPEN,
-            think_close_str: TOK_THINK_CLOSE,
+            think_open_str: hy4_tags.think_open,
+            think_close_str: hy4_tags.think_close,
+            hy4_tags,
             stop_tokens,
         })
     }
@@ -288,8 +322,15 @@ impl Hy4Tokenizer {
             _ => None,
         };
 
+        let hy4_tags = if core.piece_to_id.contains_key(HY4_TAGS_ANGELSLIM.bos) {
+            &HY4_TAGS_ANGELSLIM
+        } else {
+            &HY4_TAGS_OPENSOURCE
+        };
         let (dialect, pre_tokenizer, default_ignore_merges) =
-            if core.piece_to_id.contains_key(TOK_BOS) {
+            if core.piece_to_id.contains_key(TOK_BOS)
+                || core.piece_to_id.contains_key(HY4_TAGS_ANGELSLIM.bos)
+            {
                 (ChatDialect::Hy4, PreTokenizerKind::Hy4OrDeepSeek, true)
             } else if core.piece_to_id.contains_key(GLM4_GMASK)
                 || core.piece_to_id.contains_key(GLM4_TOK_OBS)
@@ -317,13 +358,18 @@ impl Hy4Tokenizer {
             };
         let ignore_merges = core.ignore_merges_opt.unwrap_or(default_ignore_merges);
 
-        if dialect == ChatDialect::Glm4 || dialect == ChatDialect::NemoChonk {
+        if dialect == ChatDialect::Glm4
+            || dialect == ChatDialect::NemoChonk
+            || dialect == ChatDialect::Hy4
+        {
             let mut needs_sort = [false; 256];
             for (piece, &id) in &core.piece_to_id {
                 let is_markup = if dialect == ChatDialect::Glm4 {
                     is_glm4_markup_piece(piece)
-                } else {
+                } else if dialect == ChatDialect::NemoChonk {
                     is_nemochonk_markup_piece(piece)
+                } else {
+                    hy4_tags.is_markup_piece(piece)
                 };
                 if id >= 0 && (id as usize) < n_vocab && is_markup {
                     let idx = id as usize;
@@ -376,12 +422,16 @@ impl Hy4Tokenizer {
         let (bos_id, eos_id, think_open_str, think_close_str, tool_open_str, tool_close_str) =
             match dialect {
                 ChatDialect::Hy4 => (
-                    Some(HY4_BOS_ID),
-                    cfg_eos_ids.first().copied().unwrap_or(HY4_EOS_ID),
-                    TOK_THINK_OPEN,
-                    TOK_THINK_CLOSE,
-                    Some(TOK_TOOL_CALL_OPEN),
-                    Some(TOK_TOOL_CALL_CLOSE),
+                    core.piece_to_id.get(hy4_tags.bos).copied().or(Some(HY4_BOS_ID)),
+                    cfg_eos_ids
+                        .first()
+                        .copied()
+                        .or_else(|| core.piece_to_id.get(hy4_tags.eos).copied())
+                        .unwrap_or(HY4_EOS_ID),
+                    hy4_tags.think_open,
+                    hy4_tags.think_close,
+                    Some(hy4_tags.tool_call_open),
+                    Some(hy4_tags.tool_call_close),
                 ),
                 ChatDialect::DeepSeekV41 => (
                     core.piece_to_id.get(DSV41_TOK_BOS).copied().or(Some(DSV41_BOS_ID)),
@@ -478,7 +528,19 @@ impl Hy4Tokenizer {
                 }
             }
             ChatDialect::Hy4 => {
-                if (HY4_EOT_ID as usize) < n_vocab && !stop_tokens.contains(&HY4_EOT_ID) {
+                for tok_str in [hy4_tags.eos, HY4_EOT_STR] {
+                    if let Some(&sid) = core.piece_to_id.get(tok_str) {
+                        if !stop_tokens.contains(&sid) {
+                            stop_tokens.push(sid);
+                        }
+                    }
+                }
+                if core.piece_to_id.get(HY4_EOT_STR).is_none()
+                    && (HY4_EOT_ID as usize) < n_vocab
+                    && core.is_special[HY4_EOT_ID as usize]
+                    && !core.id_to_piece[HY4_EOT_ID as usize].is_empty()
+                    && !stop_tokens.contains(&HY4_EOT_ID)
+                {
                     stop_tokens.push(HY4_EOT_ID);
                 }
             }
@@ -528,6 +590,7 @@ impl Hy4Tokenizer {
             tool_call_close_id,
             think_open_str,
             think_close_str,
+            hy4_tags,
             stop_tokens,
         })
     }
@@ -584,9 +647,11 @@ impl Hy4Tokenizer {
             .meta("tokenizer.ggml.pre")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let (dialect, pre_tokenizer, ignore_merges) = if pre == "tekken-num3"
-            || arch == "nemochonk"
+        let (dialect, pre_tokenizer, ignore_merges) = if pre == "hy_v4"
+            || matches!(arch, "hy_v4_flash" | "hy_v4")
         {
+            (ChatDialect::Hy4, PreTokenizerKind::Hy4OrDeepSeek, true)
+        } else if pre == "tekken-num3" || arch == "nemochonk" {
             (ChatDialect::NemoChonk, PreTokenizerKind::TekkenNum3, true)
         } else if matches!(pre, "inkling2" | "llama4") || arch == "muse-glimmer" {
             (ChatDialect::Muse, PreTokenizerKind::Gpt4o, true)
@@ -608,6 +673,12 @@ impl Hy4Tokenizer {
             (ChatDialect::Glm4, PreTokenizerKind::Glm4, false)
         } else {
             (ChatDialect::DeepSeekV41, PreTokenizerKind::Hy4OrDeepSeek, true)
+        };
+        let is_hy4 = dialect == ChatDialect::Hy4;
+        let hy4_tags = if is_hy4 && tokens.iter().any(|p| p == HY4_TAGS_ANGELSLIM.bos) {
+            &HY4_TAGS_ANGELSLIM
+        } else {
+            &HY4_TAGS_OPENSOURCE
         };
         let is_qwen = matches!(dialect, ChatDialect::Qwen35 | ChatDialect::Qwen4);
         let is_glm4 = dialect == ChatDialect::Glm4;
@@ -646,11 +717,22 @@ impl Hy4Tokenizer {
                 );
             let is_glm4_markup = is_glm4 && is_glm4_markup_piece(piece.as_str());
             let is_nemochonk_markup = is_nemochonk && is_nemochonk_markup_piece(piece.as_str());
-            if (ty == 3 || ty == 4 || is_qwen_markup || is_glm4_markup || is_nemochonk_markup)
+            let is_hy4_markup = is_hy4 && hy4_tags.is_markup_piece(piece.as_str());
+            let is_hy4_control = is_hy4 && hy4_tags.is_control_piece(piece.as_str());
+            if (ty == 3
+                || ty == 4
+                || is_qwen_markup
+                || is_glm4_markup
+                || is_nemochonk_markup
+                || is_hy4_markup
+                || is_hy4_control)
                 && !piece.is_empty()
             {
-                let special =
-                    ty == 3 && !is_qwen_markup && !is_glm4_markup && !is_nemochonk_markup;
+                let special = (ty == 3 || is_hy4_control)
+                    && !is_qwen_markup
+                    && !is_glm4_markup
+                    && !is_nemochonk_markup
+                    && !is_hy4_markup;
                 is_special[idx] = special;
                 is_added[idx] = true;
                 if let Some(&b0) = piece.as_bytes().first() {
@@ -689,44 +771,57 @@ impl Hy4Tokenizer {
             _ => None,
         });
         let bos_id =
-            if add_bos == Some(false) || ((is_qwen || is_glm4) && add_bos != Some(true)) {
+            if !is_hy4 && (add_bos == Some(false) || ((is_qwen || is_glm4) && add_bos != Some(true))) {
                 None
             } else {
                 model
                     .meta("tokenizer.ggml.bos_token_id")
                     .and_then(|v| v.as_i32())
-                    .or(Some(if is_nemochonk {
-                        TEKKEN_BOS_ID
-                    } else if is_muse {
-                        MUSE_BOS_TOKEN_ID
-                    } else {
-                        DSV41_BOS_ID
-                    }))
+                    .or_else(|| {
+                        if is_hy4 {
+                            piece_to_id
+                                .get(hy4_tags.bos)
+                                .copied()
+                                .or(Some(HY4_BOS_ID))
+                        } else if is_nemochonk {
+                            Some(TEKKEN_BOS_ID)
+                        } else if is_muse {
+                            Some(MUSE_BOS_TOKEN_ID)
+                        } else {
+                            Some(DSV41_BOS_ID)
+                        }
+                    })
             };
         let eos_id = model
             .meta("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_i32())
-            .unwrap_or(if is_qwen {
-                QWEN_IM_END_ID
-            } else if is_glm4 {
-                piece_to_id
-                    .get(GLM4_ENDOFTEXT)
-                    .copied()
-                    .unwrap_or(GLM4_ENDOFTEXT_ID)
-            } else if is_nemochonk {
-                piece_to_id
-                    .get(TEKKEN_EOS_STR)
-                    .copied()
-                    .unwrap_or(TEKKEN_EOS_ID)
-            } else if is_muse {
-                piece_to_id
-                    .get(MUSE_EOS_STR)
-                    .copied()
-                    .unwrap_or(MUSE_EOS_TOKEN_ID)
-            } else {
-                DSV41_EOS_ID
+            .unwrap_or_else(|| {
+                if is_hy4 {
+                    piece_to_id.get(hy4_tags.eos).copied().unwrap_or(HY4_EOS_ID)
+                } else if is_qwen {
+                    QWEN_IM_END_ID
+                } else if is_glm4 {
+                    piece_to_id
+                        .get(GLM4_ENDOFTEXT)
+                        .copied()
+                        .unwrap_or(GLM4_ENDOFTEXT_ID)
+                } else if is_nemochonk {
+                    piece_to_id
+                        .get(TEKKEN_EOS_STR)
+                        .copied()
+                        .unwrap_or(TEKKEN_EOS_ID)
+                } else if is_muse {
+                    piece_to_id
+                        .get(MUSE_EOS_STR)
+                        .copied()
+                        .unwrap_or(MUSE_EOS_TOKEN_ID)
+                } else {
+                    DSV41_EOS_ID
+                }
             });
-        let think_open_str = if is_qwen {
+        let think_open_str = if is_hy4 {
+            hy4_tags.think_open
+        } else if is_qwen {
             QWEN_THINK_OPEN
         } else if is_glm4 {
             GLM4_THINK_OPEN
@@ -737,7 +832,9 @@ impl Hy4Tokenizer {
         } else {
             DSV41_THINK_OPEN
         };
-        let think_close_str = if is_qwen {
+        let think_close_str = if is_hy4 {
+            hy4_tags.think_close
+        } else if is_qwen {
             QWEN_THINK_CLOSE
         } else if is_glm4 {
             GLM4_THINK_CLOSE
@@ -748,16 +845,32 @@ impl Hy4Tokenizer {
         } else {
             DSV41_THINK_CLOSE
         };
-        let think_open_id = piece_to_id.get(think_open_str).copied();
-        let think_close_id = piece_to_id.get(think_close_str).copied();
-        let tool_call_open_id = if is_qwen {
+        let think_open_id = piece_to_id.get(think_open_str).copied().or_else(|| {
+            if is_hy4 && (HY4_THINK_OPEN_ID as usize) < n_vocab {
+                Some(HY4_THINK_OPEN_ID)
+            } else {
+                None
+            }
+        });
+        let think_close_id = piece_to_id.get(think_close_str).copied().or_else(|| {
+            if is_hy4 && (HY4_THINK_CLOSE_ID as usize) < n_vocab {
+                Some(HY4_THINK_CLOSE_ID)
+            } else {
+                None
+            }
+        });
+        let tool_call_open_id = if is_hy4 {
+            piece_to_id.get(hy4_tags.tool_call_open).copied()
+        } else if is_qwen {
             piece_to_id.get(QWEN_TOOL_CALL_OPEN).copied()
         } else if is_glm4 {
             piece_to_id.get(GLM4_TOOL_CALL_OPEN).copied()
         } else {
             None
         };
-        let tool_call_close_id = if is_qwen {
+        let tool_call_close_id = if is_hy4 {
+            piece_to_id.get(hy4_tags.tool_call_close).copied()
+        } else if is_qwen {
             piece_to_id.get(QWEN_TOOL_CALL_CLOSE).copied()
         } else if is_glm4 {
             piece_to_id.get(GLM4_TOOL_CALL_CLOSE).copied()
@@ -766,7 +879,23 @@ impl Hy4Tokenizer {
         };
 
         let mut stop_tokens = vec![eos_id];
-        if is_qwen {
+        if is_hy4 {
+            for tok_str in [hy4_tags.eos, HY4_EOT_STR] {
+                if let Some(&sid) = piece_to_id.get(tok_str) {
+                    if !stop_tokens.contains(&sid) {
+                        stop_tokens.push(sid);
+                    }
+                }
+            }
+            if piece_to_id.get(HY4_EOT_STR).is_none()
+                && (HY4_EOT_ID as usize) < n_vocab
+                && is_special[HY4_EOT_ID as usize]
+                && !id_to_piece[HY4_EOT_ID as usize].is_empty()
+                && !stop_tokens.contains(&HY4_EOT_ID)
+            {
+                stop_tokens.push(HY4_EOT_ID);
+            }
+        } else if is_qwen {
             for tok_str in [QWEN_IM_END, QWEN_ENDOFTEXT] {
                 if let Some(&sid) = piece_to_id.get(tok_str) {
                     if !stop_tokens.contains(&sid) {
@@ -817,6 +946,7 @@ impl Hy4Tokenizer {
             tool_call_close_id,
             think_open_str,
             think_close_str,
+            hy4_tags,
             stop_tokens,
         })
     }
@@ -889,6 +1019,7 @@ impl Hy4Tokenizer {
             tool_call_close_id: Some(120_034),
             think_open_str: TOK_THINK_OPEN,
             think_close_str: TOK_THINK_CLOSE,
+            hy4_tags: &HY4_TAGS_OPENSOURCE,
             stop_tokens: vec![HY4_EOS_ID, HY4_EOT_ID],
         }
     }
@@ -966,6 +1097,7 @@ impl Hy4Tokenizer {
             tool_call_close_id: Some(QWEN_TOOL_CALL_CLOSE_ID),
             think_open_str: QWEN_THINK_OPEN,
             think_close_str: QWEN_THINK_CLOSE,
+            hy4_tags: &HY4_TAGS_OPENSOURCE,
             stop_tokens: vec![QWEN_IM_END_ID, QWEN_ENDOFTEXT_ID],
         }
     }
@@ -1049,6 +1181,7 @@ impl Hy4Tokenizer {
             tool_call_close_id: Some(GLM4_TOOL_CALL_CLOSE_ID),
             think_open_str: GLM4_THINK_OPEN,
             think_close_str: GLM4_THINK_CLOSE,
+            hy4_tags: &HY4_TAGS_OPENSOURCE,
             stop_tokens: vec![GLM4_ENDOFTEXT_ID, GLM4_USER_ID, GLM4_OBS_ID],
         }
     }
@@ -1128,6 +1261,7 @@ impl Hy4Tokenizer {
             tool_call_close_id: None,
             think_open_str: TEKKEN_THINK_OPEN_STR,
             think_close_str: TEKKEN_THINK_CLOSE_STR,
+            hy4_tags: &HY4_TAGS_OPENSOURCE,
             stop_tokens: vec![TEKKEN_EOS_ID],
         }
     }

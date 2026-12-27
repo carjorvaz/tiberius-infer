@@ -39,6 +39,11 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `nemochonk-flash-mxfp4-mtp` | `cand-wA6-nemochonk-flash-mxfp4-mtp` | `3f508357` | **10.873** | - | 11.75 | 12.62 | - | 118.6 | 123.9 | 21090 | 122.04 |
 | `muse-glimmer-30b-q4k` | `base-w3-muse-glimmer-30b-q4k` | `79fdf853` | **46.618** | - | 35.24 | 67.37 | - | 973.8 | 783.6 | 17452 | 17.00 |
 | `muse-glimmer-30b-q4k-dflash2` | `cand-wA81-muse-glimmer-30b-q4k-dflash2` | `81485697` | **44.333** | - | 32.83 | 65.44 | - | 906.4 | 750.8 | 19692 | 9.63 |
+| `hy41-flash-q5km-dfly21` | `base-wA112-hy41-flash-q5km-dfly21` | `78d16713` | **17.050** | - | 19.04 | 20.81 | - | 126.0 | 131.4 | 21082 | 99.75 |
+| `hy41-flash-ista-q3ks-off` | `base-wA112-hy41-flash-ista-q3ks-off` | `78d16713` | **18.419** | - | 17.05 | 28.57 | - | 130.1 | 134.6 | 21072 | 59.87 |
+| `hy41-flash-ista-q3ks-dfly21` | `base-wA112-hy41-flash-ista-q3ks-dfly21` | `78d16713` | **21.828** | - | 23.54 | 29.16 | - | 128.8 | 133.2 | 21080 | 60.26 |
+| `hy41-flash-ista-q2kxl-off` | `base-wA112-hy41-flash-ista-q2kxl-off` | `78d16713` | **19.927** | - | 17.89 | 32.02 | - | 135.6 | 139.5 | 21072 | 51.23 |
+| `hy41-flash-ista-q2kxl-dfly21` | `base-wA112-hy41-flash-ista-q2kxl-dfly21` | `78d16713` | **23.987** | - | 25.55 | 32.85 | - | 133.8 | 137.6 | 21082 | 51.52 |
 
 ## Quant-Fidelity & Intelligence x Speed Pareto
 
@@ -61,7 +66,12 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `dsv41-http-off` | `IQ2_XXS` | 26.80 | - | - | - | 72.0 | 72.0 | 19.30 | dominated |
 | `dsv41-http-hybrid` | `IQ2_XXS` | 26.63 | - | - | - | 72.0 | 72.0 | 19.17 | dominated |
 | `hy4-sq128-dfly2` | `SQ-128` | 27.55 | - | - | - | 68.0 | 68.0 | 18.73 | dominated |
+| `hy41-flash-ista-q2kxl-dfly21` | `GSQ-RCO-Q2_K_XL` | 25.55 | - | - | - | 72.0 | 72.0 | 18.40 | dominated |
+| `hy41-flash-ista-q3ks-dfly21` | `GSQ-RCO-Q3_K_S` | 23.54 | - | - | - | 72.0 | 72.0 | 16.95 | dominated |
 | `hy4-sq128-off` | `SQ-128` | 24.37 | - | - | - | 68.0 | 68.0 | 16.57 | dominated |
+| `hy41-flash-q5km-dfly21` | `Q5_K_M` | 19.04 | - | - | - | 72.0 | 72.0 | 13.71 | dominated |
+| `hy41-flash-ista-q2kxl-off` | `GSQ-RCO-Q2_K_XL` | 17.89 | - | - | - | 72.0 | 72.0 | 12.88 | dominated |
+| `hy41-flash-ista-q3ks-off` | `GSQ-RCO-Q3_K_S` | 17.05 | - | - | - | 72.0 | 72.0 | 12.28 | dominated |
 | `nemochonk-flash-mxfp4-mtp` | `MXFP4` | 11.75 | 0.0213 | 0.95% | 0.9964 | 78.0 | 71.2 | 8.37 | dominated |
 | `nemochonk-flash-mxfp4` | `MXFP4` | 10.82 | 0.0213 | 0.95% | 0.9964 | 78.0 | 71.2 | 7.70 | dominated |
 | `dsv41-1214-ud-iq3xxs-hybrid` | `UD-IQ3_XXS` | 7.59 | - | - | - | 76.5 | 76.5 | 5.81 | dominated |
@@ -352,3 +362,33 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | 1 | 2026-12-22 | `rej-wA6-muse-glimmer-30b-gsq-iq3s-dflash2` | `3f508357` | `rejected` | 31.348 | base | 19.68 | 44.79 | - | 883.6 | 730.6 | FAIL | Wave A6 Stage 3 live bring-up of Muse-Glimmer-1.5-30B ISTA GSQ-RCO-IQ3_S + 5L DFlash-2 Q4_K (11/11 GSQ-RCO sm_75 kernels 0-spill, 0/0 compute-sanitizer, host BF16 token_embd [embd_gpu=false], max_logit_diff=0.0, DFlash-2 exact, 8/8 HTTP gates PASS, flags=[]): REJECTED on provisional fidelity cap (kld_mean=0.081138 > 0.0500 vs UD-Q4_K_XL ref, not BF16; dPPL=+0.97%, cos=0.98995, top1=86.02%; cap NOT relaxed) + verify/m1 kernel speed: score=31.348, c1=19.68, sust=20.42, c4=44.79, 4K=883.6, 32K=730.6, d_ms=20.9ms, v_ms=149.6ms, spec_acc=34.19%, VRAM=15410 MiB (-4.18 GiB vs Q4_K+DFlash2!), SysRAM=14.38 GiB, zone_b=0.0. Wave A7 queues cuBLAS FP16 TC m=5..16 verify + 2-row/warp dp4a _m1 kernels. |
 | 2 | 2026-12-23 | `rej-wA7-muse-glimmer-30b-gsq-iq3s-dflash2` | `79831e8d` | `rejected` | 31.895 | base | 20.05 | 46.01 | - | 883.8 | 729.7 | FAIL | Wave A7-rev2 Muse-Glimmer-1.5-30B ISTA GSQ-RCO-IQ3_S + 5L DFlash-2 Q4_K (0 B SMEM barrier-free GSQ-RCO GEMVs, 0/0 sanitizer): score=31.895 (+1.74% vs A6 31.348), c1=20.05, sust=19.63, c4=46.01, 4K=883.8, 32K=729.7, d_ms=14.76ms (-29%), v_ms=146.8ms, spec_acc=35.64%, VRAM=15432 MiB, zone_b=0.0. REJECTED on GATE_REASONING_FAIL (r=1794, c=0 at temp=0.6) + provisional kld=0.081138 > 0.05 cap. |
+
+### `hy41-flash-q5km-dfly21` — Hy4.1-flash Q5_K_M + DFly2.1 (spec)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-27 | `base-wA112-hy41-flash-q5km-dfly21` | `78d16713` | `baseline` | 17.050 | base | 19.04 | 20.81 | - | 126.0 | 131.4 | PASS | Wave A11.2 Stage 3 Xylolabs Hy4.1-flash Q5_K_M (105.58 GiB zroot + 33.19 GiB IQ4_NL Engram + 0.49 GiB DFly2.1-Q4_K_M GGUF, 1198/1198 0-spill, 15/15 ZMM_RSP=0, 90/90 128-seed DST, 31/31 Miri 0 UB, 0/0 compute-sanitizer 12.9.79, numactl --membind=0): score=17.050, c1=19.04 (20.94 pk), sust=16.27, c4=20.81, 4K=126.0 (+15.4% vs A11.1 via 39.7x attn_router_s speedup), 32K=131.4 (+15.7%), ttft=646.3ms, startup=298.17s cold, acc=52.59% (mean_k=4.75, 3.50 tok/step, 5.94s dfly), vhit=11.56% (2446 slots), r4hit=100%, VRAM=21082 MiB, SysRAM=99.75 GiB (VmHWM=116.50 GiB), zb=0.0, Optane=75.0C (5/5 ok), DDR4=75C, 8/8 HTTP gates + 4K/32K 3/3 needles + radix(1360/1374) + greedy(exact=true) PASS. |
+
+### `hy41-flash-ista-q3ks-off` — Hy4.1-flash ISTA GSQ-RCO Q3_K_S + Engram (draft=off)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-27 | `base-wA112-hy41-flash-ista-q3ks-off` | `78d16713` | `baseline` | 18.419 | base | 17.05 | 28.57 | - | 130.1 | 134.6 | PASS | Wave A11.2 Stage 3 ISTA-DASLab Hy4.1-flash GSQ-RCO Q3_K_S (63.95 GiB zroot + 33.19 GiB IQ4_NL Engram, draft=off, 1198/1198 0-spill, 15/15 ZMM_RSP=0, 90/90 128-seed DST, 31/31 Miri 0 UB, 0/0 compute-sanitizer 12.9.79, numactl --membind=0): score=18.419, c1=17.05 (17.09 pk), sust=16.51, c4=28.57, 4K=130.1, 32K=134.6, ttft=515.4ms, startup=293.9s cold (9.33s warm ARC), vhit=17.94% (3809 slots), r4hit=100%, VRAM=21072 MiB, SysRAM=59.87 GiB (VmHWM=139.41 GiB), zb=0.0, Optane=75.0C (5/5 ok), DDR4=75C, 8/8 HTTP gates + 4K/32K 3/3 needles + radix(1360/1374) + greedy(exact=true) PASS. |
+
+### `hy41-flash-ista-q3ks-dfly21` — Hy4.1-flash ISTA GSQ-RCO Q3_K_S + DFly2.1 (spec)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-27 | `base-wA112-hy41-flash-ista-q3ks-dfly21` | `78d16713` | `baseline` | 21.828 | base | 23.54 | 29.16 | - | 128.8 | 133.2 | PASS | Wave A11.2 Stage 3 ISTA-DASLab Hy4.1-flash GSQ-RCO Q3_K_S (63.95 GiB zroot + 33.19 GiB IQ4_NL Engram + 0.49 GiB DFly2.1-Q4_K_M GGUF, 1198/1198 0-spill, 15/15 ZMM_RSP=0, 90/90 128-seed DST, 31/31 Miri 0 UB, 0/0 compute-sanitizer 12.9.79, numactl --membind=0): score=21.828 (+18.5% vs off), c1=23.54 (26.61 pk, +38.1% vs off), sust=20.58, c4=29.16, 4K=128.8, 32K=133.2, ttft=535.1ms, startup=293.9s cold (10.04s warm ARC), acc=48.78% (mean_k=4.73, 3.31 tok/step, 5.32s dfly), vhit=17.24% (3665 slots), r4hit=100%, VRAM=21080 MiB, SysRAM=60.26 GiB (VmHWM=139.92 GiB), zb=0.0, Optane=75.0C (5/5 ok), DDR4=75C, 8/8 HTTP gates + 4K/32K 3/3 needles + radix + greedy(exact=true) PASS. |
+
+### `hy41-flash-ista-q2kxl-off` — Hy4.1-flash ISTA GSQ-RCO Q2_K_XL + Engram (draft=off)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-27 | `base-wA112-hy41-flash-ista-q2kxl-off` | `78d16713` | `baseline` | 19.927 | base | 17.89 | 32.02 | - | 135.6 | 139.5 | PASS | Wave A11.2 Stage 3 ISTA-DASLab Hy4.1-flash GSQ-RCO Q2_K_XL (54.88 GiB FSDAX /optane-pool + 33.19 GiB IQ4_NL Engram, draft=off, native nixos-26.11 LLVM 23.1.6 + CUDA 13.5, 1198/1198 0-spill incl. 81/81 hy4_gguf_sm75, 15/15 ZMM_RSP=0, 0 VBMI, 90/90 128-seed DST, 31/31 Miri 0 UB, 0/0 compute-sanitizer 12.9.79, numactl --membind=0): score=19.927, c1=17.89 (18.01 pk), sust=17.36, c4=32.02, 4K=135.6, 32K=139.5, ttft=498.8ms, startup=12.29s, vhit=20.89% (4541 slots), r4hit=100%, VRAM=21072 MiB, SysRAM=51.23 GiB (VmHWM=121.56 GiB), zb=0.0, Optane=75.0C (5/5 ok), DDR4=75C, 8/8 HTTP gates + 4K/32K 3/3 needles + radix(1360/1374) + greedy_repeat(exact=true) PASS. |
+
+### `hy41-flash-ista-q2kxl-dfly21` — Hy4.1-flash ISTA GSQ-RCO Q2_K_XL + DFly2.1 (spec)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-27 | `base-wA112-hy41-flash-ista-q2kxl-dfly21` | `78d16713` | `baseline` | 23.987 | base | 25.55 | 32.85 | - | 133.8 | 137.6 | PASS | Wave A11.2 Stage 3 ISTA-DASLab Hy4.1-flash GSQ-RCO Q2_K_XL (54.88 GiB FSDAX + 33.19 GiB IQ4_NL Engram + 0.49 GiB DFly2.1-Q4_K_M GGUF, fuse012 + rank-128 logit_correction, 1198/1198 0-spill, 15/15 ZMM_RSP=0, 90/90 128-seed DST, 31/31 Miri 0 UB, 0/0 compute-sanitizer 12.9.79, numactl --membind=0): score=23.987 (+20.4% vs off), c1=25.55 (27.35 pk, +42.8% vs off), sust=22.73, c4=32.85, 4K=133.8, 32K=137.6, ttft=525.7ms, startup=12.87s, acc=52.79% (mean_k=4.69, 3.47 tok/step, 4.63s dfly), vhit=20.12% (4371 slots), r4hit=100%, VRAM=21082 MiB, SysRAM=51.52 GiB (VmHWM=122.08 GiB), zb=0.0, Optane=74.0C (5/5 ok), DDR4=74C, 8/8 HTTP gates + 4K/32K 3/3 needles + radix + greedy(exact=true) PASS. |

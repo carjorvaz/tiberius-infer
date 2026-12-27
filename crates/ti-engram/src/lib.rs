@@ -1,7 +1,16 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod donor_bpe;
+pub mod gguf_engram;
 pub mod graft;
+
+pub use gguf_engram::{
+    dequant_bf16_row, dequant_bf16_row_scalar, dequant_f16_row, dequant_f32_row,
+    dequant_f8_e4m3_row, dequant_f8_e4m3_row_scalar, dequant_gguf_engram_row, dequant_iq4_nl_row,
+    dequant_iq4_nl_row_scalar, dequant_q8_0_row, dequant_q8_0_row_scalar,
+    is_supported_gguf_engram_dtype, GgufEngramReader, GGUF_ENGRAM_PREFETCH_DIST,
+    GGUF_ENGRAM_TENSOR_NAME, KVALUES_IQ4NL, KVALUES_IQ4NL_F32,
+};
 
 use std::path::Path;
 use ti_format::{EngramCfg, MmapFile, StrataFile, StrataProfile};
