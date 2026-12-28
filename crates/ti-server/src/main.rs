@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ti_cpu::signal::install_shutdown_handler;
+use ti_dsv41::config::DSV41_YOCO_MIN_KEEP;
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
 use ti_format::gguf::GgufModel;
@@ -27,6 +28,9 @@ use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::Hy4GpuRuntime;
 use ti_inkling2::config::{Inkling2KvQuant, Inkling2RuntimeConfig, INKLING2_VRAM_HARD_CAP_MIB};
 use ti_kv::KvDtype;
+use ti_moe::cassette::{
+    validate_cassette_beta, validate_cassette_name, CassetteBiasTable, CassetteFile,
+};
 use ti_muse::config::{
     MuseKvQuant, MuseRuntimeConfig, DFLASH2_DEFAULT_BLOCK_SIZE, MUSE_VRAM_TARGET_CAP_MIB,
 };
@@ -34,7 +38,7 @@ use ti_nemochonk::config::{
     NemoChonkCachePriorMode, NemoChonkEngramConfig, NemoChonkKvQuant, NemoChonkRuntimeConfig,
     NemoChonkTrunkQuant, NemoChonkVariant, NEMOCHONK_MTP_MAX_DEPTH,
 };
-use ti_qwen4::config::{Qwen4KvQuant, Qwen4RuntimeConfig, MAX_DFLASH2_K};
+use ti_qwen4::config::{Qwen4KvQuant, Qwen4RuntimeConfig, Qwen4Variant, MAX_DFLASH2_K};
 use ti_qwen4::runtime::{Qwen4Engine, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use ti_sched::{
     MockModelRunner, SchedulerConfig, CONTRASTIVE_BETA_MAX, DEFAULT_THINK_WRAP_FRAC,
@@ -42,8 +46,8 @@ use ti_sched::{
 use ti_server::dsv41_runner::Dsv41ModelRunner;
 use ti_server::glm53_runner::Glm53ModelRunner;
 use ti_server::http::{
-    serve, EngineHandle, ServerConfig, ServerEngramConfig, ServerLoraConfig, ServerOrthoProjConfig,
-    ServerRouterSteerConfig, MAX_ENGINE_QUEUE,
+    serve, EngineHandle, ServerCassetteConfig, ServerConfig, ServerEngramConfig, ServerLoraConfig,
+    ServerOrthoProjConfig, ServerRouterSteerConfig, MAX_ENGINE_QUEUE,
 };
 use ti_server::hy4_gguf_runner::Hy4GgufModelRunner;
 use ti_server::inkling2_runner::Inkling2ModelRunner;
@@ -145,6 +149,10 @@ fn print_help() {
            --router-steer-strength <F> Default router steer strength in 0.0..=10.0 (default: GGUF metadata / 1.0)\n\
            --router-steer-alias <NAME> Served model alias activating SteerMoE (default: <model-id>-steered)\n\
            --router-steer-default-on   Activate SteerMoE on base <model-id> alias by default (default: off)\n\
+           --cassette <[NAME=]PATH>    Optional in-RAM TICASST1/QWEN4PT1 router bias cassette (DeepSeek-V4.1, repeatable)\n\
+           --cassette-beta <F32>       Default cassette router bias scale in -10.0..=10.0 (default: 1.0)\n\
+           --cassette-default-on       Activate loaded cassette on requests without explicit cassette field (default: off)\n\
+           --yoco-keep <N>             Opt-in DeepSeek-V4.1 YOCO L20 compaction tail tokens (0=off or >=128; e.g. 140)\n\
            --decode-pcie-auto          Auto-balance Qwen4/QFN decode miss PCIe vs CPU split (default: on)\n\
            --no-decode-pcie-auto       Disable Qwen4/QFN decode miss PCIe auto-balancing\n\
            --dsa-kv-host               Keep Hy4 DSA KV in Zone-B host-mapped UVA RAM (saves VRAM at >=256K)\n\
@@ -431,6 +439,10 @@ fn run() -> Result<(), (i32, String)> {
     let mut router_steer_strength: Option<f32> = None;
     let mut router_steer_alias: Option<String> = None;
     let mut router_steer_default_on = false;
+    let mut cassette_specs: Vec<(Option<String>, PathBuf)> = Vec::new();
+    let mut cassette_beta_override: Option<f32> = None;
+    let mut cassette_default_on = false;
+    let mut yoco_keep_override: Option<usize> = None;
     let mut verify_tok: Option<String> = None;
 
     let mut i = 1usize;
@@ -919,6 +931,39 @@ fn run() -> Result<(), (i32, String)> {
             "--router-steer-default-on" => {
                 router_steer_default_on = true;
             }
+            "--cassette" => {
+                let raw = req_arg(&args, &mut i, "--cassette").map_err(|e| (2, e))?;
+                let (name_opt, path_str) = match raw.split_once('=') {
+                    Some((n, p)) if !n.is_empty() && !p.is_empty() => {
+                        validate_cassette_name(n).map_err(|e| (2, format!("--cassette: {e}")))?;
+                        (Some(n.to_string()), p)
+                    }
+                    _ => (None, raw),
+                };
+                if path_str.trim().is_empty() {
+                    return Err((2, "--cassette requires a non-empty path".to_string()));
+                }
+                cassette_specs.push((name_opt, PathBuf::from(path_str)));
+            }
+            "--cassette-beta" => {
+                let raw = parse_finite_f32(&args, &mut i, "--cassette-beta")
+                    .map_err(|e| (2, e))?;
+                cassette_beta_override =
+                    Some(validate_cassette_beta(raw).map_err(|e| (2, format!("--cassette-beta: {e}")))?);
+            }
+            "--cassette-default-on" => {
+                cassette_default_on = true;
+            }
+            "--yoco-keep" => {
+                let v: usize = parse_arg(&args, &mut i, "--yoco-keep").map_err(|e| (2, e))?;
+                if v > 0 && v < DSV41_YOCO_MIN_KEEP {
+                    return Err((
+                        2,
+                        format!("--yoco-keep must be 0 (off) or >= {DSV41_YOCO_MIN_KEEP} (got {v})"),
+                    ));
+                }
+                yoco_keep_override = Some(v);
+            }
             "--mock" => {
                 set_model_target(&mut model_target, ModelTarget::Mock)?;
             }
@@ -1234,7 +1279,7 @@ fn run() -> Result<(), (i32, String)> {
                     path: gp,
                     tokenizer_dir,
                 },
-                Some("qwen4exp") => ResolvedModelTarget::Qwen4Gguf(gp),
+                Some("qwen4exp" | "qwen35moe") => ResolvedModelTarget::Qwen4Gguf(gp),
                 Some("nemochonk") => ResolvedModelTarget::NemoChonkGguf(gp),
                 Some("muse-glimmer") => ResolvedModelTarget::MuseGguf(gp),
                 Some("inkling2_loop" | "inkling2") => ResolvedModelTarget::Inkling2Gguf(gp),
@@ -1389,6 +1434,26 @@ fn run() -> Result<(), (i32, String)> {
         ),
         None => None,
     };
+    let any_cassette_cli =
+        !cassette_specs.is_empty() || cassette_beta_override.is_some() || cassette_default_on;
+    if any_cassette_cli && !matches!(resolved_target, ResolvedModelTarget::Dsv41Gguf(_)) {
+        return Err((
+            2,
+            "--cassette* flags are currently supported only for DeepSeek-V4.1 (--gguf)".to_string(),
+        ));
+    }
+    if cassette_specs.is_empty() && (cassette_beta_override.is_some() || cassette_default_on) {
+        return Err((
+            2,
+            "--cassette-beta/--cassette-default-on requires at least one --cassette <[NAME=]PATH>".to_string(),
+        ));
+    }
+    if yoco_keep_override.is_some() && !matches!(resolved_target, ResolvedModelTarget::Dsv41Gguf(_)) {
+        return Err((
+            2,
+            "--yoco-keep is supported only for DeepSeek-V4.1 (--gguf)".to_string(),
+        ));
+    }
 
     let addr = format!("{host}:{port}");
     let listener =
@@ -1527,7 +1592,13 @@ fn run() -> Result<(), (i32, String)> {
             let chunk = prefill_chunk
                 .unwrap_or(PREFILL_CHUNK_MAX)
                 .clamp(16, PREFILL_CHUNK_MAX);
-            let default_model_id = if tok.dialect == ChatDialect::Qwen4 {
+            let default_model_id = if rt.variant == Qwen4Variant::Qwen35Moe {
+                if rt.cfg.n_layer >= 48 {
+                    "ornith-1.5-122b-a10b"
+                } else {
+                    "ornith-1.5-35b-a3b"
+                }
+            } else if tok.dialect == ChatDialect::Qwen4 {
                 "qwen4-35b-a3b"
             } else {
                 "qwen3.8-flash-next"
@@ -1623,6 +1694,9 @@ fn run() -> Result<(), (i32, String)> {
             if layer_major_prefill {
                 rt.runtime_cfg.layer_major_prefill = true;
             }
+            if let Some(yk) = yoco_keep_override {
+                rt.runtime_cfg.yoco_prefill_keep = yk;
+            }
             if let Some(ref basis) = loaded_decensor_basis {
                 rt.attach_ortho_proj(basis, decensor_mode_override)
                     .map_err(|e| (1, format!("Dsv41Runtime::attach_ortho_proj failed: {e}")))?;
@@ -1631,6 +1705,60 @@ fn run() -> Result<(), (i32, String)> {
                 rt.attach_router_steer(steer)
                     .map_err(|e| (1, format!("Dsv41Runtime::attach_router_steer failed: {e}")))?;
             }
+            let cassette_cfg = if !cassette_specs.is_empty() {
+                let mut loaded_files = Vec::with_capacity(cassette_specs.len());
+                let mut loaded_names = Vec::with_capacity(cassette_specs.len());
+                for (name_opt, cpath) in &cassette_specs {
+                    let bytes = std::fs::read(cpath).map_err(|e| {
+                        (1, format!("read --cassette {}: {e}", cpath.display()))
+                    })?;
+                    let cf = CassetteFile::parse_and_validate(
+                        &bytes,
+                        None,
+                        rt.cfg.block_count,
+                        rt.cfg.n_expert,
+                    )
+                    .map_err(|e| {
+                        (1, format!("parse --cassette {}: {e}", cpath.display()))
+                    })?;
+                    let resolved_name = if let Some(n) = name_opt {
+                        n.clone()
+                    } else {
+                        let stem = cpath
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("cassette");
+                        validate_cassette_name(stem)
+                            .map_err(|e| (2, format!("invalid cassette stem '{stem}': {e}")))?;
+                        stem.to_string()
+                    };
+                    if !loaded_names.contains(&resolved_name) {
+                        loaded_names.push(resolved_name);
+                    }
+                    loaded_files.push(cf);
+                }
+                let table = CassetteBiasTable::from_cassettes(
+                    &loaded_files,
+                    rt.cfg.block_count,
+                    rt.cfg.n_expert,
+                )
+                .map_err(|e| (1, format!("build cassette bias table: {e}")))?;
+                rt.attach_cassette_bias_table(&table)
+                    .map_err(|e| (1, format!("Dsv41Runtime::attach_cassette_bias_table failed: {e}")))?;
+                let default_beta = cassette_beta_override.unwrap_or(1.0);
+                if cassette_default_on && default_beta != 0.0 {
+                    rt.set_default_cassette_beta(default_beta)
+                        .map_err(|e| (2, e))?;
+                }
+                Some(ServerCassetteConfig {
+                    names: loaded_names,
+                    cassette_hash: rt.cassette_hash(),
+                    default_beta,
+                    default_on: cassette_default_on,
+                })
+            } else {
+                None
+            };
             if !rt.has_router_steer()
                 && (router_steer_alias.is_some()
                     || router_steer_strength.is_some()
@@ -1752,13 +1880,27 @@ fn run() -> Result<(), (i32, String)> {
                     )
                 })
                 .unwrap_or_else(|| "off".to_string());
+            let cassette_label = cassette_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "[{}] (beta={:.2}, default_on={}, vram={:.1}KiB)",
+                        c.names.join(","),
+                        c.default_beta,
+                        c.default_on,
+                        rt.cassette_vram_bytes() as f64 / 1024.0
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
             eprintln!(
-                "[ti-server] loaded GGUF {} | model={} | lora={} | decensor={} | steer={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | layer_major={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded GGUF {} | model={} | lora={} | decensor={} | steer={} | cassette={} | yoco_keep={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | layer_major={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 lora_label,
                 decensor_label,
                 steer_label,
+                cassette_label,
+                rt.runtime_cfg.yoco_prefill_keep,
                 total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 vram_experts_loaded,
                 gguf_slots,
@@ -1800,6 +1942,9 @@ fn run() -> Result<(), (i32, String)> {
             .map_err(|e| (1, e))?;
             if contrastive_beta > 0.0 {
                 engine.set_default_contrastive_beta(contrastive_beta);
+            }
+            if let Some(ccfg) = cassette_cfg {
+                engine.set_cassette_config(ccfg);
             }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);

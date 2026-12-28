@@ -845,6 +845,7 @@ impl Dsv41Runtime {
                 ortho_proj: None,
                 ortho_proj_host: None,
                 router_steer: None,
+                cassette_bias: None,
             });
         }
 
@@ -1501,6 +1502,7 @@ impl Dsv41Runtime {
             ],
             gpu_breakdown,
             dspark_main_hidden: None,
+            dspark_captured_tokens: 0,
             dspark_r4_preload,
             _cublas: cublas,
             stream,
@@ -1651,6 +1653,20 @@ impl Dsv41Runtime {
             router_steer_vram_bytes: 0,
             pending_row_steer_scales: Vec::with_capacity(max_chunk),
             default_steer_scale: 0.0,
+            cassette_active: false,
+            cassette_hash: 0,
+            cassette_active_layers: 0,
+            cassette_vram_bytes: 0,
+            pending_row_cassette_betas: Vec::new(),
+            default_cassette_beta: 0.0,
+            d_cassette_betas: None,
+            pin_cassette_betas: None,
+            short_followup_graph_steps: 0,
+            ced_yoco_skipped_layers: 0,
+            greedy_argmax_4b_steps: 0,
+            active_prefill_raw_valid_start: 0,
+            active_prefill_skip_l20_comp: false,
+            active_prompt_end_pos: None,
             extract_last_tok_residuals: None,
             exp_pairs,
             gpu_hits: Vec::with_capacity(cfg.n_expert),
@@ -1693,6 +1709,7 @@ impl Dsv41Runtime {
             + self.lora_vram_bytes
             + self.ortho_proj_vram_bytes
             + self.router_steer_vram_bytes
+            + self.cassette_vram_bytes
             + self.kv.total_vram_bytes()
             + extra_kv_bytes
             + self.vcache.total_vram_bytes

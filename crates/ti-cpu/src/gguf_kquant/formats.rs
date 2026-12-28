@@ -4,6 +4,7 @@ pub const QK_K: usize = 256;
 pub const QK_Q8_0: usize = 32;
 pub const QK_Q4_0: usize = 32;
 pub const QK_IQ4_NL: usize = 32;
+pub const QK_MXFP4: usize = 32;
 pub const BLOCK_Q2_K_BYTES: usize = 84;
 pub const BLOCK_Q3_K_BYTES: usize = 110;
 pub const BLOCK_Q4_K_BYTES: usize = 144;
@@ -13,6 +14,7 @@ pub const BLOCK_IQ4_XS_BYTES: usize = 136;
 pub const BLOCK_IQ4_NL_BYTES: usize = 18;
 pub const BLOCK_Q8_0_BYTES: usize = 34;
 pub const BLOCK_Q4_0_BYTES: usize = 18;
+pub const BLOCK_MXFP4_BYTES: usize = 17;
 pub const R4_GROUP: usize = 4;
 pub const HY4_ROUTED_SWIGLU_LIMIT: f32 = 10.0;
 
@@ -23,6 +25,24 @@ pub const KVALUES_IQ4NL: [i8; 16] = [
 pub const KVALUES_IQ4NL_BIASED_U8: [u8; 16] = [
     1, 24, 45, 63, 79, 93, 106, 118, 129, 141, 153, 166, 181, 197, 217, 241,
 ];
+
+pub const KVALUES_MXFP4_X2: [i8; 16] = [
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+];
+
+pub const KVALUES_MXFP4_X2_BIASED_U8: [u8; 16] = [
+    12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
+];
+
+#[inline(always)]
+pub const fn e8m0_to_fp32_half(e: u8) -> f32 {
+    let bits = if e < 2 {
+        0x0020_0000u32 << (e as u32)
+    } else {
+        ((e - 1) as u32) << 23
+    };
+    f32::from_bits(bits)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -771,6 +791,22 @@ pub fn dequantize_row_iq4_nl(raw: &[u8], out: &mut [f32]) {
     }
 }
 
+pub fn dequantize_row_mxfp4(raw: &[u8], out: &mut [f32]) {
+    assert_eq!(out.len() % QK_MXFP4, 0);
+    let nb = out.len() / QK_MXFP4;
+    assert_eq!(raw.len(), nb * BLOCK_MXFP4_BYTES);
+    for (bi, dst) in out.chunks_exact_mut(QK_MXFP4).enumerate() {
+        let blk = &raw[bi * BLOCK_MXFP4_BYTES..(bi + 1) * BLOCK_MXFP4_BYTES];
+        let d = e8m0_to_fp32_half(blk[0]);
+        let qs = &blk[1..17];
+        for j in 0..16 {
+            let b = qs[j];
+            dst[j] = d * (KVALUES_MXFP4_X2[(b & 0x0f) as usize] as f32);
+            dst[16 + j] = d * (KVALUES_MXFP4_X2[(b >> 4) as usize] as f32);
+        }
+    }
+}
+
 pub fn dequantize_row_q2_k(raw: &[u8], out: &mut [f32]) {
     assert_eq!(out.len() % QK_K, 0);
     let nb = out.len() / QK_K;
@@ -989,6 +1025,7 @@ pub fn dequantize_row_any(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<(
         GgmlType::Q8_0 => dequantize_row_q8_0(raw, out),
         GgmlType::Q4_0 => dequantize_row_q4_0(raw, out),
         GgmlType::IQ4_NL => dequantize_row_iq4_nl(raw, out),
+        GgmlType::MXFP4 => dequantize_row_mxfp4(raw, out),
         GgmlType::Q2_K => dequantize_row_q2_k(raw, out),
         GgmlType::Q3_K => dequantize_row_q3_k(raw, out),
         GgmlType::Q4_K => dequantize_row_q4_k(raw, out),
@@ -1249,6 +1286,25 @@ pub fn dot_q8_0_q8_0_scalar(raw_w: &[u8], y: &[BlockQ8_0Act]) -> f32 {
     sumf
 }
 
+pub fn dot_mxfp4_q8_0_scalar(raw_w: &[u8], y: &[BlockQ8_0Act]) -> f32 {
+    let nb = y.len();
+    assert_eq!(raw_w.len(), nb * BLOCK_MXFP4_BYTES);
+    let mut sumf = 0.0f32;
+    for (bi, yb) in y.iter().enumerate() {
+        let blk = &raw_w[bi * BLOCK_MXFP4_BYTES..(bi + 1) * BLOCK_MXFP4_BYTES];
+        let d = e8m0_to_fp32_half(blk[0]);
+        let qs = &blk[1..17];
+        let mut sumi = 0i32;
+        for j in 0..16 {
+            let b = qs[j];
+            sumi += (KVALUES_MXFP4_X2[(b & 0x0f) as usize] as i32) * (yb.qs[j] as i32);
+            sumi += (KVALUES_MXFP4_X2[(b >> 4) as usize] as i32) * (yb.qs[16 + j] as i32);
+        }
+        sumf += d * yb.d * (sumi as f32);
+    }
+    sumf
+}
+
 pub fn dot_row_any_f32(ty: GgmlType, raw: &[u8], x: &[f32]) -> Result<f32, String> {
     let n = x.len();
     let expected = ty
@@ -1341,6 +1397,24 @@ pub fn dot_row_any_f32(ty: GgmlType, raw: &[u8], x: &[f32]) -> Result<f32, Strin
                 for j in 0..16 {
                     sub += (KVALUES_IQ4NL[(qs[j] & 0x0f) as usize] as f64) * (xs[j] as f64);
                     sub += (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f64) * (xs[16 + j] as f64);
+                }
+                acc += d * sub;
+            }
+            Ok(acc as f32)
+        }
+        GgmlType::MXFP4 => {
+            let nb = n / QK_MXFP4;
+            let mut acc = 0.0f64;
+            for bi in 0..nb {
+                let blk = &raw[bi * BLOCK_MXFP4_BYTES..(bi + 1) * BLOCK_MXFP4_BYTES];
+                let d = e8m0_to_fp32_half(blk[0]) as f64;
+                let qs = &blk[1..17];
+                let xs = &x[bi * QK_MXFP4..(bi + 1) * QK_MXFP4];
+                let mut sub = 0.0f64;
+                for j in 0..16 {
+                    let b = qs[j];
+                    sub += (KVALUES_MXFP4_X2[(b & 0x0f) as usize] as f64) * (xs[j] as f64);
+                    sub += (KVALUES_MXFP4_X2[(b >> 4) as usize] as f64) * (xs[16 + j] as f64);
                 }
                 acc += d * sub;
             }

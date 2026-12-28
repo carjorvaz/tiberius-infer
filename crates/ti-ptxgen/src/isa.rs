@@ -334,6 +334,7 @@ pub enum SpecialReg {
     CtaidX,
     CtaidY,
     NctaidX,
+    NctaidY,
     LaneId,
 }
 
@@ -346,6 +347,7 @@ impl SpecialReg {
             Self::CtaidX => "%ctaid.x",
             Self::CtaidY => "%ctaid.y",
             Self::NctaidX => "%nctaid.x",
+            Self::NctaidY => "%nctaid.y",
             Self::LaneId => "%laneid",
         }
     }

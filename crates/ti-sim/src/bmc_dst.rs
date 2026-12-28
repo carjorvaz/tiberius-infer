@@ -2390,6 +2390,7 @@ pub use crate::ortho_proj_oracle::run_bmc_ortho_proj;
 pub use crate::ptxgen_oracle::run_bmc_ptxgen;
 pub use crate::router_steer_oracle::run_bmc_router_steer;
 pub use crate::wave_a10_oracle::run_bmc_wave_a10;
+pub use crate::wave_a13a_oracle::run_bmc_wave_a13a;
 
 pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
@@ -2412,7 +2413,8 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let hy41_gguf = run_bmc_hy41_gguf()?;
     let nc_col_wdown = run_bmc_nemochonk_col_wdown()?;
     let ptxgen = run_bmc_ptxgen()?;
-    report.seeds_run = 19;
+    let wave_a13a = run_bmc_wave_a13a()?;
+    report.seeds_run = 20;
     report.ticks_total = kv.transitions_checked
         + sched.transitions_checked
         + moe.transitions_checked
@@ -2431,7 +2433,8 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + wave_a10.transitions_checked
         + hy41_gguf.transitions_checked
         + nc_col_wdown.transitions_checked
-        + ptxgen.transitions_checked;
+        + ptxgen.transitions_checked
+        + wave_a13a.transitions_checked;
     report.checks_passed = kv.checks_passed
         + sched.checks_passed
         + moe.checks_passed
@@ -2450,6 +2453,7 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + wave_a10.checks_passed
         + hy41_gguf.checks_passed
         + nc_col_wdown.checks_passed
-        + ptxgen.checks_passed;
+        + ptxgen.checks_passed
+        + wave_a13a.checks_passed;
     Ok(report)
 }

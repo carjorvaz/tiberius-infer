@@ -287,6 +287,7 @@ pub(super) fn verify_wave12_sm75_kernels(
             let mut zi = d_z.as_device_ptr();
             let mut sn = d_sn.as_device_ptr();
             let mut yq = 0u64;
+            let mut gsilu = 0i32;
             let mut p4 = [
                 &mut oo as *mut u64 as *mut c_void,
                 &mut zi as *mut u64 as *mut c_void,
@@ -296,6 +297,7 @@ pub(super) fn verify_wave12_sm75_kernels(
                 &mut mi as *mut i32 as *mut c_void,
                 &mut hvi as *mut i32 as *mut c_void,
                 &mut e as *mut f32 as *mut c_void,
+                &mut gsilu as *mut i32 as *mut c_void,
             ];
             // SAFETY: Argument types match k_gdn_gated_rmsnorm_q8_1 ABI.
             unsafe {
@@ -349,6 +351,7 @@ pub(super) fn verify_wave12_sm75_kernels(
             let mut sp = d_s2.as_device_ptr();
             let mut yf = d_y2.as_device_ptr();
             let mut yq = d_yq.as_device_ptr();
+            let mut gsilu = 0i32;
             let mut p2 = [
                 &mut qo as *mut u64 as *mut c_void,
                 &mut bo as *mut u64 as *mut c_void,
@@ -362,6 +365,7 @@ pub(super) fn verify_wave12_sm75_kernels(
                 &mut hvi as *mut i32 as *mut c_void,
                 &mut cc as *mut i32 as *mut c_void,
                 &mut e as *mut f32 as *mut c_void,
+                &mut gsilu as *mut i32 as *mut c_void,
             ];
             // SAFETY: Argument types match k_gdn_step_norm_gate_q8_m1 ABI.
             unsafe {

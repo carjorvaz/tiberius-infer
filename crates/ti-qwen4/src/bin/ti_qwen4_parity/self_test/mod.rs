@@ -75,6 +75,22 @@ pub(super) fn sanitize_fp16_scales(ty: GgmlType, raw: &mut [u8], k_cols: usize) 
                     blk[208..210].copy_from_slice(&next_f16());
                 }
             }
+            GgmlType::Q3_K => {
+                for blk in row.chunks_exact_mut(110) {
+                    blk[108..110].copy_from_slice(&next_f16());
+                }
+            }
+            GgmlType::Q2_K => {
+                for blk in row.chunks_exact_mut(84) {
+                    blk[80..82].copy_from_slice(&next_f16());
+                    blk[82..84].copy_from_slice(&next_f16());
+                }
+            }
+            GgmlType::MXFP4 => {
+                for (bi, blk) in row.chunks_exact_mut(17).enumerate() {
+                    blk[0] = (120 + (bi % 11)) as u8;
+                }
+            }
             GgmlType::IQ4_XS => {
                 for blk in row.chunks_exact_mut(136) {
                     blk[0..2].copy_from_slice(&next_f16());
@@ -173,6 +189,9 @@ pub fn verify_qwen4_sm75_kernels(device_id: i32) -> Result<KernelParityReport, S
         GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
+        GgmlType::Q3_K,
+        GgmlType::Q2_K,
+        GgmlType::MXFP4,
         GgmlType::IQ4_NL,
         GgmlType::Q2_0,
         GgmlType::IQ4_XS,
@@ -214,6 +233,9 @@ pub fn verify_qwen4_sm75_kernels(device_id: i32) -> Result<KernelParityReport, S
             | GgmlType::Q4_K
             | GgmlType::Q5_K
             | GgmlType::Q6_K
+            | GgmlType::Q3_K
+            | GgmlType::Q2_K
+            | GgmlType::MXFP4
             | GgmlType::IQ4_NL
             | GgmlType::Q2_0
             | GgmlType::IQ4_XS => {
@@ -222,6 +244,9 @@ pub fn verify_qwen4_sm75_kernels(device_id: i32) -> Result<KernelParityReport, S
                     GgmlType::Q4_K => &k.gemv_q4_k,
                     GgmlType::Q5_K => &k.gemv_q5_k,
                     GgmlType::Q6_K => &k.gemv_q6_k,
+                    GgmlType::Q3_K => &k.gemv_q3_k,
+                    GgmlType::Q2_K => &k.gemv_q2_k,
+                    GgmlType::MXFP4 => &k.gemv_mxfp4,
                     GgmlType::IQ4_NL => &k.gemv_iq4_nl,
                     GgmlType::Q2_0 => &k.gemv_q2_0,
                     GgmlType::IQ4_XS => &k.gemv_iq4_xs,
@@ -301,11 +326,12 @@ pub fn verify_qwen4_sm75_kernels(device_id: i32) -> Result<KernelParityReport, S
         let d_dq = ctx.alloc_bytes(n_rows * k_cols * 2)?;
         let mut dqp = d_dq.as_device_ptr();
         match ty {
-            GgmlType::Q8_0 | GgmlType::IQ4_NL => {
-                let func = if ty == GgmlType::Q8_0 {
-                    &k.dequant_q8_0_f16
-                } else {
-                    &k.dequant_iq4_nl_f16
+            GgmlType::Q8_0 | GgmlType::IQ4_NL | GgmlType::MXFP4 => {
+                let func = match ty {
+                    GgmlType::Q8_0 => &k.dequant_q8_0_f16,
+                    GgmlType::IQ4_NL => &k.dequant_iq4_nl_f16,
+                    GgmlType::MXFP4 => &k.dequant_mxfp4_f16,
+                    _ => unreachable!(),
                 };
                 let blks = n_rows * (k_cols / 32);
                 let mut p = [
@@ -314,7 +340,7 @@ pub fn verify_qwen4_sm75_kernels(device_id: i32) -> Result<KernelParityReport, S
                     &mut ni as *mut i32 as *mut c_void,
                     &mut ki as *mut i32 as *mut c_void,
                 ];
-                // SAFETY: Argument types match k_dequant_{q8_0,iq4_nl}_f16 ABI.
+                // SAFETY: Argument types match k_dequant_{q8_0,iq4_nl,mxfp4}_f16 ABI.
                 unsafe {
                     func.launch((((blks + 7) / 8) as u32, 1, 1), (256, 1, 1), 0, &stream, &mut p)?;
                 }
@@ -338,11 +364,18 @@ pub fn verify_qwen4_sm75_kernels(device_id: i32) -> Result<KernelParityReport, S
                     )?;
                 }
             }
-            GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS => {
+            GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::Q3_K
+            | GgmlType::Q2_K
+            | GgmlType::IQ4_XS => {
                 let func = match ty {
                     GgmlType::Q4_K => &k.dequant_q4_k_f16,
                     GgmlType::Q5_K => &k.dequant_q5_k_f16,
                     GgmlType::Q6_K => &k.dequant_q6_k_f16,
+                    GgmlType::Q3_K => &k.dequant_q3_k_f16,
+                    GgmlType::Q2_K => &k.dequant_q2_k_f16,
                     GgmlType::IQ4_XS => &k.dequant_iq4_xs_f16,
                     _ => unreachable!(),
                 };

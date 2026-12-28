@@ -1361,6 +1361,7 @@ impl RuntimeSelfTest<'_> {
                     let mut cs_i = DSV41_COMP_STRIDE as i32;
                     let mut ks_i = 0i32;
                     let mut kqs = 1.0f32 / (hd as f32).sqrt();
+                    let mut rvs_i = 0i32;
                     // SAFETY: q, raw_rings[0], sinks, and out_ref match k_dsv41_attn_f16 ABI.
                     unsafe {
                         self.kernels.dsv41_attn_f16.launch((nh as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
@@ -1372,6 +1373,7 @@ impl RuntimeSelfTest<'_> {
                             &mut hd_i as *mut _ as *mut c_void, &mut swa_i as *mut _ as *mut c_void,
                             &mut rrs_i as *mut _ as *mut c_void, &mut cs_i as *mut _ as *mut c_void,
                             &mut ks_i as *mut _ as *mut c_void, &mut kqs as *mut _ as *mut c_void,
+                            &mut rvs_i as *mut _ as *mut c_void,
                         ])?;
                     }
                 }
@@ -1612,6 +1614,7 @@ impl RuntimeSelfTest<'_> {
                     let mut cs_i = DSV41_COMP_STRIDE as i32;
                     let mut ks_i = k_sel as i32;
                     let mut kqs = 1.0f32 / (hd as f32).sqrt();
+                    let mut rvs_i = 0i32;
                     // SAFETY: q, raw_rings[0], dev_cc, dev_tk, sinks, and out_ref match k_dsv41_attn_f16 ABI.
                     unsafe {
                         self.kernels.dsv41_attn_f16.launch((nh as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
@@ -1623,6 +1626,7 @@ impl RuntimeSelfTest<'_> {
                             &mut hd_i as *mut _ as *mut c_void, &mut swa_i as *mut _ as *mut c_void,
                             &mut rrs_i as *mut _ as *mut c_void, &mut cs_i as *mut _ as *mut c_void,
                             &mut ks_i as *mut _ as *mut c_void, &mut kqs as *mut _ as *mut c_void,
+                            &mut rvs_i as *mut _ as *mut c_void,
                         ])?;
                     }
                 }
@@ -2139,6 +2143,7 @@ impl RuntimeSelfTest<'_> {
                         let mut cs_i = DSV41_COMP_STRIDE as i32;
                         let mut ks_i = 0i32;
                         let mut kqs = 1.0f32 / (hd as f32).sqrt();
+                        let mut rvs_i = 0i32;
                         // SAFETY: q, raw_rings[0], sinks, and out_ref match k_dsv41_attn_f16 ABI.
                         unsafe {
                             self.kernels.dsv41_attn_f16.launch((nh as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
@@ -2150,6 +2155,7 @@ impl RuntimeSelfTest<'_> {
                                 &mut hd_i as *mut _ as *mut c_void, &mut swa_i as *mut _ as *mut c_void,
                                 &mut rrs_i as *mut _ as *mut c_void, &mut cs_i as *mut _ as *mut c_void,
                                 &mut ks_i as *mut _ as *mut c_void, &mut kqs as *mut _ as *mut c_void,
+                                &mut rvs_i as *mut _ as *mut c_void,
                             ])?;
                         }
                     }
@@ -2178,6 +2184,7 @@ impl RuntimeSelfTest<'_> {
                         let mut ks_i = 0i32;
                         let mut kqs = 1.0f32 / (hd as f32).sqrt();
                         let mut sp_i = sp_kv as i32;
+                        let mut rvs_i = 0i32;
                         let mut nn_i = (hd - self.cfg.n_rot) as i32;
                         let mut nr_i = self.cfg.n_rot as i32;
                         let mut fb = self.cfg.rope_freq_base;
@@ -2199,7 +2206,7 @@ impl RuntimeSelfTest<'_> {
                                 &mut hd_i as *mut _ as *mut c_void, &mut swa_i as *mut _ as *mut c_void,
                                 &mut rrs_i as *mut _ as *mut c_void, &mut cs_i as *mut _ as *mut c_void,
                                 &mut ks_i as *mut _ as *mut c_void, &mut kqs as *mut _ as *mut c_void,
-                                &mut sp_i as *mut _ as *mut c_void,
+                                &mut sp_i as *mut _ as *mut c_void, &mut rvs_i as *mut _ as *mut c_void,
                             ])?;
                             self.kernels.dsv41_attn_split_reduce_f16.launch((nh as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                                 &mut pa as *mut _ as *mut c_void, &mut pm as *mut _ as *mut c_void,

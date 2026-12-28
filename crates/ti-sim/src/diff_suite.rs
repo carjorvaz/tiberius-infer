@@ -3,10 +3,11 @@ use crate::{
     diff_cpu, diff_dsv41, diff_engram, diff_ergo, diff_glm53, diff_hy4, diff_inkling2, diff_lora,
     diff_muse, diff_nemochonk, diff_qwen4, diff_roofline_cuda, hy41_gguf_oracle, nemochonk_oracle,
     nemosand_oracle, ortho_proj_oracle, ptxgen_oracle, router_steer_oracle, wave_a10_oracle,
+    wave_a13a_oracle,
 };
 
 pub fn run(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
-    let mut reports = Vec::with_capacity(19);
+    let mut reports = Vec::with_capacity(20);
     reports.push(diff_cpu::run(cfg)?);
     reports.push(diff_dsv41::run(cfg)?);
     reports.push(diff_engram::run(cfg)?);
@@ -26,5 +27,6 @@ pub fn run(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
     reports.push(hy41_gguf_oracle::run(cfg)?);
     reports.push(nemochonk_oracle::run(cfg)?);
     reports.push(ptxgen_oracle::run(cfg)?);
+    reports.push(wave_a13a_oracle::run(cfg)?);
     Ok(reports)
 }

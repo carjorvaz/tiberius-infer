@@ -1,4 +1,9 @@
+use ti_cpu::gguf_kquant::{
+    dequantize_row_q2_k as cpu_dequantize_row_q2_k,
+    dequantize_row_q3_k as cpu_dequantize_row_q3_k,
+};
 use ti_format::gguf::GgmlType;
+use ti_moe::tables::{e8m0_to_fp32_half, KVALUES_MXFP4_X2};
 
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS,
@@ -8,6 +13,8 @@ use crate::tables::{
 pub const QK_K: usize = 256;
 pub const QK2_0: usize = 64;
 pub const QK4_NL: usize = 32;
+pub const QK_MXFP4: usize = 32;
+pub const BLOCK_MXFP4_BYTES: usize = 17;
 pub const QK8_0: usize = 32;
 pub const QK8_1: usize = 32;
 pub const IQ1M_DELTA: f32 = 0.125;
@@ -518,6 +525,31 @@ pub fn dequantize_row_q2_0(raw: &[u8], out: &mut [f32]) {
     }
 }
 
+pub fn dequantize_row_mxfp4(raw: &[u8], out: &mut [f32]) {
+    let n = out.len();
+    assert_eq!(n % QK_MXFP4, 0);
+    let nb = n / QK_MXFP4;
+    assert_eq!(raw.len(), nb * BLOCK_MXFP4_BYTES);
+    for (i, dst) in out.chunks_exact_mut(QK_MXFP4).enumerate() {
+        let blk = &raw[i * BLOCK_MXFP4_BYTES..(i + 1) * BLOCK_MXFP4_BYTES];
+        let d = e8m0_to_fp32_half(blk[0]);
+        let qs = &blk[1..17];
+        for j in 0..16 {
+            let b = qs[j];
+            dst[j] = d * (KVALUES_MXFP4_X2[(b & 0x0f) as usize] as f32);
+            dst[16 + j] = d * (KVALUES_MXFP4_X2[(b >> 4) as usize] as f32);
+        }
+    }
+}
+
+pub fn dequantize_row_q2_k(raw: &[u8], out: &mut [f32]) {
+    cpu_dequantize_row_q2_k(raw, out);
+}
+
+pub fn dequantize_row_q3_k(raw: &[u8], out: &mut [f32]) {
+    cpu_dequantize_row_q3_k(raw, out);
+}
+
 pub fn dequantize_row_q8_0(raw: &[u8], out: &mut [f32]) {
     assert_eq!(out.len() % QK8_0, 0);
     let nb = out.len() / QK8_0;
@@ -879,6 +911,9 @@ enum DequantF32Type {
     Q80,
     Q20,
     Iq4Nl,
+    Mxfp4,
+    Q2K,
+    Q3K,
     Q4K,
     Q5K,
     Q6K,
@@ -901,6 +936,9 @@ impl DequantF32Type {
             GgmlType::Q8_0 => Some(Self::Q80),
             GgmlType::Q2_0 => Some(Self::Q20),
             GgmlType::IQ4_NL => Some(Self::Iq4Nl),
+            GgmlType::MXFP4 => Some(Self::Mxfp4),
+            GgmlType::Q2_K => Some(Self::Q2K),
+            GgmlType::Q3_K => Some(Self::Q3K),
             GgmlType::Q4_K => Some(Self::Q4K),
             GgmlType::Q5_K => Some(Self::Q5K),
             GgmlType::Q6_K => Some(Self::Q6K),
@@ -929,6 +967,9 @@ pub fn dequantize_row_f32_any(ty: GgmlType, raw: &[u8], out: &mut [f32]) {
         DequantF32Type::Q80 => dequantize_row_q8_0(raw, out),
         DequantF32Type::Q20 => dequantize_row_q2_0(raw, out),
         DequantF32Type::Iq4Nl => dequantize_row_iq4_nl(raw, out),
+        DequantF32Type::Mxfp4 => dequantize_row_mxfp4(raw, out),
+        DequantF32Type::Q2K => dequantize_row_q2_k(raw, out),
+        DequantF32Type::Q3K => dequantize_row_q3_k(raw, out),
         DequantF32Type::Q4K => dequantize_row_q4_k(raw, out),
         DequantF32Type::Q5K => dequantize_row_q5_k(raw, out),
         DequantF32Type::Q6K => dequantize_row_q6_k(raw, out),
@@ -989,6 +1030,20 @@ pub fn dequantize_row_f64(ty: GgmlType, raw: &[u8], out: &mut [f64]) {
                         let q = (((byte >> (2 * k)) & 3) as i32) - 1;
                         out[i * QK2_0 + b * 4 + k] = d * (q as f64);
                     }
+                }
+            }
+        }
+        GgmlType::MXFP4 => {
+            assert_eq!(n % QK_MXFP4, 0);
+            let nb = n / QK_MXFP4;
+            assert_eq!(raw.len(), nb * BLOCK_MXFP4_BYTES);
+            for i in 0..nb {
+                let blk = &raw[i * BLOCK_MXFP4_BYTES..(i + 1) * BLOCK_MXFP4_BYTES];
+                let d = e8m0_to_fp32_half(blk[0]) as f64;
+                let qs = &blk[1..17];
+                for j in 0..16 {
+                    out[i * QK_MXFP4 + j] = d * (KVALUES_MXFP4_X2[(qs[j] & 0x0f) as usize] as f64);
+                    out[i * QK_MXFP4 + 16 + j] = d * (KVALUES_MXFP4_X2[(qs[j] >> 4) as usize] as f64);
                 }
             }
         }
@@ -1460,10 +1515,30 @@ pub fn dot_row_q8_k_scalar(ty: GgmlType, raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     }
 }
 
+pub fn dot_mxfp4_q8_1_scalar(raw_w: &[u8], y: &[BlockQ8_1]) -> f32 {
+    let nb = y.len();
+    assert_eq!(raw_w.len(), nb * BLOCK_MXFP4_BYTES);
+    let mut sumf = 0.0f32;
+    for (i, yb) in y.iter().enumerate() {
+        let blk = &raw_w[i * BLOCK_MXFP4_BYTES..(i + 1) * BLOCK_MXFP4_BYTES];
+        let d0 = e8m0_to_fp32_half(blk[0]);
+        let qs = &blk[1..17];
+        let mut sumi = 0i32;
+        for j in 0..16 {
+            let b = qs[j];
+            sumi += (KVALUES_MXFP4_X2[(b & 0x0f) as usize] as i32) * (yb.qs[j] as i32);
+            sumi += (KVALUES_MXFP4_X2[(b >> 4) as usize] as i32) * (yb.qs[16 + j] as i32);
+        }
+        sumf = (d0 * yb.d).mul_add(sumi as f32, sumf);
+    }
+    sumf
+}
+
 pub fn dot_row_q8_1_scalar(ty: GgmlType, raw_w: &[u8], y: &[BlockQ8_1]) -> f32 {
     match ty {
         GgmlType::IQ4_NL => dot_iq4_nl_q8_1_scalar(raw_w, y),
         GgmlType::Q2_0 => dot_q2_0_q8_1_scalar(raw_w, y),
+        GgmlType::MXFP4 => dot_mxfp4_q8_1_scalar(raw_w, y),
         GgmlType::Q8_0 => {
             let nb = y.len();
             assert_eq!(raw_w.len(), nb * 34);

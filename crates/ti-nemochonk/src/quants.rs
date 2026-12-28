@@ -18,6 +18,147 @@ const _: () = {
     }
 };
 
+#[inline(always)]
+pub const fn ptx_byte_perm_u32(a: u32, b: u32, sel: u32) -> u32 {
+    let bytes = [
+        (a & 0xff) as u8,
+        ((a >> 8) & 0xff) as u8,
+        ((a >> 16) & 0xff) as u8,
+        ((a >> 24) & 0xff) as u8,
+        (b & 0xff) as u8,
+        ((b >> 8) & 0xff) as u8,
+        ((b >> 16) & 0xff) as u8,
+        ((b >> 24) & 0xff) as u8,
+    ];
+    let mut out = 0u32;
+    let mut lane = 0u32;
+    while lane < 4 {
+        let code = (sel >> (lane * 4)) & 0x0f;
+        let idx = (code & 0x07) as usize;
+        let v = if (code & 0x08) != 0 {
+            if (bytes[idx] & 0x80) != 0 {
+                0xffu8
+            } else {
+                0x00u8
+            }
+        } else {
+            bytes[idx]
+        };
+        out |= (v as u32) << (lane * 8);
+        lane += 1;
+    }
+    out
+}
+
+#[inline(always)]
+pub const fn mxfp4_packed4_to_i8x4_byte_perm(p4: u16) -> [i8; 4] {
+    let p = p4 as u32;
+    let mag = p & 0x7777u32;
+    let sel = (p >> 3) & 0x1111u32;
+    let pos = ptx_byte_perm_u32(0x0302_0100u32, 0x0c08_0604u32, mag);
+    let neg = ptx_byte_perm_u32(0xfdfe_ff00u32, 0xf4f8_fafcu32, mag);
+    let msk = ptx_byte_perm_u32(0x0000_ff00u32, 0u32, sel);
+    let packed = (pos & !msk) | (neg & msk);
+    [
+        (packed & 0xff) as u8 as i8,
+        ((packed >> 8) & 0xff) as u8 as i8,
+        ((packed >> 16) & 0xff) as u8 as i8,
+        ((packed >> 24) & 0xff) as u8 as i8,
+    ]
+}
+
+#[inline(always)]
+pub const fn mxfp4_word_to_i8x2_interleaved_byte_perm(q4: u32) -> ([i8; 4], [i8; 4]) {
+    let mag = q4 & 0x7777_7777u32;
+    let sel = (q4 >> 3) & 0x1111_1111u32;
+    let pos0 = ptx_byte_perm_u32(0x0302_0100u32, 0x0c08_0604u32, mag & 0xffffu32);
+    let neg0 = ptx_byte_perm_u32(0xfdfe_ff00u32, 0xf4f8_fafcu32, mag & 0xffffu32);
+    let m0 = ptx_byte_perm_u32(0x0000_ff00u32, 0u32, sel & 0xffffu32);
+    let ev0 = (pos0 & !m0) | (neg0 & m0);
+    let pos1 = ptx_byte_perm_u32(0x0302_0100u32, 0x0c08_0604u32, mag >> 16);
+    let neg1 = ptx_byte_perm_u32(0xfdfe_ff00u32, 0xf4f8_fafcu32, mag >> 16);
+    let m1 = ptx_byte_perm_u32(0x0000_ff00u32, 0u32, sel >> 16);
+    let ev1 = (pos1 & !m1) | (neg1 & m1);
+    (
+        [
+            (ev0 & 0xff) as u8 as i8,
+            ((ev0 >> 8) & 0xff) as u8 as i8,
+            ((ev0 >> 16) & 0xff) as u8 as i8,
+            ((ev0 >> 24) & 0xff) as u8 as i8,
+        ],
+        [
+            (ev1 & 0xff) as u8 as i8,
+            ((ev1 >> 8) & 0xff) as u8 as i8,
+            ((ev1 >> 16) & 0xff) as u8 as i8,
+            ((ev1 >> 24) & 0xff) as u8 as i8,
+        ],
+    )
+}
+
+#[inline(always)]
+pub const fn mxfp4_word_to_i8x2_split_byte_perm(q4: u32) -> ([i8; 4], [i8; 4]) {
+    let (e0, e1) = mxfp4_word_to_i8x2_interleaved_byte_perm(q4);
+    let ev0 = (e0[0] as u8 as u32)
+        | ((e0[1] as u8 as u32) << 8)
+        | ((e0[2] as u8 as u32) << 16)
+        | ((e0[3] as u8 as u32) << 24);
+    let ev1 = (e1[0] as u8 as u32)
+        | ((e1[1] as u8 as u32) << 8)
+        | ((e1[2] as u8 as u32) << 16)
+        | ((e1[3] as u8 as u32) << 24);
+    let w_lo = ptx_byte_perm_u32(ev0, ev1, 0x6420u32);
+    let w_hi = ptx_byte_perm_u32(ev0, ev1, 0x7531u32);
+    (
+        [
+            (w_lo & 0xff) as u8 as i8,
+            ((w_lo >> 8) & 0xff) as u8 as i8,
+            ((w_lo >> 16) & 0xff) as u8 as i8,
+            ((w_lo >> 24) & 0xff) as u8 as i8,
+        ],
+        [
+            (w_hi & 0xff) as u8 as i8,
+            ((w_hi >> 8) & 0xff) as u8 as i8,
+            ((w_hi >> 16) & 0xff) as u8 as i8,
+            ((w_hi >> 24) & 0xff) as u8 as i8,
+        ],
+    )
+}
+
+#[inline(always)]
+pub const fn mxfp4_word_dp4a_paired_ref(q4: u32, q8_lo: [i8; 4], q8_hi: [i8; 4]) -> i32 {
+    let (ev0, ev1) = mxfp4_word_to_i8x2_interleaved_byte_perm(q4);
+    let lo_u = (q8_lo[0] as u8 as u32)
+        | ((q8_lo[1] as u8 as u32) << 8)
+        | ((q8_lo[2] as u8 as u32) << 16)
+        | ((q8_lo[3] as u8 as u32) << 24);
+    let hi_u = (q8_hi[0] as u8 as u32)
+        | ((q8_hi[1] as u8 as u32) << 8)
+        | ((q8_hi[2] as u8 as u32) << 16)
+        | ((q8_hi[3] as u8 as u32) << 24);
+    let p0 = ptx_byte_perm_u32(lo_u, hi_u, 0x5140u32);
+    let p1 = ptx_byte_perm_u32(lo_u, hi_u, 0x7362u32);
+    let x0 = [
+        (p0 & 0xff) as u8 as i8,
+        ((p0 >> 8) & 0xff) as u8 as i8,
+        ((p0 >> 16) & 0xff) as u8 as i8,
+        ((p0 >> 24) & 0xff) as u8 as i8,
+    ];
+    let x1 = [
+        (p1 & 0xff) as u8 as i8,
+        ((p1 >> 8) & 0xff) as u8 as i8,
+        ((p1 >> 16) & 0xff) as u8 as i8,
+        ((p1 >> 24) & 0xff) as u8 as i8,
+    ];
+    (ev0[0] as i32) * (x0[0] as i32)
+        + (ev0[1] as i32) * (x0[1] as i32)
+        + (ev0[2] as i32) * (x0[2] as i32)
+        + (ev0[3] as i32) * (x0[3] as i32)
+        + (ev1[0] as i32) * (x1[0] as i32)
+        + (ev1[1] as i32) * (x1[1] as i32)
+        + (ev1[2] as i32) * (x1[2] as i32)
+        + (ev1[3] as i32) * (x1[3] as i32)
+}
+
 pub const QK_MXFP4: usize = 32;
 pub const BLOCK_MXFP4_BYTES: usize = 17;
 pub const QK8_0: usize = 32;

@@ -6068,6 +6068,10 @@ pub fn run_miri_wave_a12_ptxgen_and_col_wdown(seed: u64) -> Result<(u64, u64), S
     Ok((c_ptx + c_col, digest))
 }
 
+pub fn run_miri_wave_a13a_cassette_and_draft_head(seed: u64) -> Result<(u64, u64), SimFailure> {
+    crate::wave_a13a_oracle::run_miri_wave_a13a(seed)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(8) };
@@ -6086,6 +6090,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c10, d10) = run_miri_wave_a10_mailbox_and_hist(seed)?;
         let (c11, d11) = run_miri_wave_a11_hy41_gguf(seed)?;
         let (c12, d12) = run_miri_wave_a12_ptxgen_and_col_wdown(seed)?;
+        let (c13, d13) = run_miri_wave_a13a_cassette_and_draft_head(seed)?;
         let mut combined = 0u64;
         fold_digest(&mut combined, d1);
         fold_digest(&mut combined, d2);
@@ -6099,12 +6104,13 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut combined, d10);
         fold_digest(&mut combined, d11);
         fold_digest(&mut combined, d12);
+        fold_digest(&mut combined, d13);
         if first_digest.is_none() {
             first_digest = Some((seed, combined));
         }
         report.seeds_run += 1;
         report.ticks_total += 64;
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12 + c13;
     }
 
     if let Some((seed0, exp_digest)) = first_digest {
@@ -6120,6 +6126,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r10) = run_miri_wave_a10_mailbox_and_hist(seed0)?;
         let (_, r11) = run_miri_wave_a11_hy41_gguf(seed0)?;
         let (_, r12) = run_miri_wave_a12_ptxgen_and_col_wdown(seed0)?;
+        let (_, r13) = run_miri_wave_a13a_cassette_and_draft_head(seed0)?;
         let mut replay = 0u64;
         fold_digest(&mut replay, r1);
         fold_digest(&mut replay, r2);
@@ -6133,6 +6140,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut replay, r10);
         fold_digest(&mut replay, r11);
         fold_digest(&mut replay, r12);
+        fold_digest(&mut replay, r13);
         check_invariant(
             SUITE,
             "deterministic_replay",

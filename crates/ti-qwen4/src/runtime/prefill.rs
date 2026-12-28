@@ -11,11 +11,11 @@ use crate::moe::{
 };
 use crate::runtime::{
     hc_di_exceeds_wf16, hc_di_needs_q8, ty_uses_f32_act, DevWeight, GdnBetaAlphaDev, GdnLayerDev,
-    GdnQkvGateDev, HcDownInjectDev, MixerLayerDev, MoeGroupDesc, PrefillMacroVmm, Qwen4Runtime,
-    DECODE_BATCH_MAX, GDN_WY32_CHUNK_SIZE, MOE_GROUP_MAX, MOE_GROUP_MID_MAX, PREFILL_CHUNK_MAX,
-    PREFILL_EXP_MAX_M, PREFILL_GPU_STATIC_MAX, PREFILL_SUBCHUNK, Q8_1_BLOCK_BYTES,
-    QSA_PROMPT_ATTN_SMEM_BYTES, QSA_TOPK_MAX_CELLS, QSA_TOPK_SAMPLE_BATCH_SMEM_BYTES,
-    W_F16_SCRATCH_ELEMS,
+    GdnQkvGateDev, HcDownInjectDev, LayerResDev, MixerLayerDev, MoeGroupDesc, PrefillMacroVmm,
+    Qwen4Runtime, DECODE_BATCH_MAX, GDN_WY32_CHUNK_SIZE, MOE_GROUP_MAX, MOE_GROUP_MID_MAX,
+    PREFILL_CHUNK_MAX, PREFILL_EXP_MAX_M, PREFILL_GPU_STATIC_MAX, PREFILL_SUBCHUNK,
+    Q8_1_BLOCK_BYTES, QSA_PROMPT_ATTN_SMEM_BYTES, QSA_TOPK_MAX_CELLS,
+    QSA_TOPK_SAMPLE_BATCH_SMEM_BYTES, W_F16_SCRATCH_ELEMS,
 };
 use crate::vcache::ExpertSlotPtrs;
 
@@ -368,6 +368,7 @@ impl Qwen4Runtime {
             let mut mi = m as i32;
             let mut hvi = h_v as i32;
             let mut eps = self.cfg.rms_eps;
+            let mut gsilu = i32::from(self.cfg.gdn_gate_silu());
             let mut p = [
                 &mut oi as *mut u64 as *mut c_void,
                 &mut zi as *mut u64 as *mut c_void,
@@ -377,6 +378,7 @@ impl Qwen4Runtime {
                 &mut mi as *mut i32 as *mut c_void,
                 &mut hvi as *mut i32 as *mut c_void,
                 &mut eps as *mut f32 as *mut c_void,
+                &mut gsilu as *mut i32 as *mut c_void,
             ];
             // SAFETY: Argument types match k_gdn_gated_rmsnorm_q8_1 ABI (y_q8==nullptr skipped).
             unsafe {
@@ -458,8 +460,10 @@ impl Qwen4Runtime {
             self.launch_linear_prefill_opt_f16(&qsa.attn_q, pre.attn_q, x_f32, x_q8, x_f16, q_full, m, stream)?;
             self.launch_linear_prefill_opt_f16(&qsa.attn_k, pre.attn_k, x_f32, x_q8, x_f16, k_in, m, stream)?;
             self.launch_linear_prefill_opt_f16(&qsa.attn_v, pre.attn_v, x_f32, x_q8, x_f16, v_in, m, stream)?;
-            self.launch_linear_prefill_opt_f16(&qsa.idx_q_proj, pre.idx_q, x_f32, x_q8, x_f16, q_idx_raw, m, stream)?;
-            self.launch_linear_prefill_opt_f16(&qsa.idx_k_proj, pre.idx_k, x_f32, x_q8, x_f16, k_idx_raw, m, stream)?;
+            if let Some(idx) = &qsa.indexer {
+                self.launch_linear_prefill_opt_f16(&idx.idx_q_proj, pre.idx_q, x_f32, x_q8, x_f16, q_idx_raw, m, stream)?;
+                self.launch_linear_prefill_opt_f16(&idx.idx_k_proj, pre.idx_k, x_f32, x_q8, x_f16, k_idx_raw, m, stream)?;
+            }
 
             self.launch_qsa_prep_step(
                 qsa,
@@ -479,6 +483,7 @@ impl Qwen4Runtime {
             )?;
             qsa.qsa_slot
         };
+        let has_idx = self.cfg.has_indexer();
         let tidx0 = if let (Some(p), Some(t)) = (prof.as_deref_mut(), tp0) {
             self.stream_compute.synchronize()?;
             p.qsa_proj_us += t.elapsed().as_micros() as u64;
@@ -499,7 +504,7 @@ impl Qwen4Runtime {
             .clock_layer(qsa_slot)
             .map_or(0u64, |c| c.page_table.as_device_ptr());
 
-        if end_pos > QSA_TOPK_MAX_CELLS {
+        if has_idx && end_pos > QSA_TOPK_MAX_CELLS {
             let k_pool = self.slots[slot_id].qsa_idx_pool.as_device_ptr(qsa_slot);
             let sc_a = self.scratch.qsa_idx_scores_a.as_device_ptr();
             let scores_cap_floats = self.scratch.qsa_idx_scores_a.bytes() / 4;
@@ -719,7 +724,7 @@ impl Qwen4Runtime {
         } else {
             None
         };
-        let grp_arg = if end_pos > QSA_TOPK_MAX_CELLS {
+        let grp_arg = if has_idx && end_pos > QSA_TOPK_MAX_CELLS {
             group_blks_d
         } else {
             0u64
@@ -729,10 +734,14 @@ impl Qwen4Runtime {
             let mut g0 = 0usize;
             while g0 < m {
                 let q_pos0 = start_pos + g0;
-                let is_dense = q_pos0 + 1 <= QSA_TOPK_MAX_CELLS;
+                let is_dense = !has_idx || q_pos0 + 1 <= QSA_TOPK_MAX_CELLS;
                 let g_m = if is_dense {
-                    let until_sparse = QSA_TOPK_MAX_CELLS - q_pos0;
-                    (m - g0).min(until_sparse)
+                    if !has_idx {
+                        m - g0
+                    } else {
+                        let until_sparse = QSA_TOPK_MAX_CELLS - q_pos0;
+                        (m - g0).min(until_sparse)
+                    }
                 } else {
                     let cc_batch = (clk.n_slots / 16).clamp(16, 32);
                     (m - g0).min(cc_batch)
@@ -2575,74 +2584,103 @@ impl Qwen4Runtime {
                             } else {
                                 None
                             };
-                            let mut arena = F16Arena::new((wf16_base, wf16_bytes), (0, 0));
-                            let (mut pre_di0, mut pre_di1, need_di1) = match &self.layers[il].hc_attn_di {
-                                HcDownInjectDev::Fused { down_inject } => (
-                                    self.pre_dequant_weight(
-                                        down_inject,
+                            match &self.layers[il].res {
+                                LayerResDev::Hc {
+                                    hc_attn_norm,
+                                    hc_attn_di,
+                                    hc_attn_up,
+                                    ..
+                                } => {
+                                    let mut arena = F16Arena::new((wf16_base, wf16_bytes), (0, 0));
+                                    let (mut pre_di0, mut pre_di1, need_di1) = match hc_attn_di {
+                                        HcDownInjectDev::Fused { down_inject } => (
+                                            self.pre_dequant_weight(
+                                                down_inject,
+                                                &mut arena,
+                                                &self.stream_compute,
+                                            )?,
+                                            None,
+                                            false,
+                                        ),
+                                        HcDownInjectDev::Split { down, inject } => (
+                                            self.pre_dequant_weight(
+                                                down,
+                                                &mut arena,
+                                                &self.stream_compute,
+                                            )?,
+                                            self.pre_dequant_weight(
+                                                inject,
+                                                &mut arena,
+                                                &self.stream_compute,
+                                            )?,
+                                            true,
+                                        ),
+                                    };
+                                    let mut pre_up = self.pre_dequant_weight(
+                                        hc_attn_up,
                                         &mut arena,
                                         &self.stream_compute,
-                                    )?,
-                                    None,
-                                    false,
-                                ),
-                                HcDownInjectDev::Split { down, inject } => (
-                                    self.pre_dequant_weight(
-                                        down,
-                                        &mut arena,
-                                        &self.stream_compute,
-                                    )?,
-                                    self.pre_dequant_weight(
-                                        inject,
-                                        &mut arena,
-                                        &self.stream_compute,
-                                    )?,
-                                    true,
-                                ),
-                            };
-                            let mut pre_up = self.pre_dequant_weight(
-                                &self.layers[il].hc_attn_up,
-                                &mut arena,
-                                &self.stream_compute,
-                            )?;
-                            if pre_di0.is_none() || (need_di1 && pre_di1.is_none()) || pre_up.is_none() {
-                                pre_di0 = None;
-                                pre_di1 = None;
-                                pre_up = None;
-                            }
-                            let mut sub0 = 0usize;
-                            while sub0 < chunk_len {
-                                let sub_m = (chunk_len - sub0).min(PREFILL_SUBCHUNK);
-                                let sub_res_hc = res_hc + (sub0 * hc_dim * 4) as u64;
-                                let sub_mixed_f32 = mixed_f32 + (sub0 * d * 4) as u64;
-                                let sub_hc_inj = hc_inj + (sub0 * hc * 4) as u64;
-                                let need_attn_q8 = hc_di_needs_q8(&self.layers[il].hc_attn_di)
-                                    && (sub_m <= DECODE_BATCH_MAX
-                                        || hc_di_exceeds_wf16(&self.layers[il].hc_attn_di));
-                                self.launch_hc_grouped_rmsnorm(
-                                    sub_res_hc,
-                                    self.layers[il].hc_attn_norm.as_device_ptr(),
-                                    xn_f32,
-                                    if need_attn_q8 { xn_q8 } else { 0u64 },
-                                    sub_m,
-                                    &self.stream_compute,
-                                )?;
-                                self.launch_hc_mix_after_norm_predeq(
-                                    &self.layers[il].hc_attn_di,
-                                    &self.layers[il].hc_attn_up,
-                                    pre_di0,
-                                    pre_di1,
-                                    pre_up,
-                                    xn_f32,
-                                    xn_q8,
-                                    sub_mixed_f32,
-                                    0u64,
-                                    sub_hc_inj,
-                                    sub_m,
-                                    true,
-                                    &self.stream_compute,
-                                )?;
-                                sub0 += sub_m;
+                                    )?;
+                                    if pre_di0.is_none()
+                                        || (need_di1 && pre_di1.is_none())
+                                        || pre_up.is_none()
+                                    {
+                                        pre_di0 = None;
+                                        pre_di1 = None;
+                                        pre_up = None;
+                                    }
+                                    let mut sub0 = 0usize;
+                                    while sub0 < chunk_len {
+                                        let sub_m = (chunk_len - sub0).min(PREFILL_SUBCHUNK);
+                                        let sub_res_hc = res_hc + (sub0 * hc_dim * 4) as u64;
+                                        let sub_mixed_f32 = mixed_f32 + (sub0 * d * 4) as u64;
+                                        let sub_hc_inj = hc_inj + (sub0 * hc * 4) as u64;
+                                        let need_attn_q8 = hc_di_needs_q8(hc_attn_di)
+                                            && (sub_m <= DECODE_BATCH_MAX
+                                                || hc_di_exceeds_wf16(hc_attn_di));
+                                        self.launch_hc_grouped_rmsnorm(
+                                            sub_res_hc,
+                                            hc_attn_norm.as_device_ptr(),
+                                            xn_f32,
+                                            if need_attn_q8 { xn_q8 } else { 0u64 },
+                                            sub_m,
+                                            &self.stream_compute,
+                                        )?;
+                                        self.launch_hc_mix_after_norm_predeq(
+                                            hc_attn_di,
+                                            hc_attn_up,
+                                            pre_di0,
+                                            pre_di1,
+                                            pre_up,
+                                            xn_f32,
+                                            xn_q8,
+                                            sub_mixed_f32,
+                                            0u64,
+                                            sub_hc_inj,
+                                            sub_m,
+                                            true,
+                                            &self.stream_compute,
+                                        )?;
+                                        sub0 += sub_m;
+                                    }
+                                }
+                                LayerResDev::Standard { attn_norm, .. } => {
+                                    let mut sub0 = 0usize;
+                                    while sub0 < chunk_len {
+                                        let sub_m = (chunk_len - sub0).min(PREFILL_SUBCHUNK);
+                                        let sub_res_hc = res_hc + (sub0 * hc_dim * 4) as u64;
+                                        let sub_mixed_f32 = mixed_f32 + (sub0 * d * 4) as u64;
+                                        self.launch_hc_grouped_rmsnorm(
+                                            sub_res_hc,
+                                            attn_norm.as_device_ptr(),
+                                            sub_mixed_f32,
+                                            0u64,
+                                            sub_m,
+                                            &self.stream_compute,
+                                        )?;
+                                        sub0 += sub_m;
+                                    }
+                                }
                             }
                             if let (Some(p), Some(t)) = (prof_opt.as_mut(), thca) {
                                 self.stream_compute.synchronize()?;
@@ -2770,7 +2808,7 @@ impl Qwen4Runtime {
                                         &self.stream_compute,
                                     )?;
                                 }
-                                self.launch_hc_combine_inplace(
+                                self.launch_layer_post_ffn_combine(
                                     sub_res_hc,
                                     mixer_tmp,
                                     sub_hc_inj,
@@ -2788,38 +2826,52 @@ impl Qwen4Runtime {
                             };
                             let mut arena = F16Arena::new((block_out, block_out_bytes), (0, 0));
                             let pre_qsa = match &self.layers[il].mixer {
-                                MixerLayerDev::Qsa(qsa) => QsaPredeq {
-                                    attn_q: self.pre_dequant_weight(
+                                MixerLayerDev::Qsa(qsa) => {
+                                    let attn_q = self.pre_dequant_weight(
                                         &qsa.attn_q,
                                         &mut arena,
                                         &self.stream_compute,
-                                    )?,
-                                    attn_o: self.pre_dequant_weight(
+                                    )?;
+                                    let attn_o = self.pre_dequant_weight(
                                         &qsa.attn_output,
                                         &mut arena,
                                         &self.stream_compute,
-                                    )?,
-                                    attn_k: self.pre_dequant_weight(
+                                    )?;
+                                    let attn_k = self.pre_dequant_weight(
                                         &qsa.attn_k,
                                         &mut arena,
                                         &self.stream_compute,
-                                    )?,
-                                    attn_v: self.pre_dequant_weight(
+                                    )?;
+                                    let attn_v = self.pre_dequant_weight(
                                         &qsa.attn_v,
                                         &mut arena,
                                         &self.stream_compute,
-                                    )?,
-                                    idx_q: self.pre_dequant_weight(
-                                        &qsa.idx_q_proj,
-                                        &mut arena,
-                                        &self.stream_compute,
-                                    )?,
-                                    idx_k: self.pre_dequant_weight(
-                                        &qsa.idx_k_proj,
-                                        &mut arena,
-                                        &self.stream_compute,
-                                    )?,
-                                },
+                                    )?;
+                                    let (idx_q, idx_k) = if let Some(idx) = &qsa.indexer {
+                                        (
+                                            self.pre_dequant_weight(
+                                                &idx.idx_q_proj,
+                                                &mut arena,
+                                                &self.stream_compute,
+                                            )?,
+                                            self.pre_dequant_weight(
+                                                &idx.idx_k_proj,
+                                                &mut arena,
+                                                &self.stream_compute,
+                                            )?,
+                                        )
+                                    } else {
+                                        (None, None)
+                                    };
+                                    QsaPredeq {
+                                        attn_q,
+                                        attn_o,
+                                        attn_k,
+                                        attn_v,
+                                        idx_q,
+                                        idx_k,
+                                    }
+                                }
                                 _ => unreachable!(),
                             };
                             if let (Some(p), Some(t)) = (prof_opt.as_mut(), tqp0) {
@@ -2852,7 +2904,7 @@ impl Qwen4Runtime {
                                     sub_m,
                                     prof_opt.as_mut(),
                                 )?;
-                                self.launch_hc_combine_inplace(
+                                self.launch_layer_post_ffn_combine(
                                     sub_res_hc,
                                     mixer_tmp,
                                     sub_hc_inj,
@@ -2876,36 +2928,46 @@ impl Qwen4Runtime {
                         }
                         {
                             let mut arena = F16Arena::new((wf16_base, wf16_bytes), (0, 0));
-                            let (mut pre_fdi0, mut pre_fdi1, need_fdi1) =
-                                match &self.layers[il].hc_ffn_di {
-                                    HcDownInjectDev::Fused { down_inject } => (
-                                        self.pre_dequant_weight(
-                                            down_inject,
+                            let (mut pre_fdi0, mut pre_fdi1, need_fdi1, mut pre_fup, need_fhc) =
+                                match &self.layers[il].res {
+                                    LayerResDev::Hc {
+                                        hc_ffn_di,
+                                        hc_ffn_up,
+                                        ..
+                                    } => {
+                                        let (d0, d1, nd1) = match hc_ffn_di {
+                                            HcDownInjectDev::Fused { down_inject } => (
+                                                self.pre_dequant_weight(
+                                                    down_inject,
+                                                    &mut arena,
+                                                    &self.stream_compute,
+                                                )?,
+                                                None,
+                                                false,
+                                            ),
+                                            HcDownInjectDev::Split { down, inject } => (
+                                                self.pre_dequant_weight(
+                                                    down,
+                                                    &mut arena,
+                                                    &self.stream_compute,
+                                                )?,
+                                                self.pre_dequant_weight(
+                                                    inject,
+                                                    &mut arena,
+                                                    &self.stream_compute,
+                                                )?,
+                                                true,
+                                            ),
+                                        };
+                                        let fup = self.pre_dequant_weight(
+                                            hc_ffn_up,
                                             &mut arena,
                                             &self.stream_compute,
-                                        )?,
-                                        None,
-                                        false,
-                                    ),
-                                    HcDownInjectDev::Split { down, inject } => (
-                                        self.pre_dequant_weight(
-                                            down,
-                                            &mut arena,
-                                            &self.stream_compute,
-                                        )?,
-                                        self.pre_dequant_weight(
-                                            inject,
-                                            &mut arena,
-                                            &self.stream_compute,
-                                        )?,
-                                        true,
-                                    ),
+                                        )?;
+                                        (d0, d1, nd1, fup, true)
+                                    }
+                                    LayerResDev::Standard { .. } => (None, None, false, None, false),
                                 };
-                            let mut pre_fup = self.pre_dequant_weight(
-                                &self.layers[il].hc_ffn_up,
-                                &mut arena,
-                                &self.stream_compute,
-                            )?;
                             let mut pre_router = self.pre_dequant_weight(
                                 &self.layers[il].ffn_gate_inp,
                                 &mut arena,
@@ -2926,9 +2988,10 @@ impl Qwen4Runtime {
                                 &mut arena,
                                 &self.stream_compute,
                             )?;
-                            let stage3_all_fit = pre_fdi0.is_some()
-                                && (!need_fdi1 || pre_fdi1.is_some())
-                                && pre_fup.is_some()
+                            let stage3_all_fit = (!need_fhc
+                                || (pre_fdi0.is_some()
+                                    && (!need_fdi1 || pre_fdi1.is_some())
+                                    && pre_fup.is_some()))
                                 && pre_router.is_some()
                                 && pre_sh_g.is_some()
                                 && pre_sh_u.is_some()
@@ -2951,9 +3014,6 @@ impl Qwen4Runtime {
                                 let sub_block_out = block_out + (sub0 * d * 4) as u64;
                                 let sub_topk_ids = topk_ids_base + (sub0 * k_top * 4) as u64;
                                 let sub_topk_wts = topk_wts_base + (sub0 * k_top * 4) as u64;
-                                let need_ffn_q8 = hc_di_needs_q8(&self.layers[il].hc_ffn_di)
-                                    && (sub_m <= DECODE_BATCH_MAX
-                                        || hc_di_exceeds_wf16(&self.layers[il].hc_ffn_di));
                                 let ffn_mix_q8 = if sub_m > DECODE_BATCH_MAX
                                     && ty_uses_f32_act(self.layers[il].ffn_gate_inp_shexp.ty)
                                 {
@@ -2961,29 +3021,54 @@ impl Qwen4Runtime {
                                 } else {
                                     mixed_q8
                                 };
-                                self.launch_hc_grouped_rmsnorm(
-                                    sub_res_hc,
-                                    self.layers[il].hc_ffn_norm.as_device_ptr(),
-                                    xn_f32,
-                                    if need_ffn_q8 { xn_q8 } else { 0u64 },
-                                    sub_m,
-                                    &self.stream_compute,
-                                )?;
-                                self.launch_hc_mix_after_norm_predeq(
-                                    &self.layers[il].hc_ffn_di,
-                                    &self.layers[il].hc_ffn_up,
-                                    pre_fdi0,
-                                    pre_fdi1,
-                                    pre_fup,
-                                    xn_f32,
-                                    xn_q8,
-                                    sub_mixed_f32,
-                                    ffn_mix_q8,
-                                    sub_hc_inj,
-                                    sub_m,
-                                    true,
-                                    &self.stream_compute,
-                                )?;
+                                match &self.layers[il].res {
+                                    LayerResDev::Hc {
+                                        hc_ffn_norm,
+                                        hc_ffn_di,
+                                        hc_ffn_up,
+                                        ..
+                                    } => {
+                                        let need_ffn_q8 = hc_di_needs_q8(hc_ffn_di)
+                                            && (sub_m <= DECODE_BATCH_MAX
+                                                || hc_di_exceeds_wf16(hc_ffn_di));
+                                        self.launch_hc_grouped_rmsnorm(
+                                            sub_res_hc,
+                                            hc_ffn_norm.as_device_ptr(),
+                                            xn_f32,
+                                            if need_ffn_q8 { xn_q8 } else { 0u64 },
+                                            sub_m,
+                                            &self.stream_compute,
+                                        )?;
+                                        self.launch_hc_mix_after_norm_predeq(
+                                            hc_ffn_di,
+                                            hc_ffn_up,
+                                            pre_fdi0,
+                                            pre_fdi1,
+                                            pre_fup,
+                                            xn_f32,
+                                            xn_q8,
+                                            sub_mixed_f32,
+                                            ffn_mix_q8,
+                                            sub_hc_inj,
+                                            sub_m,
+                                            true,
+                                            &self.stream_compute,
+                                        )?;
+                                    }
+                                    LayerResDev::Standard {
+                                        post_attention_norm,
+                                        ..
+                                    } => {
+                                        self.launch_hc_grouped_rmsnorm(
+                                            sub_res_hc,
+                                            post_attention_norm.as_device_ptr(),
+                                            sub_mixed_f32,
+                                            ffn_mix_q8,
+                                            sub_m,
+                                            &self.stream_compute,
+                                        )?;
+                                    }
+                                }
                                 self.launch_moe_route_to_predeq(
                                     &self.layers[il],
                                     sub_mixed_f32,
@@ -3074,28 +3159,14 @@ impl Qwen4Runtime {
                                 }
                             }
 
-                            let need_attn_q8 = hc_di_needs_q8(&self.layers[il].hc_attn_di)
-                                && (sub_m <= DECODE_BATCH_MAX
-                                    || hc_di_exceeds_wf16(&self.layers[il].hc_attn_di));
-                            let need_ffn_q8 = hc_di_needs_q8(&self.layers[il].hc_ffn_di)
-                                && (sub_m <= DECODE_BATCH_MAX
-                                    || hc_di_exceeds_wf16(&self.layers[il].hc_ffn_di));
                             let attn_mix_q8 = if sub_m > DECODE_BATCH_MAX {
                                 0u64
                             } else {
                                 mixed_q8
                             };
-                            self.launch_hc_grouped_rmsnorm(
+                            self.launch_layer_pre_attn(
+                                &self.layers[il].res,
                                 sub_res_hc,
-                                self.layers[il].hc_attn_norm.as_device_ptr(),
-                                xn_f32,
-                                if need_attn_q8 { xn_q8 } else { 0u64 },
-                                sub_m,
-                                &self.stream_compute,
-                            )?;
-                            self.launch_hc_mix_after_norm(
-                                &self.layers[il].hc_attn_di,
-                                &self.layers[il].hc_attn_up,
                                 xn_f32,
                                 xn_q8,
                                 sub_mixed_f32,
@@ -3134,24 +3205,15 @@ impl Qwen4Runtime {
                                 )?;
                             }
 
-                            self.launch_hc_combine_grouped_rmsnorm(
+                            self.launch_layer_post_attn_pre_ffn(
+                                &self.layers[il].res,
                                 sub_res_hc,
                                 mixer_tmp,
                                 sub_hc_inj,
-                                self.layers[il].hc_ffn_norm.as_device_ptr(),
-                                xn_f32,
-                                if need_ffn_q8 { xn_q8 } else { 0u64 },
-                                sub_m,
-                                &self.stream_compute,
-                            )?;
-                            self.launch_hc_mix_after_norm(
-                                &self.layers[il].hc_ffn_di,
-                                &self.layers[il].hc_ffn_up,
                                 xn_f32,
                                 xn_q8,
                                 sub_mixed_f32,
                                 mixed_q8,
-                                sub_hc_inj,
                                 sub_m,
                                 true,
                                 &self.stream_compute,
@@ -3219,7 +3281,7 @@ impl Qwen4Runtime {
                         prof_opt.as_mut(),
                     )?;
 
-                    self.launch_hc_combine_inplace(
+                    self.launch_layer_post_ffn_combine(
                         res_hc,
                         block_out,
                         hc_inj,
@@ -3267,13 +3329,15 @@ impl Qwen4Runtime {
 
                 if is_last && !hold_macro_vmm {
                     let last_off = ((chunk_len - 1) * hc_dim * 4) as u64;
-                    if let Some(mtp_head) = &self.mtp_head {
-                        mtp_head.h_flat_buf.copy_from_dev_async(
-                            0,
-                            res_hc + last_off,
-                            hc_dim * 4,
-                            &self.stream_compute,
-                        )?;
+                    if self.cfg.has_hc() {
+                        if let Some(mtp_head) = &self.mtp_head {
+                            mtp_head.h_flat_buf.copy_from_dev_async(
+                                0,
+                                res_hc + last_off,
+                                hc_dim * 4,
+                                &self.stream_compute,
+                            )?;
+                        }
                     }
                     last_logits = self.compute_final_logits(res_hc + last_off, 1)?;
                 } else {

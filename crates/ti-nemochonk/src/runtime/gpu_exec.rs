@@ -184,6 +184,7 @@ pub struct GpuStepTimings {
 #[derive(Clone, Copy, Debug)]
 pub enum GpuLogitReadout<'a> {
     Full,
+    GreedyArgmax,
     CompactWithZ {
         inv_temps: &'a [f32],
         top_k: usize,
@@ -200,6 +201,7 @@ pub struct GpuStepTrace {
     pub h_final: Vec<f32>,
     pub logits: Vec<f32>,
     pub compact_wires: Vec<NcCompactLogitsWire>,
+    pub argmax_ids: Vec<u32>,
     pub checkpoints: BTreeMap<String, Vec<f32>>,
     pub moe_topk: BTreeMap<usize, Vec<(usize, f32)>>,
     pub timings: GpuStepTimings,
@@ -210,8 +212,22 @@ pub struct GpuBatchOutput {
     pub h_finals: Vec<f32>,
     pub logits: Vec<f32>,
     pub compact_wires: Vec<NcCompactLogitsWire>,
+    pub argmax_ids: Vec<u32>,
     pub checkpoints: BTreeMap<String, Vec<f32>>,
     pub timings: GpuStepTimings,
+}
+
+fn collect_greedy_argmax_ids(raw_ids: &[i32], vocab: usize) -> Result<Vec<u32>, String> {
+    let mut out = Vec::with_capacity(raw_ids.len());
+    for (row, &id) in raw_ids.iter().enumerate() {
+        if id < 0 || (id as usize) >= vocab {
+            return Err(format!(
+                "GPU greedy argmax row {row} produced out-of-range id {id} for vocab {vocab}"
+            ));
+        }
+        out.push(id as u32);
+    }
+    Ok(out)
 }
 
 fn download_ckpt_f32(
@@ -1618,6 +1634,42 @@ impl GpuScratch {
         )?;
         self.d_hist_out
             .download_at_async(0, &mut self.h_hist_out[..n_rows], stream)
+    }
+
+    pub fn run_greedy_argmax(
+        &mut self,
+        ptx: &NemoChonkPtx,
+        n_rows: usize,
+        vocab: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        if n_rows > self.max_logit_batch || n_rows > self.h_sample_idx.len() {
+            return Err(format!(
+                "run_greedy_argmax n_rows={n_rows} exceeds cap (max_logit_batch={}, h_sample_idx={})",
+                self.max_logit_batch,
+                self.h_sample_idx.len(),
+            ));
+        }
+        if vocab == 0 {
+            return Err("run_greedy_argmax vocab must be > 0".to_string());
+        }
+        let n_blocks = vocab.div_ceil(2048).clamp(1, GPU_SAMPLE_BLOCKS_MAX);
+        ptx.argmax_logits(
+            self.d_logits.as_device_ptr(),
+            self.d_sample_part_val.as_device_ptr(),
+            self.d_sample_part_idx.as_device_ptr(),
+            self.d_sample_out_idx.as_device_ptr(),
+            0,
+            n_rows,
+            vocab,
+            n_blocks,
+            stream,
+        )?;
+        self.d_sample_out_idx
+            .download_at_async(0, &mut self.h_sample_idx[..n_rows], stream)
     }
 
     pub fn download_single_logit_row(
@@ -5037,6 +5089,9 @@ fn run_whole_step_graph_gpu(
             sc.d_logits
                 .download_at_async(0, &mut sc.h_logits[..m * cfg.vocab_size], stream)?;
         }
+        GpuLogitReadout::GreedyArgmax => {
+            sc.run_greedy_argmax(ptx, m, cfg.vocab_size, stream)?;
+        }
         GpuLogitReadout::CompactWithZ { inv_temps, top_k } => {
             sc.run_compact_logits_z(ptx, m, cfg.vocab_size, inv_temps, top_k, stream)?;
         }
@@ -5334,17 +5389,25 @@ pub fn forward_token_gpu_with_adapters_ext(
                 )?;
                 slot_pool.last_h_final[slot].copy_from_slice(&sc.h_h_final[..d]);
                 slot_pool.seq_len[slot] += 1;
-                let (logits, compact_wires) = match readout {
-                    GpuLogitReadout::Full => (sc.h_logits[..cfg.vocab_size].to_vec(), Vec::new()),
-                    GpuLogitReadout::CompactWithZ { .. } => {
-                        (Vec::new(), sc.h_compact_out[..1].to_vec())
+                let (logits, compact_wires, argmax_ids) = match readout {
+                    GpuLogitReadout::Full => {
+                        (sc.h_logits[..cfg.vocab_size].to_vec(), Vec::new(), Vec::new())
                     }
-                    GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new()),
+                    GpuLogitReadout::GreedyArgmax => (
+                        Vec::new(),
+                        Vec::new(),
+                        collect_greedy_argmax_ids(&sc.h_sample_idx[..1], cfg.vocab_size)?,
+                    ),
+                    GpuLogitReadout::CompactWithZ { .. } => {
+                        (Vec::new(), sc.h_compact_out[..1].to_vec(), Vec::new())
+                    }
+                    GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new(), Vec::new()),
                 };
                 return Ok(GpuStepTrace {
                     h_final: sc.h_h_final[..d].to_vec(),
                     logits,
                     compact_wires,
+                    argmax_ids,
                     checkpoints,
                     moe_topk,
                     timings,
@@ -5845,6 +5908,9 @@ pub fn forward_token_gpu_with_adapters_ext(
             sc.d_logits
                 .download_at_async(0, &mut sc.h_logits[..cfg.vocab_size], stream)?;
         }
+        GpuLogitReadout::GreedyArgmax => {
+            sc.run_greedy_argmax(ptx, 1, cfg.vocab_size, stream)?;
+        }
         GpuLogitReadout::CompactWithZ { inv_temps, top_k } => {
             sc.run_compact_logits_z(ptx, 1, cfg.vocab_size, inv_temps, top_k, stream)?;
         }
@@ -5864,10 +5930,17 @@ pub fn forward_token_gpu_with_adapters_ext(
     slot_pool.last_h_final[slot].copy_from_slice(&sc.h_h_final[..d]);
     slot_pool.seq_len[slot] += 1;
 
-    let (logits, compact_wires) = match readout {
-        GpuLogitReadout::Full => (sc.h_logits[..cfg.vocab_size].to_vec(), Vec::new()),
-        GpuLogitReadout::CompactWithZ { .. } => (Vec::new(), sc.h_compact_out[..1].to_vec()),
-        GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new()),
+    let (logits, compact_wires, argmax_ids) = match readout {
+        GpuLogitReadout::Full => (sc.h_logits[..cfg.vocab_size].to_vec(), Vec::new(), Vec::new()),
+        GpuLogitReadout::GreedyArgmax => (
+            Vec::new(),
+            Vec::new(),
+            collect_greedy_argmax_ids(&sc.h_sample_idx[..1], cfg.vocab_size)?,
+        ),
+        GpuLogitReadout::CompactWithZ { .. } => {
+            (Vec::new(), sc.h_compact_out[..1].to_vec(), Vec::new())
+        }
+        GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new(), Vec::new()),
     };
 
     if collect_checkpoints {
@@ -5881,6 +5954,7 @@ pub fn forward_token_gpu_with_adapters_ext(
         h_final: sc.h_h_final[..d].to_vec(),
         logits,
         compact_wires,
+        argmax_ids,
         checkpoints,
         moe_topk,
         timings,
@@ -6218,6 +6292,7 @@ fn forward_batch_gpu_with_adapters_inner(
             h_finals: Vec::new(),
             logits: Vec::new(),
             compact_wires: Vec::new(),
+            argmax_ids: Vec::new(),
             checkpoints: BTreeMap::new(),
             timings: GpuStepTimings::default(),
         });
@@ -6447,19 +6522,27 @@ fn forward_batch_gpu_with_adapters_inner(
                         }
                     }
                 }
-                let (logits, compact_wires) = match readout {
-                    GpuLogitReadout::Full => {
-                        (sc.h_logits[..m * cfg.vocab_size].to_vec(), Vec::new())
-                    }
+                let (logits, compact_wires, argmax_ids) = match readout {
+                    GpuLogitReadout::Full => (
+                        sc.h_logits[..m * cfg.vocab_size].to_vec(),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                    GpuLogitReadout::GreedyArgmax => (
+                        Vec::new(),
+                        Vec::new(),
+                        collect_greedy_argmax_ids(&sc.h_sample_idx[..m], cfg.vocab_size)?,
+                    ),
                     GpuLogitReadout::CompactWithZ { .. } => {
-                        (Vec::new(), sc.h_compact_out[..m].to_vec())
+                        (Vec::new(), sc.h_compact_out[..m].to_vec(), Vec::new())
                     }
-                    GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new()),
+                    GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new(), Vec::new()),
                 };
                 return Ok(GpuBatchOutput {
                     h_finals: sc.h_h_final[..m * d].to_vec(),
                     logits,
                     compact_wires,
+                    argmax_ids,
                     checkpoints,
                     timings,
                 });
@@ -7041,6 +7124,9 @@ fn forward_batch_gpu_with_adapters_inner(
                 sc.d_logits
                     .download_at_async(0, &mut sc.h_logits[..n_lr * cfg.vocab_size], stream)?;
             }
+            GpuLogitReadout::GreedyArgmax => {
+                sc.run_greedy_argmax(ptx, n_lr, cfg.vocab_size, stream)?;
+            }
             GpuLogitReadout::CompactWithZ { inv_temps, top_k } => {
                 sc.run_compact_logits_z(ptx, n_lr, cfg.vocab_size, inv_temps, top_k, stream)?;
             }
@@ -7114,6 +7200,9 @@ fn forward_batch_gpu_with_adapters_inner(
                         stream,
                     )?;
                 }
+                GpuLogitReadout::GreedyArgmax => {
+                    sc.run_greedy_argmax(ptx, n_lr, cfg.vocab_size, stream)?;
+                }
                 GpuLogitReadout::CompactWithZ { inv_temps, top_k } => {
                     sc.run_compact_logits_z(ptx, n_lr, cfg.vocab_size, inv_temps, top_k, stream)?;
                 }
@@ -7168,12 +7257,23 @@ fn forward_batch_gpu_with_adapters_inner(
         }
     }
 
-    let (logits, compact_wires) = match readout {
-        GpuLogitReadout::Full => (sc.h_logits[..n_lr * cfg.vocab_size].to_vec(), Vec::new()),
-        GpuLogitReadout::CompactWithZ { .. } => {
-            (Vec::new(), sc.h_compact_out[..n_lr].to_vec())
-        }
-        GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new()),
+    let (logits, compact_wires, argmax_ids) = match readout {
+        GpuLogitReadout::Full => (
+            sc.h_logits[..n_lr * cfg.vocab_size].to_vec(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        GpuLogitReadout::GreedyArgmax => (
+            Vec::new(),
+            Vec::new(),
+            collect_greedy_argmax_ids(&sc.h_sample_idx[..n_lr], cfg.vocab_size)?,
+        ),
+        GpuLogitReadout::CompactWithZ { .. } => (
+            Vec::new(),
+            sc.h_compact_out[..n_lr].to_vec(),
+            Vec::new(),
+        ),
+        GpuLogitReadout::Hist1024 { .. } => (Vec::new(), Vec::new(), Vec::new()),
     };
 
     if collect_checkpoints {
@@ -7187,6 +7287,7 @@ fn forward_batch_gpu_with_adapters_inner(
         h_finals: sc.h_h_final[..m * d].to_vec(),
         logits,
         compact_wires,
+        argmax_ids,
         checkpoints,
         timings,
     })

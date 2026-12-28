@@ -620,7 +620,7 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     int nt, int n_head, int head_dim, int swa_window, int raw_ring_size,
-    int comp_stride, int k_sel, float kq_scale, int split_kv
+    int comp_stride, int k_sel, float kq_scale, int split_kv, int raw_valid_start
 ) {
     __shared__ __half s_kv[8][520];
     __shared__ float s_scores[8][16][8];
@@ -638,8 +638,8 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
     if (t >= nt) return;
 
     const int cur_pos = pos[t];
-    const int raw_start = max(0, cur_pos - swa_window + 1);
-    const int n_raw = cur_pos - raw_start + 1;
+    const int raw_start = min(cur_pos + 1, max(raw_valid_start, max(0, cur_pos - swa_window + 1)));
+    const int n_raw = max(0, cur_pos - raw_start + 1);
     const int n_comp = (comp_cache != nullptr && topk_ids != nullptr && n_visible != nullptr)
         ? min(n_visible[t], k_sel)
         : 0;

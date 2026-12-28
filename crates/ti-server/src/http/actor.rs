@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,7 @@ use ti_format::ortho_proj::{
     composite_adapter_cache_key_v3, validate_engram_alpha, validate_proj_strength, OrthoProjMode,
 };
 use ti_format::router_steer::{validate_steer_strength, RouterSteerSpace};
+use ti_moe::cassette::{mix_cassette_cache_key, validate_cassette_beta};
 use ti_sched::{
     AtomicPromptProgressTable, EngineMetrics, FinishReason, ModelRunner, Priority, PromptProgress,
     RequestAdapter, RequestOptions, RequestSubmission, SamplingParams, Scheduler, SchedulerConfig,
@@ -25,6 +26,7 @@ use crate::tokenizer::{
     ChatMessage, Hy4Tokenizer, PromptEncoder, ReasoningEffort, ToolOrderStabilizer, ToolSpec,
 };
 
+use super::parser::CassetteRequestSpec;
 use super::{build_think_guard, build_think_guard_rules, MAX_CONTROL_QUEUE, MAX_ENGINE_QUEUE};
 
 pub const MAX_CONSECUTIVE_STEP_ERRORS: u32 = 3;
@@ -131,6 +133,63 @@ pub struct ServerRouterSteerConfig {
     pub default_strength: f32,
     pub space: RouterSteerSpace,
     pub default_on: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerCassetteConfig {
+    pub names: Vec<String>,
+    pub cassette_hash: u64,
+    pub default_beta: f32,
+    pub default_on: bool,
+}
+
+pub fn resolve_cassette_request(
+    cfg: Option<&ServerCassetteConfig>,
+    spec: Option<&CassetteRequestSpec>,
+    base_adapter: RequestAdapter,
+) -> Result<RequestAdapter, String> {
+    let active_cfg = cfg.filter(|c| c.cassette_hash != 0);
+    let Some(req) = spec else {
+        if let Some(c) = active_cfg {
+            if c.default_on && c.default_beta != 0.0 {
+                let beta = validate_cassette_beta(c.default_beta).map_err(|e| e.to_string())?;
+                if beta != 0.0 {
+                    let key = mix_cassette_cache_key(base_adapter.adapter_key, c.cassette_hash, beta);
+                    return Ok(base_adapter.with_cassette_beta(beta, key));
+                }
+            }
+        }
+        return Ok(base_adapter);
+    };
+    if matches!(req.name.as_deref(), Some("" | "off" | "none")) {
+        if let Some(b) = req.beta {
+            if b != 0.0 {
+                return Err("cassette is 'off' but non-zero cassette_beta was requested".to_string());
+            }
+        }
+        return Ok(base_adapter);
+    }
+    if req.name.is_none() && req.beta == Some(0.0) {
+        return Ok(base_adapter);
+    }
+    let Some(c) = active_cfg else {
+        return Err("cassette requested but no --cassette is loaded on this server".to_string());
+    };
+    if let Some(name) = req.name.as_deref() {
+        if !c.names.iter().any(|n| n == name) {
+            return Err(format!(
+                "unknown cassette '{name}' (loaded: [{}])",
+                c.names.join(", ")
+            ));
+        }
+    }
+    let raw_beta = req.beta.unwrap_or(c.default_beta);
+    let beta = validate_cassette_beta(raw_beta).map_err(|e| e.to_string())?;
+    if beta == 0.0 {
+        return Ok(base_adapter);
+    }
+    let key = mix_cassette_cache_key(base_adapter.adapter_key, c.cassette_hash, beta);
+    Ok(base_adapter.with_cassette_beta(beta, key))
 }
 
 fn effective_combo_alias(base_model_id: &str, pc: &ServerOrthoProjConfig) -> String {
@@ -1085,6 +1144,7 @@ pub struct EngineHandle {
     pub proj_cfg: Option<ServerOrthoProjConfig>,
     pub engram_cfg: Option<ServerEngramConfig>,
     pub steer_cfg: Option<ServerRouterSteerConfig>,
+    cassette_cfg: OnceLock<ServerCassetteConfig>,
     default_contrastive_beta: AtomicU32,
     failed_errors: Arc<Mutex<FailedRequestErrors>>,
     pub(super) shutdown_flag: Arc<AtomicBool>,
@@ -1714,6 +1774,7 @@ impl EngineHandle {
             proj_cfg,
             engram_cfg,
             steer_cfg,
+            cassette_cfg: OnceLock::new(),
             default_contrastive_beta: AtomicU32::new(0.0f32.to_bits()),
             failed_errors,
             shutdown_flag,
@@ -1752,6 +1813,22 @@ impl EngineHandle {
 
     pub fn default_contrastive_beta(&self) -> f32 {
         f32::from_bits(self.default_contrastive_beta.load(Ordering::Relaxed))
+    }
+
+    pub fn set_cassette_config(&self, cfg: ServerCassetteConfig) {
+        let _ = self.cassette_cfg.set(cfg);
+    }
+
+    pub fn cassette_config(&self) -> Option<&ServerCassetteConfig> {
+        self.cassette_cfg.get()
+    }
+
+    pub fn apply_cassette_to_adapter(
+        &self,
+        base_adapter: RequestAdapter,
+        spec: Option<&CassetteRequestSpec>,
+    ) -> Result<RequestAdapter, String> {
+        resolve_cassette_request(self.cassette_cfg.get(), spec, base_adapter)
     }
 
     pub fn encode_chat_prompt_cached(

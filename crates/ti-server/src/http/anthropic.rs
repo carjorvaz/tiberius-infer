@@ -17,9 +17,9 @@ use super::holdback::{
 };
 use super::parser::{
     begin_sse, extract_text_content, parse_anthropic_role, parse_anthropic_thinking_budget,
-    parse_contrastive_beta, parse_decensor_strength, parse_engram_alpha, parse_lora_scale,
-    parse_priority, parse_router_steer_strength, parse_sampling_checked, send_sse_event,
-    write_json_error, write_response, HttpRequest,
+    parse_cassette_request, parse_contrastive_beta, parse_decensor_strength, parse_engram_alpha,
+    parse_lora_scale, parse_priority, parse_router_steer_strength, parse_sampling_checked,
+    send_sse_event, write_json_error, write_response, HttpRequest,
 };
 use super::server::DisconnectProbe;
 use super::{DISCONNECT_POLL_INTERVAL, SSE_KEEPALIVE_INTERVAL};
@@ -772,8 +772,12 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
         Ok(s) => s,
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
     };
+    let explicit_cassette = match parse_cassette_request(&root) {
+        Ok(c) => c,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
     let req_model = root.get("model").and_then(|v| v.as_str().ok());
-    let (model, adapter) = match engine.resolve_request_all_adapters(
+    let (model, base_adapter) = match engine.resolve_request_all_adapters(
         req_model,
         explicit_lora_scale,
         explicit_decensor_strength,
@@ -781,6 +785,10 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
         explicit_steer_strength,
     ) {
         Ok(pair) => pair,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
+    let adapter = match engine.apply_cassette_to_adapter(base_adapter, explicit_cassette.as_ref()) {
+        Ok(a) => a,
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
     };
     let stream = matches!(root.get("stream"), Some(JVal::Bool(true)));

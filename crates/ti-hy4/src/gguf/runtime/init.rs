@@ -8,7 +8,7 @@ use ti_cpu::gguf_kquant::{
 };
 use ti_cpu::PinnedWorkerPool;
 use ti_cuda::ffi::CUdeviceptr;
-use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, DeviceOrthoProjLayer};
+use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, DeviceOrthoProjLayer, LruGraphCache};
 use ti_engram::GgufEngramReader;
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::ortho_proj::OrthoProjBasis;
@@ -19,8 +19,10 @@ use ti_sched::SuffixDrafter;
 use crate::dfly2::{DflyAdaptiveController, DraftMode, DFLY_KMAX};
 use crate::gguf::config::{
     Hy4GgufConfig, Hy4GgufFfnTensors, Hy4GgufSource, Hy4GgufTensorMap, Hy4GgufTensorSpec,
+    HY4G_DECODE_GRAPH_CACHE_CAP,
 };
 use crate::gguf::dfly21::DFly21Weights;
+use crate::gguf::engram_cache::EngramNode1Cache;
 use crate::gguf::ptx::{
     validate_smem_caps, Hy4gCompactLogitsScratchLayout, Hy4gCompactTopK64Wire,
     Hy4gHist1024ScratchLayout, Hy4gHist1024Wire, Hy4gMoeFmt, Hy4gMoeGroupDesc,
@@ -1129,6 +1131,11 @@ impl Hy4GgufRuntime {
         let h_gpu_tok_idx = ctx.alloc_pinned_bytes(max_chunk * topk_alloc * 4)?;
         let h_gpu_tok_w = ctx.alloc_pinned_bytes(max_chunk * topk_alloc * 4)?;
         let h_compact_wire = ctx.alloc_pinned_bytes(MAX_LOGIT_ROWS * wire_row_bytes)?;
+        let h_argmax = ctx.alloc_pinned_bytes((MAX_LOGIT_ROWS * 4).max(64))?;
+        let engram_cache = match &engram {
+            Some(r) => EngramNode1Cache::from_mb(opts.engram_node1_cache_mb, r.row_bytes())?,
+            None => None,
+        };
 
         let mut ortho_layers: Vec<Option<DeviceOrthoProjLayer>> =
             (0..cfg.n_layers).map(|_| None).collect();
@@ -1740,10 +1747,12 @@ impl Hy4GgufRuntime {
             tensors,
             gguf,
             engram,
+            engram_cache,
             pool,
             kv_pool,
             prec: opts.prec,
             use_cuda_graphs: opts.use_cuda_graphs,
+            gpu_greedy_argmax: opts.gpu_greedy_argmax,
             max_chunk,
             max_kv_tokens: opts.max_kv_tokens,
             hist1024_sampling: opts.hist1024_sampling,
@@ -1873,6 +1882,10 @@ impl Hy4GgufRuntime {
             h_gpu_tok_idx,
             h_gpu_tok_w,
             h_compact_wire,
+            h_argmax,
+            decode_graphs: LruGraphCache::new(HY4G_DECODE_GRAPH_CACHE_CAP),
+            decode_graph_hits: 0,
+            decode_graph_captures: 0,
             ortho_layers,
             ortho_half_space,
             default_proj_scale,

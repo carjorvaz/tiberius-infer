@@ -3,12 +3,12 @@ use std::time::Instant;
 
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
-use ti_cuda::{CudaBuffer, CudaContext, CudaPinnedBuffer, CudaStream, OrthoProjPtx};
+use ti_cuda::{CudaBuffer, CudaContext, CudaEvent, CudaPinnedBuffer, CudaStream, OrthoProjPtx};
 use ti_format::gguf::GgmlType;
 
 use crate::config::{
     muse_swa_ring_slots, DFlash2Config, MuseConfig, MuseKvQuant, MUSE_DFLASH2_RING_SLACK,
-    MUSE_PREFILL_CHUNK_MAX, MUSE_SWA_RING_SLACK,
+    MUSE_LORA_MAX_RANK, MUSE_PREFILL_CHUNK_MAX, MUSE_SWA_RING_SLACK,
 };
 use crate::ptx::{
     MuseDflash2StepParams, MuseHist1024Wire, MusePtx, MUSE_BLOCK_Q8_1_BYTES,
@@ -70,12 +70,217 @@ pub struct MuseCompactLogitRow {
     pub sum_exp_all: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+pub fn parse_profile_events_env_with<F>(get_env: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match get_env("TI_PROFILE_EVENTS") {
+        Some(raw) => {
+            let v = raw.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes" || v == "on"
+        }
+        None => false,
+    }
+}
+
+pub fn profile_events_enabled_from_env() -> bool {
+    parse_profile_events_env_with(|k| std::env::var(k).ok())
+}
+
+#[inline]
+pub fn elapsed_ms_to_us(ms: f32) -> u64 {
+    if !ms.is_finite() || ms <= 0.0 {
+        0
+    } else {
+        (f64::from(ms) * 1000.0).round() as u64
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MuseStepTimings {
     pub attn_us: u64,
     pub ffn_us: u64,
+    pub lora_us: u64,
     pub head_us: u64,
+    pub dflash2_draft_us: u64,
+    pub dflash2_verify_us: u64,
     pub total_us: u64,
+    pub events_measured: bool,
+}
+
+impl MuseStepTimings {
+    pub fn saturating_add_assign(&mut self, other: &Self) {
+        self.attn_us = self.attn_us.saturating_add(other.attn_us);
+        self.ffn_us = self.ffn_us.saturating_add(other.ffn_us);
+        self.lora_us = self.lora_us.saturating_add(other.lora_us);
+        self.head_us = self.head_us.saturating_add(other.head_us);
+        self.dflash2_draft_us = self.dflash2_draft_us.saturating_add(other.dflash2_draft_us);
+        self.dflash2_verify_us = self.dflash2_verify_us.saturating_add(other.dflash2_verify_us);
+        self.total_us = self.total_us.saturating_add(other.total_us);
+        self.events_measured = self.events_measured || other.events_measured;
+    }
+}
+
+pub struct MuseProfileEvents {
+    pub attn_start: Vec<CudaEvent>,
+    pub attn_end: Vec<CudaEvent>,
+    pub ffn_start: Vec<CudaEvent>,
+    pub ffn_end: Vec<CudaEvent>,
+    pub lora_qkvg_start: Vec<CudaEvent>,
+    pub lora_qkvg_end: Vec<CudaEvent>,
+    pub lora_wo_start: Vec<CudaEvent>,
+    pub lora_wo_end: Vec<CudaEvent>,
+    pub lora_gu_start: Vec<CudaEvent>,
+    pub lora_gu_end: Vec<CudaEvent>,
+    pub lora_down_start: Vec<CudaEvent>,
+    pub lora_down_end: Vec<CudaEvent>,
+    pub head_start: CudaEvent,
+    pub head_end: CudaEvent,
+    pub df_draft_start: CudaEvent,
+    pub df_draft_end: CudaEvent,
+}
+
+impl MuseProfileEvents {
+    pub fn new(ctx: &CudaContext, n_layers: usize) -> Result<Self, String> {
+        let mut attn_start = Vec::with_capacity(n_layers);
+        let mut attn_end = Vec::with_capacity(n_layers);
+        let mut ffn_start = Vec::with_capacity(n_layers);
+        let mut ffn_end = Vec::with_capacity(n_layers);
+        let mut lora_qkvg_start = Vec::with_capacity(n_layers);
+        let mut lora_qkvg_end = Vec::with_capacity(n_layers);
+        let mut lora_wo_start = Vec::with_capacity(n_layers);
+        let mut lora_wo_end = Vec::with_capacity(n_layers);
+        let mut lora_gu_start = Vec::with_capacity(n_layers);
+        let mut lora_gu_end = Vec::with_capacity(n_layers);
+        let mut lora_down_start = Vec::with_capacity(n_layers);
+        let mut lora_down_end = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            attn_start.push(ctx.new_event()?);
+            attn_end.push(ctx.new_event()?);
+            ffn_start.push(ctx.new_event()?);
+            ffn_end.push(ctx.new_event()?);
+            lora_qkvg_start.push(ctx.new_event()?);
+            lora_qkvg_end.push(ctx.new_event()?);
+            lora_wo_start.push(ctx.new_event()?);
+            lora_wo_end.push(ctx.new_event()?);
+            lora_gu_start.push(ctx.new_event()?);
+            lora_gu_end.push(ctx.new_event()?);
+            lora_down_start.push(ctx.new_event()?);
+            lora_down_end.push(ctx.new_event()?);
+        }
+        Ok(Self {
+            attn_start,
+            attn_end,
+            ffn_start,
+            ffn_end,
+            lora_qkvg_start,
+            lora_qkvg_end,
+            lora_wo_start,
+            lora_wo_end,
+            lora_gu_start,
+            lora_gu_end,
+            lora_down_start,
+            lora_down_end,
+            head_start: ctx.new_event()?,
+            head_end: ctx.new_event()?,
+            df_draft_start: ctx.new_event()?,
+            df_draft_end: ctx.new_event()?,
+        })
+    }
+
+    pub fn collect_step_timings(
+        &self,
+        weights: &MuseGpuWeights,
+        lora_active: bool,
+        ran_layers: bool,
+        ran_head: bool,
+        is_spec_verify: bool,
+    ) -> Result<MuseStepTimings, String> {
+        let mut attn_ms = 0.0f64;
+        let mut ffn_ms = 0.0f64;
+        let mut lora_ms = 0.0f64;
+        if ran_layers {
+            let n_layers = weights.layers.len().min(self.attn_start.len());
+            for (il, layer) in weights.layers.iter().take(n_layers).enumerate() {
+                let mut l_attn_lora = 0.0f64;
+                let mut l_ffn_lora = 0.0f64;
+                if lora_active {
+                    let has_qkvg = layer.attn_q_lora.is_some()
+                        || layer.attn_k_lora.is_some()
+                        || layer.attn_v_lora.is_some()
+                        || layer.attn_gate_lora.is_some();
+                    if has_qkvg {
+                        l_attn_lora += f64::from(
+                            self.lora_qkvg_end[il]
+                                .elapsed_ms_since(&self.lora_qkvg_start[il])?
+                                .max(0.0),
+                        );
+                    }
+                    if layer.attn_output_lora.is_some() {
+                        l_attn_lora += f64::from(
+                            self.lora_wo_end[il]
+                                .elapsed_ms_since(&self.lora_wo_start[il])?
+                                .max(0.0),
+                        );
+                    }
+                    if layer.ffn_gate_lora.is_some() || layer.ffn_up_lora.is_some() {
+                        l_ffn_lora += f64::from(
+                            self.lora_gu_end[il]
+                                .elapsed_ms_since(&self.lora_gu_start[il])?
+                                .max(0.0),
+                        );
+                    }
+                    if layer.ffn_down_lora.is_some() {
+                        l_ffn_lora += f64::from(
+                            self.lora_down_end[il]
+                                .elapsed_ms_since(&self.lora_down_start[il])?
+                                .max(0.0),
+                        );
+                    }
+                }
+                let raw_attn = f64::from(
+                    self.attn_end[il]
+                        .elapsed_ms_since(&self.attn_start[il])?
+                        .max(0.0),
+                );
+                let raw_ffn = f64::from(
+                    self.ffn_end[il]
+                        .elapsed_ms_since(&self.ffn_start[il])?
+                        .max(0.0),
+                );
+                attn_ms += (raw_attn - l_attn_lora).max(0.0);
+                ffn_ms += (raw_ffn - l_ffn_lora).max(0.0);
+                lora_ms += l_attn_lora + l_ffn_lora;
+            }
+        }
+        let head_ms = if ran_head {
+            f64::from(self.head_end.elapsed_ms_since(&self.head_start)?.max(0.0))
+        } else {
+            0.0
+        };
+        let attn_us = elapsed_ms_to_us(attn_ms as f32);
+        let ffn_us = elapsed_ms_to_us(ffn_ms as f32);
+        let lora_us = elapsed_ms_to_us(lora_ms as f32);
+        let head_us = elapsed_ms_to_us(head_ms as f32);
+        let dflash2_verify_us = if is_spec_verify {
+            attn_us
+                .saturating_add(ffn_us)
+                .saturating_add(lora_us)
+                .saturating_add(head_us)
+        } else {
+            0
+        };
+        Ok(MuseStepTimings {
+            attn_us,
+            ffn_us,
+            lora_us,
+            head_us,
+            dflash2_draft_us: 0,
+            dflash2_verify_us,
+            total_us: 0,
+            events_measured: true,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +299,7 @@ pub struct MuseDFlash2DraftGpuOutput {
     pub draft_tokens: Vec<i32>,
     pub top1_tokens: Vec<i32>,
     pub probs: Vec<f32>,
+    pub draft_us: u64,
 }
 
 pub struct MuseGpuKvPool {
@@ -362,6 +568,8 @@ pub struct MuseGpuScratch {
     pub d_ckpt_tmp: CudaBuffer,
     pub d_proj_scales: CudaBuffer,
     pub d_lora_scales: CudaBuffer,
+    pub d_lora_h: CudaBuffer,
+    pub profile_events: Option<MuseProfileEvents>,
     pub h_head_out_pinned: CudaPinnedBuffer,
     pub h_hist_out_pinned: CudaPinnedBuffer,
     pub h_step_in_pinned: CudaPinnedBuffer,
@@ -428,6 +636,7 @@ impl MuseGpuScratch {
 
         let mut total = 0usize;
         total += 4 * m * d * 4;
+        total += m * MUSE_LORA_MAX_RANK * 4;
         total += m * q8_row_d;
         total += 3 * m * qd * 4;
         total += 2 * m * kvd * 4;
@@ -569,6 +778,12 @@ impl MuseGpuScratch {
         let d_ckpt_tmp = alloc_tracked(ctx, m * max_d_qd * 4, vram_used, vram_cap)?;
         let d_proj_scales = alloc_tracked(ctx, m * 4, vram_used, vram_cap)?;
         let d_lora_scales = alloc_tracked(ctx, m * 4, vram_used, vram_cap)?;
+        let d_lora_h = alloc_tracked(ctx, m * MUSE_LORA_MAX_RANK * 4, vram_used, vram_cap)?;
+        let profile_events = if profile_events_enabled_from_env() {
+            Some(MuseProfileEvents::new(ctx, cfg.n_layers)?)
+        } else {
+            None
+        };
         let h_head_out_pinned = ctx.alloc_pinned_bytes(HEAD_OUT_TOTAL_BYTES)?;
         let h_hist_out_pinned = ctx.alloc_pinned_bytes(hist_out_bytes)?;
         let h_step_in_pinned = ctx.alloc_pinned_bytes(STEP_IN_TOTAL_BYTES)?;
@@ -723,6 +938,8 @@ impl MuseGpuScratch {
             d_ckpt_tmp,
             d_proj_scales,
             d_lora_scales,
+            d_lora_h,
+            profile_events,
             h_head_out_pinned,
             h_hist_out_pinned,
             h_step_in_pinned,
@@ -1123,6 +1340,7 @@ fn run_target_layers_on_stream(
     ptx: &MusePtx,
     ortho_ptx: Option<&OrthoProjPtx>,
     lora_active: bool,
+    record_profile_events: bool,
     weights: &MuseGpuWeights,
     kv_pool: &MuseGpuKvPool,
     scratch: &MuseGpuScratch,
@@ -1142,6 +1360,12 @@ fn run_target_layers_on_stream(
     let ff = cfg.ffn_size;
     let n_taps = tap_layers.len();
     let d_taps_ptr = scratch.d_taps.as_ref().map(|b| b.as_device_ptr()).unwrap_or(0);
+    let d_lora_h_ptr = scratch.d_lora_h.as_device_ptr();
+    let prof = if record_profile_events {
+        scratch.profile_events.as_ref()
+    } else {
+        None
+    };
 
     ptx.rmsnorm_f32(
         scratch.d_h.as_device_ptr(),
@@ -1154,6 +1378,11 @@ fn run_target_layers_on_stream(
     )?;
 
     for (il, layer) in weights.layers.iter().enumerate() {
+        if let Some(pe) = prof {
+            if let Some(ev) = pe.attn_start.get(il) {
+                ev.record(stream)?;
+            }
+        }
         if d_taps_ptr != 0 && n_taps > 0 {
             for (tap_idx, &tl) in tap_layers.iter().enumerate() {
                 if tl == il {
@@ -1262,50 +1491,70 @@ fn run_target_layers_on_stream(
             )?;
         }
         if lora_active {
-            let ls_ptr = scratch.d_lora_scales.as_device_ptr();
-            if let Some(ref lp) = layer.attn_q_lora {
-                lp.apply_f32(
-                    ptx,
-                    scratch.d_norm_f32.as_device_ptr(),
-                    scratch.d_q.as_device_ptr(),
-                    ls_ptr,
-                    m,
-                    0.0,
-                    stream,
-                )?;
-            }
-            if let Some(ref lp) = layer.attn_k_lora {
-                lp.apply_f32(
-                    ptx,
-                    scratch.d_norm_f32.as_device_ptr(),
-                    scratch.d_k.as_device_ptr(),
-                    ls_ptr,
-                    m,
-                    0.0,
-                    stream,
-                )?;
-            }
-            if let Some(ref lp) = layer.attn_v_lora {
-                lp.apply_f32(
-                    ptx,
-                    scratch.d_norm_f32.as_device_ptr(),
-                    scratch.d_v.as_device_ptr(),
-                    ls_ptr,
-                    m,
-                    0.0,
-                    stream,
-                )?;
-            }
-            if let Some(ref lp) = layer.attn_gate_lora {
-                lp.apply_f32(
-                    ptx,
-                    scratch.d_norm_f32.as_device_ptr(),
-                    scratch.d_attn_gate.as_device_ptr(),
-                    ls_ptr,
-                    m,
-                    0.0,
-                    stream,
-                )?;
+            let has_qkvg_lora = layer.attn_q_lora.is_some()
+                || layer.attn_k_lora.is_some()
+                || layer.attn_v_lora.is_some()
+                || layer.attn_gate_lora.is_some();
+            if has_qkvg_lora {
+                if let Some(pe) = prof {
+                    if let Some(ev) = pe.lora_qkvg_start.get(il) {
+                        ev.record(stream)?;
+                    }
+                }
+                let ls_ptr = scratch.d_lora_scales.as_device_ptr();
+                if let Some(ref lp) = layer.attn_q_lora {
+                    lp.apply_f32_2stage(
+                        ptx,
+                        scratch.d_norm_f32.as_device_ptr(),
+                        d_lora_h_ptr,
+                        scratch.d_q.as_device_ptr(),
+                        ls_ptr,
+                        m,
+                        0.0,
+                        stream,
+                    )?;
+                }
+                if let Some(ref lp) = layer.attn_k_lora {
+                    lp.apply_f32_2stage(
+                        ptx,
+                        scratch.d_norm_f32.as_device_ptr(),
+                        d_lora_h_ptr,
+                        scratch.d_k.as_device_ptr(),
+                        ls_ptr,
+                        m,
+                        0.0,
+                        stream,
+                    )?;
+                }
+                if let Some(ref lp) = layer.attn_v_lora {
+                    lp.apply_f32_2stage(
+                        ptx,
+                        scratch.d_norm_f32.as_device_ptr(),
+                        d_lora_h_ptr,
+                        scratch.d_v.as_device_ptr(),
+                        ls_ptr,
+                        m,
+                        0.0,
+                        stream,
+                    )?;
+                }
+                if let Some(ref lp) = layer.attn_gate_lora {
+                    lp.apply_f32_2stage(
+                        ptx,
+                        scratch.d_norm_f32.as_device_ptr(),
+                        d_lora_h_ptr,
+                        scratch.d_attn_gate.as_device_ptr(),
+                        ls_ptr,
+                        m,
+                        0.0,
+                        stream,
+                    )?;
+                }
+                if let Some(pe) = prof {
+                    if let Some(ev) = pe.lora_qkvg_end.get(il) {
+                        ev.record(stream)?;
+                    }
+                }
             }
         }
 
@@ -1525,15 +1774,26 @@ fn run_target_layers_on_stream(
         )?;
         if lora_active {
             if let Some(ref lp) = layer.attn_output_lora {
-                lp.apply_f32(
+                if let Some(pe) = prof {
+                    if let Some(ev) = pe.lora_wo_start.get(il) {
+                        ev.record(stream)?;
+                    }
+                }
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_norm_f32.as_device_ptr(),
+                    d_lora_h_ptr,
                     scratch.d_attn_out.as_device_ptr(),
                     scratch.d_lora_scales.as_device_ptr(),
                     m,
                     0.0,
                     stream,
                 )?;
+                if let Some(pe) = prof {
+                    if let Some(ev) = pe.lora_wo_end.get(il) {
+                        ev.record(stream)?;
+                    }
+                }
             }
         }
         ptx.rmsnorm_res_add_f32(
@@ -1546,6 +1806,14 @@ fn run_target_layers_on_stream(
             cfg.post_norm_eps,
             stream,
         )?;
+        if let Some(pe) = prof {
+            if let Some(ev) = pe.attn_end.get(il) {
+                ev.record(stream)?;
+            }
+            if let Some(ev) = pe.ffn_start.get(il) {
+                ev.record(stream)?;
+            }
+        }
 
         ptx.rmsnorm_q8_1(
             scratch.d_h.as_device_ptr(),
@@ -1570,7 +1838,7 @@ fn run_target_layers_on_stream(
             && layer.ffn_up.ty == GgmlType::Q4_K
             && d % 256 == 0
             && ff % 32 == 0;
-        let can_fused_swiglu_m1 = m == 1
+        let can_fused_swiglu_mt = m <= 16
             && !ffn_gu_lora
             && layer.ffn_gate.ty == GgmlType::Q4_K
             && layer.ffn_up.ty == GgmlType::Q4_K
@@ -1600,8 +1868,8 @@ fn run_target_layers_on_stream(
                 d,
                 stream,
             )?;
-        } else if can_fused_swiglu_m1 {
-            ptx.gemv_q4_k_swiglu_q8_1_m1(
+        } else if can_fused_swiglu_mt {
+            ptx.gemv_q4_k_swiglu_q8_1_mt(
                 layer.ffn_gate.as_device_ptr(),
                 layer.ffn_up.as_device_ptr(),
                 scratch.d_x_q8.as_device_ptr(),
@@ -1611,6 +1879,7 @@ fn run_target_layers_on_stream(
                     0
                 },
                 scratch.d_ffn_mid_q8.as_device_ptr(),
+                m,
                 ff,
                 d,
                 stream,
@@ -1664,11 +1933,17 @@ fn run_target_layers_on_stream(
                 stream,
             )?;
             if ffn_gu_lora {
+                if let Some(pe) = prof {
+                    if let Some(ev) = pe.lora_gu_start.get(il) {
+                        ev.record(stream)?;
+                    }
+                }
                 let ls_ptr = scratch.d_lora_scales.as_device_ptr();
                 if let Some(ref lp) = layer.ffn_gate_lora {
-                    lp.apply_f32(
+                    lp.apply_f32_2stage(
                         ptx,
                         scratch.d_norm_f32.as_device_ptr(),
+                        d_lora_h_ptr,
                         scratch.d_ffn_gate.as_device_ptr(),
                         ls_ptr,
                         m,
@@ -1677,15 +1952,21 @@ fn run_target_layers_on_stream(
                     )?;
                 }
                 if let Some(ref lp) = layer.ffn_up_lora {
-                    lp.apply_f32(
+                    lp.apply_f32_2stage(
                         ptx,
                         scratch.d_norm_f32.as_device_ptr(),
+                        d_lora_h_ptr,
                         scratch.d_ffn_up.as_device_ptr(),
                         ls_ptr,
                         m,
                         0.0,
                         stream,
                     )?;
+                }
+                if let Some(pe) = prof {
+                    if let Some(ev) = pe.lora_gu_end.get(il) {
+                        ev.record(stream)?;
+                    }
                 }
             }
             ptx.swiglu_q8_1(
@@ -1714,15 +1995,26 @@ fn run_target_layers_on_stream(
         )?;
         if lora_active {
             if let Some(ref lp) = layer.ffn_down_lora {
-                lp.apply_f32(
+                if let Some(pe) = prof {
+                    if let Some(ev) = pe.lora_down_start.get(il) {
+                        ev.record(stream)?;
+                    }
+                }
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_ffn_mid_f32.as_device_ptr(),
+                    d_lora_h_ptr,
                     scratch.d_attn_out.as_device_ptr(),
                     scratch.d_lora_scales.as_device_ptr(),
                     m,
                     0.0,
                     stream,
                 )?;
+                if let Some(pe) = prof {
+                    if let Some(ev) = pe.lora_down_end.get(il) {
+                        ev.record(stream)?;
+                    }
+                }
             }
         }
         ptx.rmsnorm_res_add_f32(
@@ -1746,6 +2038,11 @@ fn run_target_layers_on_stream(
                     weights.ortho_proj_mode.is_half_space(),
                     stream,
                 )?;
+            }
+        }
+        if let Some(pe) = prof {
+            if let Some(ev) = pe.ffn_end.get(il) {
+                ev.record(stream)?;
             }
         }
     }
@@ -2110,10 +2407,12 @@ fn run_target_layers_with_checkpoints(
         )?;
         if lora_active {
             let ls_ptr = scratch.d_lora_scales.as_device_ptr();
+            let lh_ptr = scratch.d_lora_h.as_device_ptr();
             if let Some(ref lp) = layer.attn_q_lora {
-                lp.apply_f32(
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_norm_f32.as_device_ptr(),
+                    lh_ptr,
                     scratch.d_q.as_device_ptr(),
                     ls_ptr,
                     m,
@@ -2122,9 +2421,10 @@ fn run_target_layers_with_checkpoints(
                 )?;
             }
             if let Some(ref lp) = layer.attn_k_lora {
-                lp.apply_f32(
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_norm_f32.as_device_ptr(),
+                    lh_ptr,
                     scratch.d_k.as_device_ptr(),
                     ls_ptr,
                     m,
@@ -2133,9 +2433,10 @@ fn run_target_layers_with_checkpoints(
                 )?;
             }
             if let Some(ref lp) = layer.attn_v_lora {
-                lp.apply_f32(
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_norm_f32.as_device_ptr(),
+                    lh_ptr,
                     scratch.d_v.as_device_ptr(),
                     ls_ptr,
                     m,
@@ -2144,9 +2445,10 @@ fn run_target_layers_with_checkpoints(
                 )?;
             }
             if let Some(ref lp) = layer.attn_gate_lora {
-                lp.apply_f32(
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_norm_f32.as_device_ptr(),
+                    lh_ptr,
                     scratch.d_attn_gate.as_device_ptr(),
                     ls_ptr,
                     m,
@@ -2334,9 +2636,10 @@ fn run_target_layers_with_checkpoints(
         )?;
         if lora_active {
             if let Some(ref lp) = layer.attn_output_lora {
-                lp.apply_f32(
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_lora_h.as_device_ptr(),
                     scratch.d_attn_out.as_device_ptr(),
                     scratch.d_lora_scales.as_device_ptr(),
                     m,
@@ -2400,10 +2703,12 @@ fn run_target_layers_with_checkpoints(
         )?;
         if lora_active {
             let ls_ptr = scratch.d_lora_scales.as_device_ptr();
+            let lh_ptr = scratch.d_lora_h.as_device_ptr();
             if let Some(ref lp) = layer.ffn_gate_lora {
-                lp.apply_f32(
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_norm_f32.as_device_ptr(),
+                    lh_ptr,
                     scratch.d_ffn_gate.as_device_ptr(),
                     ls_ptr,
                     m,
@@ -2412,9 +2717,10 @@ fn run_target_layers_with_checkpoints(
                 )?;
             }
             if let Some(ref lp) = layer.ffn_up_lora {
-                lp.apply_f32(
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_norm_f32.as_device_ptr(),
+                    lh_ptr,
                     scratch.d_ffn_up.as_device_ptr(),
                     ls_ptr,
                     m,
@@ -2447,9 +2753,10 @@ fn run_target_layers_with_checkpoints(
         )?;
         if lora_active {
             if let Some(ref lp) = layer.ffn_down_lora {
-                lp.apply_f32(
+                lp.apply_f32_2stage(
                     ptx,
                     scratch.d_ffn_mid_f32.as_device_ptr(),
+                    scratch.d_lora_h.as_device_ptr(),
                     scratch.d_attn_out.as_device_ptr(),
                     scratch.d_lora_scales.as_device_ptr(),
                     m,
@@ -2764,6 +3071,7 @@ pub fn dflash2_draft_gpu(
             draft_tokens: Vec::new(),
             top1_tokens: Vec::new(),
             probs: Vec::new(),
+            draft_us: 0,
         });
     }
     if slot >= kv_pool.max_slots || kv_pool.df_n_layers == 0 {
@@ -3002,6 +3310,9 @@ pub fn dflash2_draft_gpu(
         block_size: block_size as u16,
     };
 
+    if let Some(pe) = scratch.profile_events.as_ref() {
+        pe.df_draft_start.record(stream)?;
+    }
     graphs.run_or_capture(key, stream, |s| {
         if let TokenEmbdStorage::Gpu {
             buf,
@@ -3165,20 +3476,41 @@ pub fn dflash2_draft_gpu(
                 gs,
                 s,
             )?;
-            let can_df_fused_swiglu = block_size == 1
+            let can_df_ptxgen_swiglu = ptx.ptxgen_active()
+                && block_size <= 16
                 && layer.ffn_gate.ty == GgmlType::Q4_K
                 && layer.ffn_up.ty == GgmlType::Q4_K
                 && d % 256 == 0
                 && ff % 32 == 0;
-            if can_df_fused_swiglu {
+            let can_df_fused_swiglu_mt = block_size <= 16
+                && layer.ffn_gate.ty == GgmlType::Q4_K
+                && layer.ffn_up.ty == GgmlType::Q4_K
+                && d % 256 == 0
+                && ff % 32 == 0;
+            if can_df_ptxgen_swiglu {
                 let need_df_f32 = layer.ffn_down.ty == GgmlType::F32
                     || layer.ffn_down.can_use_f16_tc(&gemm, block_size);
-                ptx.gemv_q4_k_swiglu_q8_1_m1(
+                ptx.ptxgen_gate_up_swiglu_q8_q4_k(
                     layer.ffn_gate.as_device_ptr(),
                     layer.ffn_up.as_device_ptr(),
                     d_df_conv_q8,
                     if need_df_f32 { d_df_ffn_mid_f32 } else { 0 },
                     d_df_ffn_mid_q8,
+                    block_size,
+                    ff,
+                    d,
+                    s,
+                )?;
+            } else if can_df_fused_swiglu_mt {
+                let need_df_f32 = layer.ffn_down.ty == GgmlType::F32
+                    || layer.ffn_down.can_use_f16_tc(&gemm, block_size);
+                ptx.gemv_q4_k_swiglu_q8_1_mt(
+                    layer.ffn_gate.as_device_ptr(),
+                    layer.ffn_up.as_device_ptr(),
+                    d_df_conv_q8,
+                    if need_df_f32 { d_df_ffn_mid_f32 } else { 0 },
+                    d_df_ffn_mid_q8,
+                    block_size,
                     ff,
                     d,
                     s,
@@ -3315,6 +3647,9 @@ pub fn dflash2_draft_gpu(
         )?;
         Ok(())
     })?;
+    if let Some(pe) = scratch.profile_events.as_ref() {
+        pe.df_draft_end.record(stream)?;
+    }
 
     let mut draft_tokens = vec![0i32; draft_rows];
     let mut top1_tokens = vec![0i32; draft_rows];
@@ -3330,10 +3665,17 @@ pub fn dflash2_draft_gpu(
     }
     stream.synchronize()?;
 
+    let draft_us = if let Some(pe) = scratch.profile_events.as_ref() {
+        elapsed_ms_to_us(pe.df_draft_end.elapsed_ms_since(&pe.df_draft_start)?)
+    } else {
+        0
+    };
+
     Ok(MuseDFlash2DraftGpuOutput {
         draft_tokens,
         top1_tokens,
         probs,
+        draft_us,
     })
 }
 
@@ -3509,6 +3851,8 @@ pub fn forward_batch_gpu_with_adapters(
     let mut argmax_vals = Vec::with_capacity(logit_rows.len());
     let mut argmax_probs = Vec::with_capacity(logit_rows.len());
     let mut compact_rows = Vec::with_capacity(logit_rows.len());
+    let profile_active = scratch.profile_events.is_some();
+    let mut measured_timings = MuseStepTimings::default();
 
     match mode {
         MuseBatchMode::SingleSeqPrefill { slot } => {
@@ -3590,6 +3934,7 @@ pub fn forward_batch_gpu_with_adapters(
                     allow_cublas: true,
                 };
 
+                let mut chunk_profile_layers = false;
                 if record_checkpoints && chunk_start == 0 && chunk_end == total_m {
                     run_target_layers_with_checkpoints(
                         ptx,
@@ -3608,10 +3953,12 @@ pub fn forward_batch_gpu_with_adapters(
                         None,
                     )?;
                 } else {
+                    chunk_profile_layers = profile_active;
                     run_target_layers_on_stream(
                         ptx,
                         eff_ortho_ptx,
                         lora_active,
+                        chunk_profile_layers,
                         weights,
                         kv_pool,
                         scratch,
@@ -3624,6 +3971,19 @@ pub fn forward_batch_gpu_with_adapters(
                         tap_layers,
                         stream,
                     )?;
+                }
+                if chunk_profile_layers {
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        stream.synchronize()?;
+                        let ct = pe.collect_step_timings(
+                            weights,
+                            lora_active,
+                            true,
+                            false,
+                            false,
+                        )?;
+                        measured_timings.saturating_add_assign(&ct);
+                    }
                 }
 
                 if let Some(&lp) = chunk_pos.last() {
@@ -3682,6 +4042,9 @@ pub fn forward_batch_gpu_with_adapters(
                     if eff_head_mode == MuseHeadMode::Hist1024 {
                         scratch.upload_hist1024_params_pinned_if_changed(inv_slice_start, sub_n, stream)?;
                     }
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_start.record(stream)?;
+                    }
                     run_head_on_stream(
                         ptx,
                         weights,
@@ -3693,6 +4056,9 @@ pub fn forward_batch_gpu_with_adapters(
                         eff_head_mode,
                         stream,
                     )?;
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_end.record(stream)?;
+                    }
                     if record_checkpoints && sub0 + sub_n == chunk_lrows.len() && chunk_end == total_m
                     {
                         checkpoints.insert(
@@ -3709,6 +4075,12 @@ pub fn forward_batch_gpu_with_adapters(
                         record_checkpoints,
                         stream,
                     )?;
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_end.synchronize()?;
+                        let h_us = elapsed_ms_to_us(pe.head_end.elapsed_ms_since(&pe.head_start)?);
+                        measured_timings.head_us = measured_timings.head_us.saturating_add(h_us);
+                        measured_timings.events_measured = true;
+                    }
                     if record_checkpoints
                         && sub0 + sub_n == chunk_lrows.len()
                         && chunk_end == total_m
@@ -3794,7 +4166,9 @@ pub fn forward_batch_gpu_with_adapters(
             let all_rows_logits = logit_rows.len() == m
                 && logit_rows.iter().enumerate().all(|(i, &r)| i == r);
 
-            let can_graph = !record_checkpoints && all_rows_logits && graphs.is_enabled();
+            let is_spec_verify = matches!(mode, MuseBatchMode::SpecVerify { .. });
+            let can_graph =
+                !record_checkpoints && !profile_active && all_rows_logits && graphs.is_enabled();
             let gemm = MuseGemmCtx {
                 cublas,
                 d_x_f16: scratch.d_x_f16.as_device_ptr(),
@@ -3806,6 +4180,8 @@ pub fn forward_batch_gpu_with_adapters(
                 allow_cublas: !can_graph,
             };
 
+            let mut profiled_layers = false;
+            let mut profiled_head = false;
             if can_graph {
                 let key = MuseGraphKey::TargetDecode {
                     slot: slot as u16,
@@ -3842,6 +4218,7 @@ pub fn forward_batch_gpu_with_adapters(
                         ptx,
                         eff_ortho_ptx,
                         lora_active,
+                        false,
                         weights,
                         kv_pool,
                         scratch,
@@ -3904,10 +4281,12 @@ pub fn forward_batch_gpu_with_adapters(
                         None,
                     )?;
                 } else {
+                    profiled_layers = profile_active;
                     run_target_layers_on_stream(
                         ptx,
                         eff_ortho_ptx,
                         lora_active,
+                        profiled_layers,
                         weights,
                         kv_pool,
                         scratch,
@@ -3922,6 +4301,10 @@ pub fn forward_batch_gpu_with_adapters(
                     )?;
                 }
                 if all_rows_logits {
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_start.record(stream)?;
+                        profiled_head = true;
+                    }
                     run_head_on_stream(
                         ptx,
                         weights,
@@ -3933,12 +4316,19 @@ pub fn forward_batch_gpu_with_adapters(
                         eff_head_mode,
                         stream,
                     )?;
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_end.record(stream)?;
+                    }
                 } else if !logit_rows.is_empty() {
                     for (dst_r, &src_r) in logit_rows.iter().enumerate() {
                         let src_ptr = scratch.d_h.as_device_ptr() + (src_r * d * 4) as u64;
                         scratch
                             .d_head_in
                             .copy_from_dev_async(dst_r * d * 4, src_ptr, d * 4, stream)?;
+                    }
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_start.record(stream)?;
+                        profiled_head = true;
                     }
                     run_head_on_stream(
                         ptx,
@@ -3951,6 +4341,9 @@ pub fn forward_batch_gpu_with_adapters(
                         eff_head_mode,
                         stream,
                     )?;
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_end.record(stream)?;
+                    }
                 }
                 if record_checkpoints && !logit_rows.is_empty() {
                     checkpoints.insert(
@@ -4003,6 +4396,19 @@ pub fn forward_batch_gpu_with_adapters(
                 argmax_vals = am_val;
                 argmax_probs = am_prob;
                 compact_rows = crows;
+            }
+            if profiled_layers || profiled_head {
+                if let Some(pe) = scratch.profile_events.as_ref() {
+                    stream.synchronize()?;
+                    let ct = pe.collect_step_timings(
+                        weights,
+                        lora_active,
+                        profiled_layers,
+                        profiled_head,
+                        is_spec_verify,
+                    )?;
+                    measured_timings.saturating_add_assign(&ct);
+                }
             }
         }
         MuseBatchMode::MultiSlotDecode => {
@@ -4077,7 +4483,7 @@ pub fn forward_batch_gpu_with_adapters(
             let all_rows_logits = logit_rows.len() == m
                 && logit_rows.iter().enumerate().all(|(i, &r)| i == r);
 
-            let can_graph = all_rows_logits && graphs.is_enabled();
+            let can_graph = !profile_active && all_rows_logits && graphs.is_enabled();
             let gemm = MuseGemmCtx {
                 cublas,
                 d_x_f16: scratch.d_x_f16.as_device_ptr(),
@@ -4089,6 +4495,8 @@ pub fn forward_batch_gpu_with_adapters(
                 allow_cublas: !can_graph,
             };
 
+            let mut profiled_layers = false;
+            let mut profiled_head = false;
             if can_graph {
                 let key = MuseGraphKey::TargetMultiSlot {
                     m: m as u16,
@@ -4123,6 +4531,7 @@ pub fn forward_batch_gpu_with_adapters(
                         ptx,
                         eff_ortho_ptx,
                         lora_active,
+                        false,
                         weights,
                         kv_pool,
                         scratch,
@@ -4167,10 +4576,12 @@ pub fn forward_batch_gpu_with_adapters(
                         stream,
                     )?;
                 }
+                profiled_layers = profile_active;
                 run_target_layers_on_stream(
                     ptx,
                     eff_ortho_ptx,
                     lora_active,
+                    profiled_layers,
                     weights,
                     kv_pool,
                     scratch,
@@ -4184,6 +4595,10 @@ pub fn forward_batch_gpu_with_adapters(
                     stream,
                 )?;
                 if all_rows_logits {
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_start.record(stream)?;
+                        profiled_head = true;
+                    }
                     run_head_on_stream(
                         ptx,
                         weights,
@@ -4195,12 +4610,19 @@ pub fn forward_batch_gpu_with_adapters(
                         eff_head_mode,
                         stream,
                     )?;
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_end.record(stream)?;
+                    }
                 } else if !logit_rows.is_empty() {
                     for (dst_r, &src_r) in logit_rows.iter().enumerate() {
                         let src_ptr = scratch.d_h.as_device_ptr() + (src_r * d * 4) as u64;
                         scratch
                             .d_head_in
                             .copy_from_dev_async(dst_r * d * 4, src_ptr, d * 4, stream)?;
+                    }
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_start.record(stream)?;
+                        profiled_head = true;
                     }
                     run_head_on_stream(
                         ptx,
@@ -4213,6 +4635,9 @@ pub fn forward_batch_gpu_with_adapters(
                         eff_head_mode,
                         stream,
                     )?;
+                    if let Some(pe) = scratch.profile_events.as_ref() {
+                        pe.head_end.record(stream)?;
+                    }
                 }
             }
 
@@ -4270,10 +4695,34 @@ pub fn forward_batch_gpu_with_adapters(
                 argmax_probs = am_prob;
                 compact_rows = crows;
             }
+            if profiled_layers || profiled_head {
+                if let Some(pe) = scratch.profile_events.as_ref() {
+                    stream.synchronize()?;
+                    let ct = pe.collect_step_timings(
+                        weights,
+                        lora_active,
+                        profiled_layers,
+                        profiled_head,
+                        false,
+                    )?;
+                    measured_timings.saturating_add_assign(&ct);
+                }
+            }
         }
     }
 
     let total_us = t_total.elapsed().as_micros() as u64;
+    let timings = if measured_timings.events_measured {
+        MuseStepTimings {
+            total_us,
+            ..measured_timings
+        }
+    } else {
+        MuseStepTimings {
+            total_us,
+            ..MuseStepTimings::default()
+        }
+    };
     Ok(MuseGpuBatchOutput {
         logits: logits_out,
         argmax_tokens,
@@ -4281,12 +4730,7 @@ pub fn forward_batch_gpu_with_adapters(
         argmax_probs,
         compact_rows,
         checkpoints,
-        timings: MuseStepTimings {
-            attn_us: total_us / 4,
-            ffn_us: (total_us * 5) / 8,
-            head_us: total_us.saturating_sub(total_us / 4 + (total_us * 5) / 8),
-            total_us,
-        },
+        timings,
     })
 }
 
@@ -4401,6 +4845,7 @@ pub fn extract_layer_residuals_gpu(
             run_target_layers_on_stream(
                 ptx,
                 None,
+                false,
                 false,
                 weights,
                 kv_pool,

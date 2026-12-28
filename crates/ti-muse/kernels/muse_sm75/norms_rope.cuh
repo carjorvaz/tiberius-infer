@@ -657,4 +657,157 @@ __global__ void __launch_bounds__(128, 4) k_muse_lora_low_rank_add_f16_r32(
     }
 }
 
+__global__ void __launch_bounds__(128, 4) k_muse_lora_a_proj_f16_r32(
+    const float* __restrict__ X_f32,
+    const __half* __restrict__ A_f16,
+    float* __restrict__ H_f32,
+    const float* __restrict__ row_scales,
+    int M,
+    int K,
+    int rank,
+    float default_scale
+) {
+    __shared__ float s_part[8][4];
+    const int r = (int)blockIdx.x;
+    const int m0 = (int)blockIdx.y * 8;
+    if (rank <= 0 || m0 >= M) {
+        return;
+    }
+    const int eff_rank = (rank < 32) ? rank : 32;
+    if (r >= eff_rank) {
+        return;
+    }
+    const int mc = min(8, M - m0);
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    bool active[8];
+    bool any_active = false;
+    #pragma unroll
+    for (int mi = 0; mi < 8; ++mi) {
+        if (mi < mc) {
+            const float sc = (row_scales != nullptr) ? __ldg(row_scales + m0 + mi) : default_scale;
+            active[mi] = (sc != 0.0f);
+            any_active = any_active || active[mi];
+        } else {
+            active[mi] = false;
+        }
+    }
+    if (!any_active) {
+        if (tid < mc) {
+            H_f32[(size_t)(m0 + tid) * (size_t)rank + (size_t)r] = 0.0f;
+        }
+        return;
+    }
+
+    const __half* a_row = A_f16 + (size_t)r * (size_t)K;
+    const float* x_m0 = X_f32 + (size_t)m0 * (size_t)K;
+    float acc[8];
+    #pragma unroll
+    for (int mi = 0; mi < 8; ++mi) {
+        acc[mi] = 0.0f;
+    }
+    for (int k = tid; k < K; k += 128) {
+        const float av = __half2float(__ldg(a_row + k));
+        const float* xp = x_m0 + k;
+        #pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+            if (mi >= mc) {
+                break;
+            }
+            if (active[mi]) {
+                acc[mi] = fmaf(__ldg(xp), av, acc[mi]);
+            }
+            xp += (size_t)K;
+        }
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 8; ++mi) {
+        const float wsum = muse_warp_reduce_sum(acc[mi]);
+        if (lane == 0) {
+            s_part[mi][wid] = wsum;
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        #pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+            if (mi >= mc) {
+                break;
+            }
+            float v = (lane < 4) ? s_part[mi][lane] : 0.0f;
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (lane == 0) {
+                H_f32[(size_t)(m0 + mi) * (size_t)rank + (size_t)r] = active[mi] ? v : 0.0f;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) k_muse_lora_b_add_f16_r32(
+    const float* __restrict__ H_f32,
+    const __half* __restrict__ B_f16,
+    float* __restrict__ Y_io,
+    const float* __restrict__ row_scales,
+    int M,
+    int N,
+    int rank,
+    float default_scale
+) {
+    __shared__ float s_h[8][32];
+    __shared__ float s_sc[8];
+    const int m0 = (int)blockIdx.y * 8;
+    if (rank <= 0 || m0 >= M) {
+        return;
+    }
+    const int eff_rank = (rank < 32) ? rank : 32;
+    const int mc = min(8, M - m0);
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    #pragma unroll
+    for (int slot = 0; slot < 8; slot += 4) {
+        const int mi = wid + slot;
+        float hv = 0.0f;
+        if (mi < mc && lane < eff_rank) {
+            hv = __ldg(H_f32 + (size_t)(m0 + mi) * (size_t)rank + (size_t)lane);
+        }
+        s_h[mi][lane] = hv;
+    }
+    if (tid < 8) {
+        s_sc[tid] = (tid < mc)
+            ? ((row_scales != nullptr) ? __ldg(row_scales + m0 + tid) : default_scale)
+            : 0.0f;
+    }
+    __syncthreads();
+
+    const int n_row = (int)blockIdx.x * 4 + wid;
+    if (n_row >= N) {
+        return;
+    }
+    const float bv = (lane < eff_rank)
+        ? __half2float(__ldg(B_f16 + (size_t)n_row * (size_t)rank + (size_t)lane))
+        : 0.0f;
+    #pragma unroll
+    for (int mi = 0; mi < 8; ++mi) {
+        if (mi >= mc) {
+            break;
+        }
+        const float sc = s_sc[mi];
+        if (sc == 0.0f) {
+            continue;
+        }
+        const float delta = muse_warp_reduce_sum(s_h[mi][lane] * bv);
+        if (lane == 0) {
+            float* yp = Y_io + (size_t)(m0 + mi) * (size_t)N + (size_t)n_row;
+            *yp = fmaf(sc, delta, *yp);
+        }
+    }
+}
+
 }

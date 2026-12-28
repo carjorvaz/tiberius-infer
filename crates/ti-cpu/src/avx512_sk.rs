@@ -535,10 +535,28 @@ unsafe fn decode_blk_scales<const CODE: u8>(blk: *const u8, c: &UnpackConsts) ->
 )]
 // SAFETY: Caller must guarantee AVX-512+F16C support; prefetch is a hardware hint.
 unsafe fn prefetch_sb_exact<const CODE: u8, const T0: bool>(p: *const u8) {
+    let mode = crate::prefetch::active_cpu_prefetch_mode();
+    if matches!(mode, crate::prefetch::CpuPrefetchMode::None) {
+        return;
+    }
     let sb = sk_sb_bytes_c(CODE);
     // SAFETY: Caller guarantees p points to a valid CODE superblock; prefetch is non-faulting.
     unsafe {
-        if T0 {
+        if matches!(mode, crate::prefetch::CpuPrefetchMode::Nta) {
+            _mm_prefetch(p as *const i8, _MM_HINT_NTA);
+            if sb > 64 {
+                _mm_prefetch(p.add(64) as *const i8, _MM_HINT_NTA);
+            }
+            if sb > 128 {
+                _mm_prefetch(p.add(128) as *const i8, _MM_HINT_NTA);
+            }
+            if sb > 192 {
+                _mm_prefetch(p.add(192) as *const i8, _MM_HINT_NTA);
+            }
+            if sb > 256 {
+                _mm_prefetch(p.add(256) as *const i8, _MM_HINT_NTA);
+            }
+        } else if T0 {
             _mm_prefetch(p as *const i8, _MM_HINT_T0);
             if sb > 64 {
                 _mm_prefetch(p.add(64) as *const i8, _MM_HINT_T0);

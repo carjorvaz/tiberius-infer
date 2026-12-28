@@ -1137,6 +1137,48 @@ fn test_dfly21_and_logits(
             hp0.len()
         ));
     }
+
+    let d_am = cu_ctx.alloc_bytes(2 * 4)?;
+    let mut h_am = cu_ctx.alloc_pinned_bytes(64)?;
+    ptx.argmax_f32(
+        d_lrows.as_device_ptr(),
+        d_am.as_device_ptr(),
+        0,
+        vocab,
+        2,
+        stream,
+    )?;
+    {
+        // SAFETY: h_am holds 64 pinned bytes >= 2 i32 elements.
+        let ids = unsafe { core::slice::from_raw_parts_mut(h_am.as_mut_ptr() as *mut i32, 2) };
+        d_am.download_at_async(0, ids, stream)?;
+        stream.synchronize()?;
+        if ids[0] != 37 || ids[1] != 0 {
+            return Err(format!("argmax_f32 4B DtoH mismatch: got {:?}", ids));
+        }
+    }
+
+    let g_am = stream.capture_graph(|s| {
+        ptx.argmax_f32(
+            d_lrows.as_device_ptr(),
+            d_am.as_device_ptr(),
+            0,
+            vocab,
+            2,
+            s,
+        )
+    })?;
+    d_am.memset_zero_async(0, d_am.bytes(), stream)?;
+    g_am.launch(stream)?;
+    {
+        // SAFETY: h_am holds 64 pinned bytes >= 2 i32 elements.
+        let ids = unsafe { core::slice::from_raw_parts_mut(h_am.as_mut_ptr() as *mut i32, 2) };
+        d_am.download_at_async(0, ids, stream)?;
+        stream.synchronize()?;
+        if ids[0] != 37 || ids[1] != 0 {
+            return Err(format!("argmax_f32 graph replay mismatch: got {:?}", ids));
+        }
+    }
     Ok(())
 }
 
@@ -1390,6 +1432,6 @@ pub fn run_hy4_gguf_kernel_self_tests() -> Result<(), String> {
     test_router_and_moe_soa16(&ctx, &ptx, &stream)?;
     eprintln!("[hy4-gguf-self-test] router (2^-14 floor + steer=0 no-op) + SoA16 grouped MoE (Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS + mixed) PASS");
     test_dfly21_and_logits(&ctx, &ptx, &stream)?;
-    eprintln!("[hy4-gguf-self-test] dfly21 (fuse012 + lc + conf + out_proj) + topk64_z + hist1024 PASS");
+    eprintln!("[hy4-gguf-self-test] dfly21 (fuse012 + lc + conf + out_proj) + topk64_z + hist1024 + argmax_4B + graph replay PASS");
     Ok(())
 }

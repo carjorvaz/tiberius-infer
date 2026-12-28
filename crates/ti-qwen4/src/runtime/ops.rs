@@ -3,12 +3,14 @@ use std::ffi::c_void;
 use ti_cuda::CudaStream;
 use ti_format::gguf::GgmlType;
 
+use crate::mtp::{MtpHeadNormDev, Qwen4MtpHeadDev};
 use crate::vcache::{ExpertSlotPtrs, LayerExpertLayout};
 
 use super::telemetry::Qwen4PhaseTelemetry;
 use super::{
-    ty_uses_f32_act, BatchStepDesc, DevWeight, HcDownInjectDev, Kernels, Qwen4Runtime,
-    ARGMAX_PARTS, DECODE_BATCH_MAX, Q8_1_BLOCK_BYTES, W_F16_SCRATCH_ELEMS,
+    hc_di_exceeds_wf16, hc_di_needs_q8, ty_uses_f32_act, BatchStepDesc, DevWeight, HcDownInjectDev,
+    Kernels, LayerResDev, OutputNormDev, Qwen4Runtime, ARGMAX_PARTS, DECODE_BATCH_MAX,
+    Q8_1_BLOCK_BYTES, W_F16_SCRATCH_ELEMS,
 };
 
 impl Qwen4Runtime {
@@ -613,7 +615,10 @@ impl Qwen4Runtime {
                 | GgmlType::Q6_K
                 | GgmlType::IQ4_NL
                 | GgmlType::Q2_0
-                | GgmlType::IQ4_XS => {
+                | GgmlType::IQ4_XS
+                | GgmlType::MXFP4
+                | GgmlType::Q3_K
+                | GgmlType::Q2_K => {
                     let func = match ty {
                         GgmlType::F32 => &self.k.gemv_f32,
                         GgmlType::F16 => &self.k.gemv_f16,
@@ -625,6 +630,9 @@ impl Qwen4Runtime {
                         GgmlType::IQ4_NL => &self.k.gemv_iq4_nl,
                         GgmlType::Q2_0 => &self.k.gemv_q2_0,
                         GgmlType::IQ4_XS => &self.k.gemv_iq4_xs,
+                        GgmlType::MXFP4 => &self.k.gemv_mxfp4,
+                        GgmlType::Q3_K => &self.k.gemv_q3_k,
+                        GgmlType::Q2_K => &self.k.gemv_q2_k,
                         _ => unreachable!(),
                     };
                     let grid_x = ((n_rows + 7) / 8) as u32;
@@ -813,11 +821,12 @@ impl Qwen4Runtime {
                         .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
                 }
             }
-            GgmlType::Q8_0 | GgmlType::IQ4_NL => {
+            GgmlType::Q8_0 | GgmlType::IQ4_NL | GgmlType::MXFP4 => {
                 let func = match ty {
                     GgmlType::Q8_0 if is_q8_soa => &self.k.dequant_q8_0_soa_f16,
                     GgmlType::Q8_0 => &self.k.dequant_q8_0_f16,
                     GgmlType::IQ4_NL => &self.k.dequant_iq4_nl_f16,
+                    GgmlType::MXFP4 => &self.k.dequant_mxfp4_f16,
                     _ => unreachable!(),
                 };
                 let blks = n_rows * (k_cols / 32);
@@ -833,7 +842,7 @@ impl Qwen4Runtime {
                     &mut ni as *mut i32 as *mut c_void,
                     &mut ki as *mut i32 as *mut c_void,
                 ];
-                // SAFETY: Argument types match k_dequant_{q8_0,iq4_nl}_f16 ABI.
+                // SAFETY: Argument types match k_dequant_{q8_0,iq4_nl,mxfp4}_f16 ABI.
                 unsafe { func.launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params) }
             }
             GgmlType::Q2_0 => {
@@ -852,12 +861,19 @@ impl Qwen4Runtime {
                         .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
                 }
             }
-            GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS => {
+            GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::IQ4_XS
+            | GgmlType::Q3_K
+            | GgmlType::Q2_K => {
                 let func = match ty {
                     GgmlType::Q4_K => &self.k.dequant_q4_k_f16,
                     GgmlType::Q5_K => &self.k.dequant_q5_k_f16,
                     GgmlType::Q6_K => &self.k.dequant_q6_k_f16,
                     GgmlType::IQ4_XS => &self.k.dequant_iq4_xs_f16,
+                    GgmlType::Q3_K => &self.k.dequant_q3_k_f16,
+                    GgmlType::Q2_K => &self.k.dequant_q2_k_f16,
                     _ => unreachable!(),
                 };
                 let blks = n_rows * (k_cols / 256);
@@ -873,7 +889,7 @@ impl Qwen4Runtime {
                     &mut ni as *mut i32 as *mut c_void,
                     &mut ki as *mut i32 as *mut c_void,
                 ];
-                // SAFETY: Argument types match k_dequant_{q4_k,q5_k,q6_k,iq4_xs}_f16 ABI.
+                // SAFETY: Argument types match k_dequant_{q4_k,q5_k,q6_k,iq4_xs,q3_k,q2_k}_f16 ABI.
                 unsafe { func.launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params) }
             }
             GgmlType::IQ3_S
@@ -1841,6 +1857,446 @@ impl Qwen4Runtime {
             self.k
                 .hc_mix_q8_1
                 .launch((grid_mix, 1, 1), (128, 1, 1), 0, stream, &mut p_mix)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_layer_pre_attn(
+        &self,
+        res: &LayerResDev,
+        res_hc: u64,
+        xn_f32: u64,
+        xn_q8: u64,
+        mixed_f32: u64,
+        mixed_q8: u64,
+        hc_inj: u64,
+        m: usize,
+        use_prefill_tc: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match res {
+            LayerResDev::Hc {
+                hc_attn_norm,
+                hc_attn_di,
+                hc_attn_up,
+                ..
+            } => {
+                let need_q8 = hc_di_needs_q8(hc_attn_di)
+                    && (!use_prefill_tc || m <= DECODE_BATCH_MAX || hc_di_exceeds_wf16(hc_attn_di));
+                self.launch_hc_grouped_rmsnorm(
+                    res_hc,
+                    hc_attn_norm.as_device_ptr(),
+                    xn_f32,
+                    if need_q8 { xn_q8 } else { 0u64 },
+                    m,
+                    stream,
+                )?;
+                self.launch_hc_mix_after_norm(
+                    hc_attn_di,
+                    hc_attn_up,
+                    xn_f32,
+                    xn_q8,
+                    mixed_f32,
+                    mixed_q8,
+                    hc_inj,
+                    m,
+                    use_prefill_tc,
+                    stream,
+                )
+            }
+            LayerResDev::Standard { attn_norm, .. } => self.launch_hc_grouped_rmsnorm(
+                res_hc,
+                attn_norm.as_device_ptr(),
+                mixed_f32,
+                mixed_q8,
+                m,
+                stream,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_layer_post_ffn_to_next_attn(
+        &self,
+        res_next: &LayerResDev,
+        res_hc: u64,
+        block_out: u64,
+        hc_inj: u64,
+        xn_f32: u64,
+        xn_q8: u64,
+        mixed_f32: u64,
+        mixed_q8: u64,
+        m: usize,
+        prev_il: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match res_next {
+            LayerResDev::Hc {
+                hc_attn_norm,
+                hc_attn_di,
+                hc_attn_up,
+                ..
+            } => {
+                let attn_q8 = if hc_di_needs_q8(hc_attn_di) {
+                    xn_q8
+                } else {
+                    0u64
+                };
+                self.launch_hc_combine_grouped_rmsnorm(
+                    res_hc,
+                    block_out,
+                    hc_inj,
+                    hc_attn_norm.as_device_ptr(),
+                    xn_f32,
+                    attn_q8,
+                    m,
+                    stream,
+                )?;
+                self.launch_hc_mean_tap_if_needed(prev_il, res_hc, m, stream)?;
+                self.launch_hc_mix_after_norm(
+                    hc_attn_di,
+                    hc_attn_up,
+                    xn_f32,
+                    xn_q8,
+                    mixed_f32,
+                    mixed_q8,
+                    hc_inj,
+                    m,
+                    false,
+                    stream,
+                )
+            }
+            LayerResDev::Standard { attn_norm, .. } => {
+                self.launch_hc_combine_grouped_rmsnorm(
+                    res_hc,
+                    block_out,
+                    0,
+                    attn_norm.as_device_ptr(),
+                    mixed_f32,
+                    mixed_q8,
+                    m,
+                    stream,
+                )?;
+                self.launch_hc_mean_tap_if_needed(prev_il, res_hc, m, stream)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_layer_post_attn_pre_ffn(
+        &self,
+        res: &LayerResDev,
+        res_hc: u64,
+        block_out: u64,
+        hc_inj: u64,
+        xn_f32: u64,
+        xn_q8: u64,
+        mixed_f32: u64,
+        mixed_q8: u64,
+        m: usize,
+        use_prefill_tc: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match res {
+            LayerResDev::Hc {
+                hc_ffn_norm,
+                hc_ffn_di,
+                hc_ffn_up,
+                ..
+            } => {
+                let need_q8 = hc_di_needs_q8(hc_ffn_di)
+                    && (!use_prefill_tc || m <= DECODE_BATCH_MAX || hc_di_exceeds_wf16(hc_ffn_di));
+                self.launch_hc_combine_grouped_rmsnorm(
+                    res_hc,
+                    block_out,
+                    hc_inj,
+                    hc_ffn_norm.as_device_ptr(),
+                    xn_f32,
+                    if need_q8 { xn_q8 } else { 0u64 },
+                    m,
+                    stream,
+                )?;
+                self.launch_hc_mix_after_norm(
+                    hc_ffn_di,
+                    hc_ffn_up,
+                    xn_f32,
+                    xn_q8,
+                    mixed_f32,
+                    mixed_q8,
+                    hc_inj,
+                    m,
+                    use_prefill_tc,
+                    stream,
+                )
+            }
+            LayerResDev::Standard {
+                post_attention_norm,
+                ..
+            } => self.launch_hc_combine_grouped_rmsnorm(
+                res_hc,
+                block_out,
+                0,
+                post_attention_norm.as_device_ptr(),
+                mixed_f32,
+                mixed_q8,
+                m,
+                stream,
+            ),
+        }
+    }
+
+    pub(crate) fn launch_layer_post_ffn_combine(
+        &self,
+        res_hc: u64,
+        block_out: u64,
+        hc_inj: u64,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let inj = if self.cfg.has_hc() { hc_inj } else { 0u64 };
+        self.launch_hc_combine_inplace(res_hc, block_out, inj, m, stream)
+    }
+
+    pub(crate) fn launch_output_norm(
+        &self,
+        res_hc: u64,
+        mixed_f32: u64,
+        mixed_q8: u64,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match &self.output_norm {
+            OutputNormDev::Hc { norm, down, up } => self.launch_hc_head_mix(
+                res_hc,
+                norm.as_device_ptr(),
+                down,
+                up,
+                mixed_f32,
+                mixed_q8,
+                m,
+                stream,
+            ),
+            OutputNormDev::Standard { output_norm } => self.launch_hc_grouped_rmsnorm(
+                res_hc,
+                output_norm.as_device_ptr(),
+                mixed_f32,
+                mixed_q8,
+                m,
+                stream,
+            ),
+        }
+    }
+
+    pub(crate) fn launch_mtp_head_norm(
+        &self,
+        mh: &Qwen4MtpHeadDev,
+        mtp_res_p: u64,
+        mixed_f32: u64,
+        mixed_q8: u64,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match &mh.head_norm {
+            MtpHeadNormDev::Standard { shared_head_norm } => self.launch_hc_grouped_rmsnorm(
+                mtp_res_p,
+                shared_head_norm.as_device_ptr(),
+                mixed_f32,
+                mixed_q8,
+                1,
+                stream,
+            ),
+            MtpHeadNormDev::Hc {
+                hc_head_norm,
+                hc_head_down_buf,
+                hc_head_down_ty,
+                hc_head_down_soa,
+                hc_head_up_buf,
+                hc_head_up_ty,
+                hc_head_up_soa,
+            } => {
+                let d = self.cfg.n_embd;
+                let hc = self.cfg.hc_mult;
+                let hc_dim = self.cfg.hc_dim();
+                let hc_lr = self.cfg.hc_low_rank;
+                let xn_f32 = self.scratch.xn_f32.as_device_ptr();
+                let xn_q8 = self.scratch.xn_q8.as_device_ptr();
+                let head_norm_q8 = if ty_uses_f32_act(*hc_head_down_ty) {
+                    0u64
+                } else {
+                    xn_q8
+                };
+                self.launch_hc_grouped_rmsnorm(
+                    mtp_res_p,
+                    hc_head_norm.as_device_ptr(),
+                    xn_f32,
+                    head_norm_q8,
+                    1,
+                    stream,
+                )?;
+                let raw_lo = self.scratch.hc_lo_inj.as_device_ptr();
+                let lo_f32 = self.scratch.hc_lo_f32.as_device_ptr();
+                let lo_q8 = self.scratch.hc_lo_q8.as_device_ptr();
+                let fused_head_done = self.try_launch_hc_down_silu_m1(
+                    hc_head_down_buf.as_device_ptr(),
+                    *hc_head_down_ty,
+                    *hc_head_down_soa,
+                    hc_lr,
+                    None,
+                    xn_f32,
+                    xn_q8,
+                    lo_f32,
+                    0,
+                    stream,
+                )?;
+                if !fused_head_done {
+                    self.launch_gemv_raw(
+                        hc_head_down_buf.as_device_ptr(),
+                        *hc_head_down_ty,
+                        *hc_head_down_soa,
+                        xn_f32,
+                        xn_q8,
+                        raw_lo,
+                        1,
+                        hc_lr,
+                        hc_dim,
+                        stream,
+                    )?;
+                    let mut rp = raw_lo;
+                    let mut lp = lo_f32;
+                    let mut zp = 0u64;
+                    let mut mi = 1i32;
+                    let mut lri = hc_lr as i32;
+                    let mut hci = hc as i32;
+                    let mut fstride = hc_lr as i32;
+                    let mut p = [
+                        &mut rp as *mut u64 as *mut c_void,
+                        &mut lp as *mut u64 as *mut c_void,
+                        &mut zp as *mut u64 as *mut c_void,
+                        &mut mi as *mut i32 as *mut c_void,
+                        &mut lri as *mut i32 as *mut c_void,
+                        &mut hci as *mut i32 as *mut c_void,
+                        &mut fstride as *mut i32 as *mut c_void,
+                    ];
+                    // SAFETY: Argument types match k_hc_silu_scale_split ABI.
+                    unsafe {
+                        self.k.hc_silu_scale_split.launch(
+                            (((hc_lr + 255) / 256) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut p,
+                        )?;
+                    }
+                }
+                if hc <= 4 && hc_lr <= 512 && *hc_head_up_ty == GgmlType::BF16 {
+                    let nb32 = (d / 32) as u32;
+                    let mut wp = hc_head_up_buf.as_device_ptr();
+                    let mut lp = lo_f32;
+                    let mut xnp = xn_f32;
+                    let mut mf = mixed_f32;
+                    let mut mq = mixed_q8;
+                    let mut di = d as i32;
+                    let mut hci = hc as i32;
+                    let mut lri = hc_lr as i32;
+                    let mut p = [
+                        &mut wp as *mut u64 as *mut c_void,
+                        &mut lp as *mut u64 as *mut c_void,
+                        &mut xnp as *mut u64 as *mut c_void,
+                        &mut mf as *mut u64 as *mut c_void,
+                        &mut mq as *mut u64 as *mut c_void,
+                        &mut di as *mut i32 as *mut c_void,
+                        &mut hci as *mut i32 as *mut c_void,
+                        &mut lri as *mut i32 as *mut c_void,
+                    ];
+                    // SAFETY: Argument types match k_hc_up_mix_bf16_q8_1_m1 ABI.
+                    return unsafe {
+                        self.k.hc_up_mix_bf16_q8_1_m1.launch(
+                            (nb32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut p,
+                        )
+                    };
+                }
+                if hc <= 4
+                    && hc_lr <= 512
+                    && *hc_head_up_ty == GgmlType::Q8_0
+                    && *hc_head_up_soa
+                    && (hc_lr & 31) == 0
+                {
+                    let nb32 = (d / 32) as u32;
+                    let mut wp = hc_head_up_buf.as_device_ptr();
+                    let mut lp = lo_f32;
+                    let mut xnp = xn_f32;
+                    let mut mf = mixed_f32;
+                    let mut mq = mixed_q8;
+                    let mut di = d as i32;
+                    let mut hci = hc as i32;
+                    let mut lri = hc_lr as i32;
+                    let mut p = [
+                        &mut wp as *mut u64 as *mut c_void,
+                        &mut lp as *mut u64 as *mut c_void,
+                        &mut xnp as *mut u64 as *mut c_void,
+                        &mut mf as *mut u64 as *mut c_void,
+                        &mut mq as *mut u64 as *mut c_void,
+                        &mut di as *mut i32 as *mut c_void,
+                        &mut hci as *mut i32 as *mut c_void,
+                        &mut lri as *mut i32 as *mut c_void,
+                    ];
+                    // SAFETY: Argument types match k_hc_up_mix_q8_0_q8_1_m1 ABI.
+                    return unsafe {
+                        self.k.hc_up_mix_q8_0_q8_1_m1.launch(
+                            (nb32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut p,
+                        )
+                    };
+                }
+                if !ty_uses_f32_act(*hc_head_up_ty) {
+                    self.launch_quantize_q8_1(lo_f32, lo_q8, 1, hc_lr, stream)?;
+                }
+                let gate_p = self.scratch.hc_gate.as_device_ptr();
+                self.launch_gemv_raw(
+                    hc_head_up_buf.as_device_ptr(),
+                    *hc_head_up_ty,
+                    *hc_head_up_soa,
+                    lo_f32,
+                    lo_q8,
+                    gate_p,
+                    1,
+                    hc_dim,
+                    hc_lr,
+                    stream,
+                )?;
+                let mut xnp = xn_f32;
+                let mut gp = gate_p;
+                let mut mf = mixed_f32;
+                let mut mq = mixed_q8;
+                let mut mi = 1i32;
+                let mut di = d as i32;
+                let mut hci = hc as i32;
+                let mut p = [
+                    &mut xnp as *mut u64 as *mut c_void,
+                    &mut gp as *mut u64 as *mut c_void,
+                    &mut mf as *mut u64 as *mut c_void,
+                    &mut mq as *mut u64 as *mut c_void,
+                    &mut mi as *mut i32 as *mut c_void,
+                    &mut di as *mut i32 as *mut c_void,
+                    &mut hci as *mut i32 as *mut c_void,
+                ];
+                // SAFETY: Argument types match k_hc_mix_q8_1 ABI.
+                unsafe {
+                    self.k.hc_mix_q8_1.launch(
+                        (((d / 32 + 3) / 4) as u32, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        &mut p,
+                    )
+                }
+            }
         }
     }
 }

@@ -215,6 +215,11 @@ impl<R: ModelRunner> Scheduler<R> {
                 .map(|&idx| self.running[idx].adapter.steer_strength)
                 .collect();
             self.runner.set_batch_steer_strengths(&row_steer_strengths);
+            let row_cassette_betas: Vec<f32> = batch_req_idx
+                .iter()
+                .map(|&idx| self.running[idx].adapter.cassette_beta)
+                .collect();
+            self.runner.set_batch_cassette_betas(&row_cassette_betas);
             if use_compact_with_z {
                 let row_margins: Vec<f32> = batch_req_idx
                     .iter()
@@ -612,6 +617,9 @@ impl<R: ModelRunner> Scheduler<R> {
                             let row_steer_strengths =
                                 vec![self.running[0].adapter.steer_strength; 1 + m];
                             self.runner.set_batch_steer_strengths(&row_steer_strengths);
+                            let row_cassette_betas =
+                                vec![self.running[0].adapter.cassette_beta; 1 + m];
+                            self.runner.set_batch_cassette_betas(&row_cassette_betas);
                             if use_compact_with_z {
                                 let row_margins = vec![
                                     logit_row_margin_with_z(&self.running[0].sampling);

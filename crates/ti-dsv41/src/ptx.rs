@@ -64,6 +64,8 @@ pub const DSV41_K_LORA_ADD_R8_Q8_1: &str = "k_lora_add_r8_q8_1";
 
 pub const DSV41_K_ARGMAX_PROB_S1: &str = "k_dsv41_argmax_prob_s1";
 pub const DSV41_K_ARGMAX_PROB_S2: &str = "k_dsv41_argmax_prob_s2";
+pub const DSV41_K_ARGMAX_ID_4B_S2: &str = "k_dsv41_argmax_id_4b_s2";
+pub const DSV41_K_ADD_CASSETTE_BIAS_F32: &str = "k_dsv41_add_cassette_bias_f32";
 pub const DSV41_K_LOGITS_TOPK64_Z_S1: &str = "k_dsv41_logits_topk64_z_s1";
 pub const DSV41_K_LOGITS_TOPK64_Z_S2: &str = "k_dsv41_logits_topk64_z_s2";
 pub const DSV41_K_LOGITS_HIST1024_S1: &str = "k_dsv41_logits_hist1024_s1";
@@ -122,6 +124,16 @@ pub const DSV41_COMPACT_SHORTLIST_KERNEL_SMEM_TABLE: &[Dsv41KernelSmemSpec] = &[
     Dsv41KernelSmemSpec {
         name: DSV41_K_ARGMAX_PROB_S2,
         static_smem_bytes: DSV41_ARGMAX_PROB_S2_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_ARGMAX_ID_4B_S2,
+        static_smem_bytes: DSV41_ARGMAX_PROB_S2_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_ADD_CASSETTE_BIAS_F32,
+        static_smem_bytes: 0,
         dynamic_smem_bytes: 0,
     },
     Dsv41KernelSmemSpec {
@@ -985,6 +997,8 @@ impl Dsv41Hist1024ScratchLayout {
 pub struct Dsv41CompactShortlistPtx {
     pub argmax_prob_s1: CudaFunction,
     pub argmax_prob_s2: CudaFunction,
+    pub argmax_id_4b_s2: CudaFunction,
+    pub add_cassette_bias_f32: CudaFunction,
     pub logits_topk64_z_s1: CudaFunction,
     pub logits_topk64_z_s2: CudaFunction,
     pub logits_hist1024_s1: CudaFunction,
@@ -1009,6 +1023,8 @@ impl Dsv41CompactShortlistPtx {
         Ok(Self {
             argmax_prob_s1: module.function(DSV41_K_ARGMAX_PROB_S1)?,
             argmax_prob_s2: module.function(DSV41_K_ARGMAX_PROB_S2)?,
+            argmax_id_4b_s2: module.function(DSV41_K_ARGMAX_ID_4B_S2)?,
+            add_cassette_bias_f32: module.function(DSV41_K_ADD_CASSETTE_BIAS_F32)?,
             logits_topk64_z_s1: module.function(DSV41_K_LOGITS_TOPK64_Z_S1)?,
             logits_topk64_z_s2: module.function(DSV41_K_LOGITS_TOPK64_Z_S2)?,
             logits_hist1024_s1: module.function(DSV41_K_LOGITS_HIST1024_S1)?,
@@ -1229,6 +1245,109 @@ impl Dsv41CompactShortlistPtx {
         unsafe {
             self.argmax_prob_s2
                 .launch((grid_m, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+
+    pub fn argmax_id_4b(
+        &self,
+        logits: CUdeviceptr,
+        scratch: CUdeviceptr,
+        layout: Dsv41ArgmaxProbScratchLayout,
+        out_ids: CUdeviceptr,
+        m: usize,
+        vocab: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if vocab == 0 {
+            return Err("argmax_id_4b requires vocab > 0".to_string());
+        }
+        if layout.n_parts == 0 || layout.n_parts > 256 {
+            return Err(format!(
+                "argmax_id_4b requires n_parts in 1..=256, got {}",
+                layout.n_parts
+            ));
+        }
+        let grid_parts = to_u32_nonzero(layout.n_parts, "n_parts")?;
+        let grid_m = to_u32_nonzero(m, "m")?;
+        let mut l_p = logits;
+        let mut it_p: u64 = 0;
+        let mut sc_it = 0.0f32;
+        let mut pm_p = scratch.wrapping_add(layout.part_max_off as u64);
+        let mut ps_p = scratch.wrapping_add(layout.part_sum_off as u64);
+        let mut pi_p = scratch.wrapping_add(layout.part_ids_off as u64);
+        let mut pv_p = scratch.wrapping_add(layout.part_vals_off as u64);
+        let mut out_p = out_ids;
+        let mut m_i = to_i32(m, "m")?;
+        let mut np_i = to_i32(layout.n_parts, "n_parts")?;
+        let mut v_i = to_i32(vocab, "vocab")?;
+
+        let mut p1 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut sc_it as *mut f32 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_argmax_prob_s1 ABI and validated scratch partitions.
+        unsafe {
+            self.argmax_prob_s1
+                .launch((grid_parts, grid_m, 1), (256, 1, 1), 0, stream, &mut p1)?;
+        }
+
+        let mut p2 = [
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut out_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut np_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_argmax_id_4b_s2 ABI with packed i32[m] output.
+        unsafe {
+            self.argmax_id_4b_s2
+                .launch((grid_m, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+
+    pub fn add_cassette_bias_f32(
+        &self,
+        logits: CUdeviceptr,
+        unit_bias: CUdeviceptr,
+        row_betas: CUdeviceptr,
+        nt: usize,
+        n_exp: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if nt == 0 || n_exp == 0 || unit_bias == 0 || row_betas == 0 {
+            return Ok(());
+        }
+        let total = nt
+            .checked_mul(n_exp)
+            .ok_or_else(|| "add_cassette_bias_f32 overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total.div_ceil(256), "grid_x")?;
+        let mut l_p = logits;
+        let mut ub_p = unit_bias;
+        let mut rb_p = row_betas;
+        let mut nt_i = to_i32(nt, "nt")?;
+        let mut ne_i = to_i32(n_exp, "n_exp")?;
+        let mut params = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut ub_p as *mut u64 as *mut c_void,
+            &mut rb_p as *mut u64 as *mut c_void,
+            &mut nt_i as *mut i32 as *mut c_void,
+            &mut ne_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_add_cassette_bias_f32 ABI.
+        unsafe {
+            self.add_cassette_bias_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
         }
     }
 

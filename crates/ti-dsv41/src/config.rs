@@ -780,6 +780,11 @@ pub struct Dsv41RuntimeConfig {
     pub non_bos_guard: bool,
     pub non_bos_guard_sha256: Option<[u8; 32]>,
     pub enable_ptxgen: bool,
+    pub ced_exact_tail_shed: bool,
+    pub yoco_prefill_keep: usize,
+    pub yoco_snapshot_split: bool,
+    pub short_followup_graph: bool,
+    pub greedy_argmax_4b: bool,
 }
 
 impl Default for Dsv41RuntimeConfig {
@@ -882,6 +887,11 @@ impl Default for Dsv41RuntimeConfig {
             non_bos_guard: false,
             non_bos_guard_sha256: None,
             enable_ptxgen: false,
+            ced_exact_tail_shed: true,
+            yoco_prefill_keep: 0,
+            yoco_snapshot_split: false,
+            short_followup_graph: true,
+            greedy_argmax_4b: true,
         }
     }
 }
@@ -1295,6 +1305,21 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_PTXGEN") {
             cfg.enable_ptxgen = parse_env_bool("TI_PTXGEN", &v)?;
         }
+        if let Some(v) = get_ne("TI_DSV41_CED_EXACT_SHED") {
+            cfg.ced_exact_tail_shed = parse_env_bool("TI_DSV41_CED_EXACT_SHED", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_YOCO_KEEP") {
+            cfg.yoco_prefill_keep = parse_env_usize("TI_DSV41_YOCO_KEEP", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_YOCO_SNAP_SPLIT") {
+            cfg.yoco_snapshot_split = parse_env_bool("TI_DSV41_YOCO_SNAP_SPLIT", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_SHORT_FOLLOWUP_GRAPH") {
+            cfg.short_followup_graph = parse_env_bool("TI_DSV41_SHORT_FOLLOWUP_GRAPH", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_GREEDY_ARGMAX_4B") {
+            cfg.greedy_argmax_4b = parse_env_bool("TI_DSV41_GREEDY_ARGMAX_4B", &v)?;
+        }
 
         cfg.validate()?;
         Ok(cfg)
@@ -1453,6 +1478,12 @@ impl Dsv41RuntimeConfig {
             ));
         }
         validate_steer_strength(self.router_steer_strength)?;
+        if self.yoco_prefill_keep != 0 && self.yoco_prefill_keep < DSV41_YOCO_MIN_KEEP {
+            return Err(format!(
+                "TI_DSV41_YOCO_KEEP ({}) must be 0 (off) or >= {DSV41_YOCO_MIN_KEEP}",
+                self.yoco_prefill_keep
+            ));
+        }
         Ok(())
     }
 
@@ -1507,4 +1538,320 @@ impl Dsv41RuntimeConfig {
             expected_sha256: self.non_bos_guard_sha256,
         }
     }
+
+    #[inline]
+    pub const fn short_followup_policy(&self) -> Dsv41ShortFollowupPolicy {
+        Dsv41ShortFollowupPolicy {
+            enabled: self.short_followup_graph,
+            max_followup_tokens: DSV41_SHORT_FOLLOWUP_MAX_TOKENS,
+            max_graph_m: DSV41_SHORT_FOLLOWUP_MAX_M,
+        }
+    }
+}
+
+pub const DSV41_YOCO_SPLIT_LAYER: usize = 20;
+pub const DSV41_YOCO_MIN_KEEP: usize = 128;
+pub const DSV41_YOCO_DEFAULT_KEEP: usize = 140;
+pub const DSV41_SHORT_FOLLOWUP_MAX_M: usize = 8;
+pub const DSV41_SHORT_FOLLOWUP_MAX_TOKENS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dsv41YocoMode {
+    Disabled,
+    CedExactTailShed,
+    YocoCompactKeep { keep: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dsv41YocoPlan {
+    pub mode: Dsv41YocoMode,
+    pub split_layer: usize,
+    pub call_start_pos: usize,
+    pub total_end_pos: usize,
+    pub consumer_valid_start: usize,
+    pub final_live_out: usize,
+    pub swa_window: usize,
+}
+
+#[inline]
+pub const fn ced_layer_live_in(
+    layer: usize,
+    n_layers: usize,
+    total_tokens: usize,
+    swa_window: usize,
+    final_live_out: usize,
+) -> usize {
+    if layer < DSV41_YOCO_SPLIT_LAYER || layer >= n_layers || swa_window == 0 {
+        return total_tokens;
+    }
+    let base_out = if final_live_out == 0 { 1 } else { final_live_out };
+    let steps = n_layers - layer;
+    let need = base_out.saturating_add(steps.saturating_mul(swa_window.saturating_sub(1)));
+    if need < total_tokens {
+        need
+    } else {
+        total_tokens
+    }
+}
+
+#[inline]
+pub const fn ced_layer_live_out(
+    layer: usize,
+    n_layers: usize,
+    total_tokens: usize,
+    swa_window: usize,
+    final_live_out: usize,
+) -> usize {
+    if layer < DSV41_YOCO_SPLIT_LAYER || layer >= n_layers || swa_window == 0 {
+        return total_tokens;
+    }
+    let base_out = if final_live_out == 0 { 1 } else { final_live_out };
+    let steps = (n_layers - 1) - layer;
+    let need = base_out.saturating_add(steps.saturating_mul(swa_window.saturating_sub(1)));
+    if need < total_tokens {
+        need
+    } else {
+        total_tokens
+    }
+}
+
+#[inline]
+pub const fn clamp_raw_valid_start(
+    cur_pos: usize,
+    swa_window: usize,
+    raw_valid_start: usize,
+) -> (usize, usize) {
+    let swa_lo = cur_pos.saturating_sub(swa_window.saturating_sub(1));
+    let lo = if raw_valid_start > swa_lo {
+        raw_valid_start
+    } else {
+        swa_lo
+    };
+    let end_excl = cur_pos.saturating_add(1);
+    let raw_start = if lo < end_excl { lo } else { end_excl };
+    let n_raw = end_excl.saturating_sub(raw_start);
+    (raw_start, n_raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_dsv41_yoco_prefill(
+    call_start_pos: usize,
+    total_prompt_tokens: usize,
+    n_layers: usize,
+    swa_window: usize,
+    ced_exact_tail_shed: bool,
+    yoco_prefill_keep: usize,
+    all_logits: bool,
+    spec_mode: bool,
+    dspark_capture_keep: usize,
+) -> Result<Dsv41YocoPlan, String> {
+    if swa_window == 0 {
+        return Err("plan_dsv41_yoco_prefill: swa_window must be >= 1".to_string());
+    }
+    if yoco_prefill_keep != 0 && yoco_prefill_keep < swa_window {
+        return Err(format!(
+            "plan_dsv41_yoco_prefill: keep ({yoco_prefill_keep}) < swa_window ({swa_window})"
+        ));
+    }
+    let total_end_pos = call_start_pos.saturating_add(total_prompt_tokens);
+    let final_live_out = dspark_capture_keep.max(1).min(total_prompt_tokens.max(1));
+    if all_logits
+        || spec_mode
+        || total_prompt_tokens == 0
+        || n_layers <= DSV41_YOCO_SPLIT_LAYER
+    {
+        return Ok(Dsv41YocoPlan {
+            mode: Dsv41YocoMode::Disabled,
+            split_layer: DSV41_YOCO_SPLIT_LAYER,
+            call_start_pos,
+            total_end_pos,
+            consumer_valid_start: 0,
+            final_live_out,
+            swa_window,
+        });
+    }
+    if yoco_prefill_keep >= swa_window {
+        if total_prompt_tokens > yoco_prefill_keep {
+            let consumer_valid_start =
+                call_start_pos.max(total_end_pos.saturating_sub(yoco_prefill_keep));
+            return Ok(Dsv41YocoPlan {
+                mode: Dsv41YocoMode::YocoCompactKeep {
+                    keep: yoco_prefill_keep,
+                },
+                split_layer: DSV41_YOCO_SPLIT_LAYER,
+                call_start_pos,
+                total_end_pos,
+                consumer_valid_start,
+                final_live_out,
+                swa_window,
+            });
+        }
+        return Ok(Dsv41YocoPlan {
+            mode: Dsv41YocoMode::Disabled,
+            split_layer: DSV41_YOCO_SPLIT_LAYER,
+            call_start_pos,
+            total_end_pos,
+            consumer_valid_start: 0,
+            final_live_out,
+            swa_window,
+        });
+    }
+    if ced_exact_tail_shed {
+        let live_in_20 = ced_layer_live_in(
+            DSV41_YOCO_SPLIT_LAYER,
+            n_layers,
+            total_prompt_tokens,
+            swa_window,
+            final_live_out,
+        );
+        let consumer_valid_start = call_start_pos.max(total_end_pos.saturating_sub(live_in_20));
+        if consumer_valid_start > call_start_pos || live_in_20 < total_prompt_tokens || total_prompt_tokens > swa_window {
+            return Ok(Dsv41YocoPlan {
+                mode: Dsv41YocoMode::CedExactTailShed,
+                split_layer: DSV41_YOCO_SPLIT_LAYER,
+                call_start_pos,
+                total_end_pos,
+                consumer_valid_start,
+                final_live_out,
+                swa_window,
+            });
+        }
+    }
+    Ok(Dsv41YocoPlan {
+        mode: Dsv41YocoMode::Disabled,
+        split_layer: DSV41_YOCO_SPLIT_LAYER,
+        call_start_pos,
+        total_end_pos,
+        consumer_valid_start: 0,
+        final_live_out,
+        swa_window,
+    })
+}
+
+impl Dsv41YocoPlan {
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.mode, Dsv41YocoMode::Disabled)
+    }
+
+    #[inline]
+    pub const fn is_yoco_compact(&self) -> bool {
+        matches!(self.mode, Dsv41YocoMode::YocoCompactKeep { .. })
+    }
+
+    #[inline]
+    pub fn span_consumer_slice(&self, span_start: usize, span_len: usize) -> Option<(usize, usize)> {
+        if span_len == 0 {
+            return None;
+        }
+        if !self.is_active() {
+            return Some((0, span_len));
+        }
+        let span_end = span_start.saturating_add(span_len);
+        let cons_start = span_start.max(self.consumer_valid_start);
+        if cons_start >= span_end {
+            None
+        } else {
+            Some((cons_start - span_start, span_end - cons_start))
+        }
+    }
+
+    #[inline]
+    pub fn layer_required_start(&self, layer: usize, n_layers: usize) -> usize {
+        if layer < self.split_layer || layer >= n_layers {
+            return self.call_start_pos;
+        }
+        match self.mode {
+            Dsv41YocoMode::Disabled => self.call_start_pos,
+            Dsv41YocoMode::YocoCompactKeep { .. } => self.consumer_valid_start,
+            Dsv41YocoMode::CedExactTailShed => {
+                let total_prompt = self.total_end_pos.saturating_sub(self.call_start_pos);
+                let live_in = ced_layer_live_in(
+                    layer,
+                    n_layers,
+                    total_prompt,
+                    self.swa_window,
+                    self.final_live_out,
+                );
+                self.call_start_pos
+                    .max(self.total_end_pos.saturating_sub(live_in))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn layer_active_slice(
+        &self,
+        layer: usize,
+        n_layers: usize,
+        cur_start: usize,
+        cur_len: usize,
+    ) -> Option<(usize, usize)> {
+        if cur_len == 0 {
+            return None;
+        }
+        if !self.is_active() || layer < self.split_layer {
+            return Some((0, cur_len));
+        }
+        let cur_end = cur_start.saturating_add(cur_len);
+        let req_start = self.layer_required_start(layer, n_layers);
+        let keep_start = cur_start.max(req_start);
+        if keep_start >= cur_end {
+            None
+        } else {
+            Some((keep_start - cur_start, cur_end - keep_start))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dsv41ShortFollowupPolicy {
+    pub enabled: bool,
+    pub max_followup_tokens: usize,
+    pub max_graph_m: usize,
+}
+
+impl Default for Dsv41ShortFollowupPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_followup_tokens: DSV41_SHORT_FOLLOWUP_MAX_TOKENS,
+            max_graph_m: DSV41_SHORT_FOLLOWUP_MAX_M,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_short_followup_chunks(
+    policy: Dsv41ShortFollowupPolicy,
+    start_pos: usize,
+    n_tokens: usize,
+    use_cuda_graphs: bool,
+    opt_mt: bool,
+    all_logits: bool,
+    spec_mode: bool,
+    has_bos_guard: bool,
+) -> Option<Vec<(usize, usize)>> {
+    if !policy.enabled
+        || !use_cuda_graphs
+        || !opt_mt
+        || all_logits
+        || spec_mode
+        || has_bos_guard
+        || start_pos == 0
+        || n_tokens == 0
+        || policy.max_graph_m == 0
+        || n_tokens > policy.max_followup_tokens
+    {
+        return None;
+    }
+    let step = policy.max_graph_m.min(DSV41_SHORT_FOLLOWUP_MAX_M);
+    let mut chunks = Vec::with_capacity(n_tokens.div_ceil(step));
+    let mut off = 0usize;
+    while off < n_tokens {
+        let take = (n_tokens - off).min(step);
+        chunks.push((off, take));
+        off += take;
+    }
+    Some(chunks)
 }

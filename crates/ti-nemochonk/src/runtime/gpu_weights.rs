@@ -5,7 +5,10 @@ use std::os::unix::fs::FileExt;
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
-use ti_cuda::{CudaBuffer, CudaContext, CudaStream, DeviceOrthoProjLayer, OrthoProjPtx};
+use ti_cuda::{
+    CudaBuffer, CudaContext, CudaEvent, CudaPinnedBuffer, CudaStream, DeviceOrthoProjLayer,
+    OrthoProjPtx,
+};
 use ti_engram::graft::{
     NemoSandAdapterWeights, DS41_ENGRAM_Q8_0_BLOCK_BYTES, DS41_ENGRAM_Q8_0_BLOCK_SIZE,
     DS41_ENGRAM_ROW_DIM,
@@ -18,8 +21,9 @@ use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::vcache_policy::PromoteCmd;
 
 use crate::config::{
-    target_trunk_tensor_dtype, NemoChonkBlockControlTensors, NemoChonkConfig, NemoChonkFfnTensors,
-    NemoChonkMixerTensors, NemoChonkTensorMap, NemoChonkTensorSpec, NemoChonkTrunkQuant,
+    sparse_wdown_enabled_for_matrix, target_trunk_tensor_dtype, NemoChonkBlockControlTensors,
+    NemoChonkConfig, NemoChonkFfnTensors, NemoChonkMixerTensors, NemoChonkTensorMap,
+    NemoChonkTensorSpec, NemoChonkTrunkQuant, WDownMatrixKind,
 };
 use crate::forward_cpu::{
     parse_nemochonk_lora_target, CpuFfnWeights, CpuLoraPair, CpuMixerWeights, LatentMoeCpuWeights,
@@ -127,48 +131,34 @@ impl GpuMatrix {
         vram_used: &mut usize,
         vram_cap: usize,
     ) -> Result<Self, String> {
-        let (store_ty, upload_bytes): (GgmlType, Vec<u8>) = match ty {
-            GgmlType::BF16 | GgmlType::F32 | GgmlType::Q8_0 => (ty, raw.to_vec()),
-            GgmlType::Q4_K => {
-                if cols % 256 != 0 {
-                    return Err(format!(
-                        "GpuMatrix::upload_raw Q4_K requires cols % 256 == 0, got {rows}x{cols}"
-                    ));
-                }
-                let row_b = GgmlType::Q4_K.nbytes(cols).map_err(|e| e.to_string())?;
-                if raw.len() != rows.saturating_mul(row_b) {
-                    return Err(format!(
-                        "GpuMatrix::upload_raw len {} != expected {} for Q4_K {rows}x{cols}",
-                        raw.len(),
-                        rows.saturating_mul(row_b)
-                    ));
-                }
-                (GgmlType::Q4_K, raw.to_vec())
-            }
-            other => {
-                let row_b = other.nbytes(cols).map_err(|e| e.to_string())?;
-                if raw.len() != rows.saturating_mul(row_b) {
-                    return Err(format!(
-                        "GpuMatrix::upload_raw len {} != expected {} for {other:?} {rows}x{cols}",
-                        raw.len(),
-                        rows.saturating_mul(row_b)
-                    ));
-                }
-                let mut f32_buf = vec![0.0f32; rows.saturating_mul(cols)];
-                for r in 0..rows {
-                    let src = &raw[r * row_b..(r + 1) * row_b];
-                    let dst = &mut f32_buf[r * cols..(r + 1) * cols];
-                    dequantize_row_any(other, src, dst)?;
-                }
-                let mut bytes = Vec::with_capacity(f32_buf.len() * 4);
-                for &v in &f32_buf {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                (GgmlType::F32, bytes)
-            }
-        };
-        let buf = alloc_tracked(ctx, upload_bytes.len(), vram_used, vram_cap)?;
-        buf.upload_async(&upload_bytes, stream)?;
+        let (store_ty, upload_bytes) = prepare_gpu_matrix_bytes(ty, rows, cols, raw)?;
+        let buf = alloc_tracked(ctx, upload_bytes.as_slice().len(), vram_used, vram_cap)?;
+        buf.upload_async(upload_bytes.as_slice(), stream)?;
+        Ok(Self {
+            buf,
+            ty: store_ty,
+            layout: GpuMatrixLayout::RowMajor,
+            rows,
+            cols,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_raw_staged(
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        raw: &[u8],
+        staging: &mut PinnedUploadStaging,
+        vram_used: &mut usize,
+        vram_cap: usize,
+    ) -> Result<Self, String> {
+        let (store_ty, upload_bytes) = prepare_gpu_matrix_bytes(ty, rows, cols, raw)?;
+        let slice = upload_bytes.as_slice();
+        let buf = alloc_tracked(ctx, slice.len(), vram_used, vram_cap)?;
+        staging.upload_bytes(&buf, 0, slice, stream)?;
         Ok(Self {
             buf,
             ty: store_ty,
@@ -2331,7 +2321,195 @@ fn read_file_range(file: &File, offset: u64, len: usize) -> Result<Vec<u8>, Stri
     }
 }
 
-fn read_tensor_bytes(m: &GgufModel, spec: &NemoChonkTensorSpec) -> Result<Vec<u8>, String> {
+const PINNED_UPLOAD_SLOT_BYTES: usize = 32 * 1024 * 1024;
+const PINNED_UPLOAD_FALLBACK_SLOT_BYTES: usize = 8 * 1024 * 1024;
+
+enum TensorBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl<'a> TensorBytes<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn prepare_gpu_matrix_bytes<'a>(
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    raw: &'a [u8],
+) -> Result<(GgmlType, TensorBytes<'a>), String> {
+    match ty {
+        GgmlType::BF16 | GgmlType::F32 | GgmlType::Q8_0 => Ok((ty, TensorBytes::Borrowed(raw))),
+        GgmlType::Q4_K => {
+            if cols % 256 != 0 {
+                return Err(format!(
+                    "GpuMatrix::upload_raw Q4_K requires cols % 256 == 0, got {rows}x{cols}"
+                ));
+            }
+            let row_b = GgmlType::Q4_K.nbytes(cols).map_err(|e| e.to_string())?;
+            if raw.len() != rows.saturating_mul(row_b) {
+                return Err(format!(
+                    "GpuMatrix::upload_raw len {} != expected {} for Q4_K {rows}x{cols}",
+                    raw.len(),
+                    rows.saturating_mul(row_b)
+                ));
+            }
+            Ok((GgmlType::Q4_K, TensorBytes::Borrowed(raw)))
+        }
+        other => {
+            let row_b = other.nbytes(cols).map_err(|e| e.to_string())?;
+            if raw.len() != rows.saturating_mul(row_b) {
+                return Err(format!(
+                    "GpuMatrix::upload_raw len {} != expected {} for {other:?} {rows}x{cols}",
+                    raw.len(),
+                    rows.saturating_mul(row_b)
+                ));
+            }
+            let mut f32_buf = vec![0.0f32; rows.saturating_mul(cols)];
+            for r in 0..rows {
+                let src = &raw[r * row_b..(r + 1) * row_b];
+                let dst = &mut f32_buf[r * cols..(r + 1) * cols];
+                dequantize_row_any(other, src, dst)?;
+            }
+            let mut bytes = Vec::with_capacity(f32_buf.len() * 4);
+            for &v in &f32_buf {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok((GgmlType::F32, TensorBytes::Owned(bytes)))
+        }
+    }
+}
+
+struct PinnedUploadSlot {
+    buf: CudaPinnedBuffer,
+    ev: CudaEvent,
+    armed: bool,
+}
+
+struct PinnedUploadStaging {
+    slots: Option<[PinnedUploadSlot; 2]>,
+    next_slot: usize,
+}
+
+impl PinnedUploadStaging {
+    fn alloc_pair(ctx: &CudaContext, slot_bytes: usize) -> Option<[PinnedUploadSlot; 2]> {
+        let b0 = ctx.alloc_pinned_bytes(slot_bytes).ok()?;
+        let e0 = ctx.new_event().ok()?;
+        let b1 = ctx.alloc_pinned_bytes(slot_bytes).ok()?;
+        let e1 = ctx.new_event().ok()?;
+        Some([
+            PinnedUploadSlot {
+                buf: b0,
+                ev: e0,
+                armed: false,
+            },
+            PinnedUploadSlot {
+                buf: b1,
+                ev: e1,
+                armed: false,
+            },
+        ])
+    }
+
+    fn new(ctx: &CudaContext) -> Self {
+        let slots = Self::alloc_pair(ctx, PINNED_UPLOAD_SLOT_BYTES)
+            .or_else(|| Self::alloc_pair(ctx, PINNED_UPLOAD_FALLBACK_SLOT_BYTES));
+        Self {
+            slots,
+            next_slot: 0,
+        }
+    }
+
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        self.slots.is_some()
+    }
+
+    #[inline]
+    fn slot_bytes(&self) -> usize {
+        self.slots.as_ref().map(|s| s[0].buf.bytes()).unwrap_or(0)
+    }
+
+    fn acquire_slot_idx(&mut self) -> Result<Option<usize>, String> {
+        let Some(slots) = &mut self.slots else {
+            return Ok(None);
+        };
+        let idx = self.next_slot & 1;
+        self.next_slot ^= 1;
+        if slots[idx].armed {
+            slots[idx].ev.synchronize()?;
+            slots[idx].armed = false;
+        }
+        Ok(Some(idx))
+    }
+
+    fn upload_bytes(
+        &mut self,
+        dst: &CudaBuffer,
+        dst_offset: usize,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let chunk_cap = self.slot_bytes();
+        if chunk_cap == 0 {
+            return dst.upload_at_async(dst_offset, src, stream);
+        }
+        let mut off = 0usize;
+        while off < src.len() {
+            let take = (src.len() - off).min(chunk_cap);
+            let Some(idx) = self.acquire_slot_idx()? else {
+                return dst.upload_at_async(dst_offset + off, &src[off..], stream);
+            };
+            if let Some(slots) = &mut self.slots {
+                let slot = &mut slots[idx];
+                slot.buf.as_mut_slice()[..take].copy_from_slice(&src[off..off + take]);
+                dst.upload_at_async(dst_offset + off, &slot.buf.as_slice()[..take], stream)?;
+                slot.ev.record(stream)?;
+                slot.armed = true;
+            }
+            off += take;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, stream: &CudaStream) -> Result<(), String> {
+        stream.synchronize()?;
+        if let Some(slots) = &mut self.slots {
+            for slot in slots.iter_mut() {
+                slot.armed = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PinnedUploadStaging {
+    fn drop(&mut self) {
+        if let Some(slots) = &mut self.slots {
+            for slot in slots.iter_mut() {
+                if slot.armed {
+                    let _ = slot.ev.synchronize();
+                    slot.armed = false;
+                }
+            }
+        }
+    }
+}
+
+fn read_tensor_bytes_cow<'a>(
+    m: &'a GgufModel,
+    spec: &NemoChonkTensorSpec,
+) -> Result<TensorBytes<'a>, String> {
     if let Some(bytes) = m.tensor_bytes(&spec.name) {
         if bytes.len() != spec.nbytes {
             return Err(format!(
@@ -2341,7 +2519,7 @@ fn read_tensor_bytes(m: &GgufModel, spec: &NemoChonkTensorSpec) -> Result<Vec<u8
                 spec.nbytes
             ));
         }
-        return Ok(bytes.to_vec());
+        return Ok(TensorBytes::Borrowed(bytes));
     }
     if let Some((file, off, len)) = m.tensor_file_loc(&spec.name) {
         if len != spec.nbytes {
@@ -2350,9 +2528,16 @@ fn read_tensor_bytes(m: &GgufModel, spec: &NemoChonkTensorSpec) -> Result<Vec<u8
                 spec.name, spec.nbytes
             ));
         }
-        return read_file_range(file, off, len);
+        return Ok(TensorBytes::Owned(read_file_range(file, off, len)?));
     }
     Err(format!("missing tensor data for {}", spec.name))
+}
+
+fn read_tensor_bytes(m: &GgufModel, spec: &NemoChonkTensorSpec) -> Result<Vec<u8>, String> {
+    match read_tensor_bytes_cow(m, spec)? {
+        TensorBytes::Borrowed(bytes) => Ok(bytes.to_vec()),
+        TensorBytes::Owned(buf) => Ok(buf),
+    }
 }
 
 fn read_tensor_f32_vec(
@@ -2396,6 +2581,7 @@ fn upload_gguf_matrix(
     trunk_quant: NemoChonkTrunkQuant,
     trunk_q4k_head: bool,
     pool: Option<&PinnedWorkerPool>,
+    staging: &mut PinnedUploadStaging,
     vram_used: &mut usize,
     vram_cap: usize,
 ) -> Result<GpuMatrix, String> {
@@ -2405,18 +2591,23 @@ fn upload_gguf_matrix(
             spec.name, spec.dims
         ));
     }
-    let raw = read_tensor_bytes(m, spec)?;
+    let raw = read_tensor_bytes_cow(m, spec)?;
     match target_trunk_tensor_dtype(spec, trunk_quant, trunk_q4k_head) {
         Some(GgmlType::Q8_0) if spec.ty == GgmlType::BF16 => {
-            let q8_raw =
-                quantize_bf16_matrix_to_q8_0_parallel(&raw, expected_rows, expected_cols, pool)?;
-            GpuMatrix::upload_raw(
+            let q8_raw = quantize_bf16_matrix_to_q8_0_parallel(
+                raw.as_slice(),
+                expected_rows,
+                expected_cols,
+                pool,
+            )?;
+            GpuMatrix::upload_raw_staged(
                 ctx,
                 stream,
                 GgmlType::Q8_0,
                 expected_rows,
                 expected_cols,
                 &q8_raw,
+                staging,
                 vram_used,
                 vram_cap,
             )
@@ -2424,113 +2615,44 @@ fn upload_gguf_matrix(
         Some(GgmlType::Q4_K) => {
             let q4k_raw = quantize_matrix_to_q4_k_parallel(
                 spec.ty,
-                &raw,
+                raw.as_slice(),
                 expected_rows,
                 expected_cols,
                 pool,
             )?;
-            GpuMatrix::upload_raw(
+            GpuMatrix::upload_raw_staged(
                 ctx,
                 stream,
                 GgmlType::Q4_K,
                 expected_rows,
                 expected_cols,
                 &q4k_raw,
+                staging,
                 vram_used,
                 vram_cap,
             )
         }
-        _ => GpuMatrix::upload_raw(
+        _ => GpuMatrix::upload_raw_staged(
             ctx,
             stream,
             spec.ty,
             expected_rows,
             expected_cols,
-            &raw,
+            raw.as_slice(),
+            staging,
             vram_used,
             vram_cap,
         ),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn upload_gguf_matrix_col_major(
-    ctx: &CudaContext,
-    stream: &CudaStream,
-    m: &GgufModel,
-    spec: &NemoChonkTensorSpec,
-    expected_cols: usize,
-    expected_rows: usize,
-    trunk_quant: NemoChonkTrunkQuant,
-    trunk_q4k_head: bool,
-    pool: Option<&PinnedWorkerPool>,
-    vram_used: &mut usize,
-    vram_cap: usize,
-) -> Result<GpuMatrix, String> {
-    if spec.dims_2d() != Some((expected_cols, expected_rows)) {
-        return Err(format!(
-            "tensor {} dims {:?} != [{expected_cols}, {expected_rows}]",
-            spec.name, spec.dims
-        ));
-    }
-    let raw = read_tensor_bytes(m, spec)?;
-    match target_trunk_tensor_dtype(spec, trunk_quant, trunk_q4k_head) {
-        Some(GgmlType::Q8_0) if spec.ty == GgmlType::BF16 => {
-            let q8_raw =
-                quantize_bf16_matrix_to_q8_0_parallel(&raw, expected_rows, expected_cols, pool)?;
-            GpuMatrix::upload_col_major(
-                ctx,
-                stream,
-                GgmlType::Q8_0,
-                expected_rows,
-                expected_cols,
-                &q8_raw,
-                pool,
-                vram_used,
-                vram_cap,
-            )
-        }
-        Some(GgmlType::Q4_K) => {
-            let q4k_raw = quantize_matrix_to_q4_k_parallel(
-                spec.ty,
-                &raw,
-                expected_rows,
-                expected_cols,
-                pool,
-            )?;
-            GpuMatrix::upload_col_major(
-                ctx,
-                stream,
-                GgmlType::Q4_K,
-                expected_rows,
-                expected_cols,
-                &q4k_raw,
-                pool,
-                vram_used,
-                vram_cap,
-            )
-        }
-        _ => GpuMatrix::upload_col_major(
-            ctx,
-            stream,
-            spec.ty,
-            expected_rows,
-            expected_cols,
-            &raw,
-            pool,
-            vram_used,
-            vram_cap,
-        ),
-    }
-}
-
-fn read_expert_slice_into(
+fn read_expert_slice_into_slice(
     m: &GgufModel,
     spec: &NemoChonkTensorSpec,
     eid: usize,
-    expert_bytes: usize,
-    dst: &mut Vec<u8>,
+    dst: &mut [u8],
 ) -> Result<(), String> {
+    let expert_bytes = dst.len();
     let off = eid
         .checked_mul(expert_bytes)
         .ok_or_else(|| format!("{} expert offset overflow", spec.name))?;
@@ -2543,7 +2665,6 @@ fn read_expert_slice_into(
             spec.name, spec.nbytes
         ));
     }
-    dst.resize(expert_bytes, 0);
     if let Some(bytes) = m.tensor_bytes(&spec.name) {
         dst.copy_from_slice(&bytes[off..end]);
         return Ok(());
@@ -2637,6 +2758,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
     let s_cnt = cfg.wide_stream_count;
     let dl = cfg.moe_latent_size;
     let mut vram_used = 0usize;
+    let mut staging = PinnedUploadStaging::new(ctx);
 
     let tok_raw = read_tensor_bytes(m, &tmap.token_embd)?;
     let token_embd = RawWeightMatrix::from_bytes(tmap.token_embd.ty, cfg.vocab_size, d, tok_raw)?;
@@ -2651,6 +2773,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
         trunk_quant,
         trunk_q4k_head,
         pool,
+        &mut staging,
         &mut vram_used,
         vram_cap_bytes,
     )?;
@@ -2713,7 +2836,13 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
             moe_up_bytes.push(up_b);
             moe_down_bytes.push(dn_b);
             moe_soa16.push(mxfp4_soa16_supported(fe, dl));
-            moe_down_col_major.push(sparse_wdown && fe > 0 && dl > 0 && fe % 32 == 0 && dl % 2 == 0);
+            moe_down_col_major.push(sparse_wdown_enabled_for_matrix(
+                sparse_wdown,
+                WDownMatrixKind::RoutedExpertMxfp4,
+                ffn_down_exps.ty,
+                fe,
+                dl,
+            ));
 
             let raw_r4_up_b = r4_matrix_bytes(fe, dl)?;
             let raw_cm_dn_b = col_major_mxfp4_bytes(dl, fe)?;
@@ -2797,7 +2926,10 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
         let il = lt.layer;
         let attn_norm = upload_gguf_f32(ctx, stream, m, &lt.attn_norm, d, &mut vram_used, vram_cap_bytes)?;
 
-        let load_mqa = |mixer_t: &NemoChonkMixerTensors, vram_u: &mut usize| -> Result<GpuMqaDsaWeights, String> {
+        let load_mqa = |mixer_t: &NemoChonkMixerTensors,
+                        stg: &mut PinnedUploadStaging,
+                        vram_u: &mut usize|
+         -> Result<GpuMqaDsaWeights, String> {
             let NemoChonkMixerTensors::MqaDsa {
                 attn_q,
                 attn_k,
@@ -2816,22 +2948,25 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
             };
             let n_kv = cfg.n_head_kv_per_layer[il];
             Ok(GpuMqaDsaWeights {
-                attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, cfg.n_head * cfg.head_dim, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
-                attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, n_kv * cfg.head_dim, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
-                attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, n_kv * cfg.value_head_dim, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
-                attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, cfg.n_head * cfg.value_head_dim, d, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
+                attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, cfg.n_head * cfg.head_dim, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
+                attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, n_kv * cfg.head_dim, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
+                attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, n_kv * cfg.value_head_dim, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
+                attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, cfg.n_head * cfg.value_head_dim, d, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
                 attn_output_lora: None,
                 idx_q_norm_w: upload_gguf_f32(ctx, stream, m, idx_q_norm_w, d, vram_u, vram_cap_bytes)?,
                 idx_q_norm_b: upload_gguf_f32(ctx, stream, m, idx_q_norm_b, d, vram_u, vram_cap_bytes)?,
                 idx_k_norm_w: upload_gguf_f32(ctx, stream, m, idx_k_norm_w, cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
                 idx_k_norm_b: upload_gguf_f32(ctx, stream, m, idx_k_norm_b, cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
-                idx_attn_q_b: upload_gguf_matrix(ctx, stream, m, idx_attn_q_b, d, cfg.indexer_n_head * cfg.indexer_head_dim, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
-                idx_attn_k: upload_gguf_matrix(ctx, stream, m, idx_attn_k, d, cfg.indexer_head_dim, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
-                idx_proj: upload_gguf_matrix(ctx, stream, m, idx_proj, d, cfg.indexer_n_head, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
+                idx_attn_q_b: upload_gguf_matrix(ctx, stream, m, idx_attn_q_b, d, cfg.indexer_n_head * cfg.indexer_head_dim, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
+                idx_attn_k: upload_gguf_matrix(ctx, stream, m, idx_attn_k, d, cfg.indexer_head_dim, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
+                idx_proj: upload_gguf_matrix(ctx, stream, m, idx_proj, d, cfg.indexer_n_head, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
             })
         };
 
-        let mut load_moe = |ffn_t: &NemoChonkFfnTensors, vram_u: &mut usize| -> Result<GpuLatentMoeWeights, String> {
+        let mut load_moe = |ffn_t: &NemoChonkFfnTensors,
+                            stg: &mut PinnedUploadStaging,
+                            vram_u: &mut usize|
+         -> Result<GpuLatentMoeWeights, String> {
             let NemoChonkFfnTensors::LatentMoE {
                 ffn_norm,
                 ffn_pre_exp_norm,
@@ -2884,38 +3019,118 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                 }
             }
 
-            for &(eid, pidx, slot) in &vram_eids {
-                read_expert_slice_into(m, ffn_up_exps, eid, up_b, &mut up_scratch)?;
-                read_expert_slice_into(m, ffn_down_exps, eid, dn_b, &mut dn_scratch)?;
-                let slot_off = slot.saturating_mul(pool_strides[pidx]);
-                let dst_base = pool_bufs[pidx].as_device_ptr() + slot_off as u64;
-                let dst_up = dst_base;
-                let dst_dn = dst_base + up_b as u64;
-                if use_soa16 {
-                    let su = stage_up.as_ref().ok_or_else(|| {
-                        "load_gpu_and_cpu_arena_from_gguf missing stage_up for SoA16".to_string()
-                    })?;
-                    su.upload_at_async(0, &up_scratch, stream)?;
-                    ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_up, fe, dl, stream)?;
-                } else {
-                    pool_bufs[pidx].upload_at_async(slot_off, &up_scratch, stream)?;
+            let per_exp_b = up_b
+                .checked_add(dn_b)
+                .ok_or_else(|| "VRAM expert staging size overflow".to_string())?;
+            let slot_cap = stg.slot_bytes();
+            if slot_cap >= per_exp_b && per_exp_b > 0 {
+                let batch_cap = (slot_cap / per_exp_b).max(1);
+                let mut start = 0usize;
+                while start < vram_eids.len() {
+                    let end = (start + batch_cap).min(vram_eids.len());
+                    let batch = &vram_eids[start..end];
+                    if let Some(slot_idx) = stg.acquire_slot_idx()? {
+                        if let Some(slots) = &mut stg.slots {
+                            let slot = &mut slots[slot_idx];
+                            {
+                                let dst_all = slot.buf.as_mut_slice();
+                                for (bi, &(eid, _, _)) in batch.iter().enumerate() {
+                                    let base = bi * per_exp_b;
+                                    read_expert_slice_into_slice(
+                                        m,
+                                        ffn_up_exps,
+                                        eid,
+                                        &mut dst_all[base..base + up_b],
+                                    )?;
+                                    read_expert_slice_into_slice(
+                                        m,
+                                        ffn_down_exps,
+                                        eid,
+                                        &mut dst_all[base + up_b..base + per_exp_b],
+                                    )?;
+                                }
+                            }
+                            let src_all = slot.buf.as_slice();
+                            for (bi, &(_eid, pidx, slot_id)) in batch.iter().enumerate() {
+                                let base = bi * per_exp_b;
+                                let up_slice = &src_all[base..base + up_b];
+                                let dn_slice = &src_all[base + up_b..base + per_exp_b];
+                                let slot_off = slot_id.saturating_mul(pool_strides[pidx]);
+                                let dst_base = pool_bufs[pidx].as_device_ptr() + slot_off as u64;
+                                let dst_up = dst_base;
+                                let dst_dn = dst_base + up_b as u64;
+                                if use_soa16 {
+                                    let su = stage_up.as_ref().ok_or_else(|| {
+                                        "load_gpu_and_cpu_arena_from_gguf missing stage_up for SoA16"
+                                            .to_string()
+                                    })?;
+                                    su.upload_at_async(0, up_slice, stream)?;
+                                    ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_up, fe, dl, stream)?;
+                                } else {
+                                    pool_bufs[pidx].upload_at_async(slot_off, up_slice, stream)?;
+                                }
+                                if use_down_col {
+                                    let sd = stage_dn.as_ref().ok_or_else(|| {
+                                        "load_gpu_and_cpu_arena_from_gguf missing stage_dn for ColMajor"
+                                            .to_string()
+                                    })?;
+                                    sd.upload_at_async(0, dn_slice, stream)?;
+                                    ptx.repack_mxfp4_col_major(sd.as_device_ptr(), dst_dn, dl, fe, stream)?;
+                                } else if use_soa16 {
+                                    let sd = stage_dn.as_ref().ok_or_else(|| {
+                                        "load_gpu_and_cpu_arena_from_gguf missing stage_dn for SoA16"
+                                            .to_string()
+                                    })?;
+                                    sd.upload_at_async(0, dn_slice, stream)?;
+                                    ptx.repack_mxfp4_soa16(sd.as_device_ptr(), dst_dn, dl, fe, stream)?;
+                                } else {
+                                    pool_bufs[pidx].upload_at_async(slot_off + up_b, dn_slice, stream)?;
+                                }
+                            }
+                            slot.ev.record(stream)?;
+                            slot.armed = true;
+                        }
+                    }
+                    start = end;
                 }
-                if use_down_col {
-                    let sd = stage_dn.as_ref().ok_or_else(|| {
-                        "load_gpu_and_cpu_arena_from_gguf missing stage_dn for ColMajor".to_string()
-                    })?;
-                    sd.upload_at_async(0, &dn_scratch, stream)?;
-                    ptx.repack_mxfp4_col_major(sd.as_device_ptr(), dst_dn, dl, fe, stream)?;
-                } else if use_soa16 {
-                    let sd = stage_dn.as_ref().ok_or_else(|| {
-                        "load_gpu_and_cpu_arena_from_gguf missing stage_dn for SoA16".to_string()
-                    })?;
-                    sd.upload_at_async(0, &dn_scratch, stream)?;
-                    ptx.repack_mxfp4_soa16(sd.as_device_ptr(), dst_dn, dl, fe, stream)?;
-                } else {
-                    pool_bufs[pidx].upload_at_async(slot_off + up_b, &dn_scratch, stream)?;
+            } else {
+                for &(eid, pidx, slot) in &vram_eids {
+                    up_scratch.resize(up_b, 0);
+                    dn_scratch.resize(dn_b, 0);
+                    read_expert_slice_into_slice(m, ffn_up_exps, eid, &mut up_scratch)?;
+                    read_expert_slice_into_slice(m, ffn_down_exps, eid, &mut dn_scratch)?;
+                    let slot_off = slot.saturating_mul(pool_strides[pidx]);
+                    let dst_base = pool_bufs[pidx].as_device_ptr() + slot_off as u64;
+                    let dst_up = dst_base;
+                    let dst_dn = dst_base + up_b as u64;
+                    if use_soa16 {
+                        let su = stage_up.as_ref().ok_or_else(|| {
+                            "load_gpu_and_cpu_arena_from_gguf missing stage_up for SoA16".to_string()
+                        })?;
+                        stg.upload_bytes(su, 0, &up_scratch, stream)?;
+                        ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_up, fe, dl, stream)?;
+                    } else {
+                        stg.upload_bytes(&pool_bufs[pidx], slot_off, &up_scratch, stream)?;
+                    }
+                    if use_down_col {
+                        let sd = stage_dn.as_ref().ok_or_else(|| {
+                            "load_gpu_and_cpu_arena_from_gguf missing stage_dn for ColMajor".to_string()
+                        })?;
+                        stg.upload_bytes(sd, 0, &dn_scratch, stream)?;
+                        ptx.repack_mxfp4_col_major(sd.as_device_ptr(), dst_dn, dl, fe, stream)?;
+                    } else if use_soa16 {
+                        let sd = stage_dn.as_ref().ok_or_else(|| {
+                            "load_gpu_and_cpu_arena_from_gguf missing stage_dn for SoA16".to_string()
+                        })?;
+                        stg.upload_bytes(sd, 0, &dn_scratch, stream)?;
+                        ptx.repack_mxfp4_soa16(sd.as_device_ptr(), dst_dn, dl, fe, stream)?;
+                    } else {
+                        stg.upload_bytes(&pool_bufs[pidx], slot_off + up_b, &dn_scratch, stream)?;
+                    }
+                    if !stg.is_pinned() {
+                        stream.synchronize()?;
+                    }
                 }
-                stream.synchronize()?;
             }
 
             let pre_norm = match ffn_pre_exp_norm {
@@ -2929,18 +3144,14 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                 expert_ff: fe,
                 ffn_norm: upload_gguf_f32(ctx, stream, m, ffn_norm, d, vram_u, vram_cap_bytes)?,
                 ffn_pre_exp_norm: pre_norm,
-                ffn_gate_inp: upload_gguf_matrix(ctx, stream, m, ffn_gate_inp, d, cfg.n_expert, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
+                ffn_gate_inp: upload_gguf_matrix(ctx, stream, m, ffn_gate_inp, d, cfg.n_expert, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
                 exp_probs_b: upload_gguf_f32(ctx, stream, m, exp_probs_b, cfg.n_expert, vram_u, vram_cap_bytes)?,
-                ffn_latent_down: upload_gguf_matrix(ctx, stream, m, ffn_latent_down, d, dl, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
-                ffn_latent_up: upload_gguf_matrix(ctx, stream, m, ffn_latent_up, dl, d, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
+                ffn_latent_down: upload_gguf_matrix(ctx, stream, m, ffn_latent_down, d, dl, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
+                ffn_latent_up: upload_gguf_matrix(ctx, stream, m, ffn_latent_up, dl, d, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
                 ffn_latent_up_lora: None,
                 ffn_routed_norm: upload_gguf_f32(ctx, stream, m, ffn_routed_norm, dl, vram_u, vram_cap_bytes)?,
-                ffn_up_shexp: upload_gguf_matrix(ctx, stream, m, ffn_up_shexp, d, fe, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?,
-                ffn_down_shexp: if sparse_wdown {
-                    upload_gguf_matrix_col_major(ctx, stream, m, ffn_down_shexp, fe, d, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?
-                } else {
-                    upload_gguf_matrix(ctx, stream, m, ffn_down_shexp, fe, d, trunk_quant, trunk_q4k_head, pool, vram_u, vram_cap_bytes)?
-                },
+                ffn_up_shexp: upload_gguf_matrix(ctx, stream, m, ffn_up_shexp, d, fe, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
+                ffn_down_shexp: upload_gguf_matrix(ctx, stream, m, ffn_down_shexp, fe, d, trunk_quant, trunk_q4k_head, pool, stg, vram_u, vram_cap_bytes)?,
                 ffn_down_shexp_lora: None,
                 router_steer_bias: None,
                 router_steer_logit_space: false,
@@ -2993,22 +3204,22 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                         let inner = cfg.ssm_inner_size;
                         let ch = cfg.gdp_conv_channels();
                         GpuMixerWeights::Gdp(GpuGdpWeights {
-                            attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, q_dim, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?,
-                            attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, k_dim, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?,
-                            attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, v_dim, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?,
-                            attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, inner, d, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?,
+                            attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, q_dim, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                            attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, k_dim, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                            attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, v_dim, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                            attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, inner, d, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
                             attn_output_lora: None,
-                            attn_gate: upload_gguf_matrix(ctx, stream, m, attn_gate, d, inner, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?,
+                            attn_gate: upload_gguf_matrix(ctx, stream, m, attn_gate, d, inner, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
                             ssm_conv1d: upload_gguf_f32(ctx, stream, m, ssm_conv1d, cfg.ssm_conv_kernel * ch, &mut vram_used, vram_cap_bytes)?,
-                            ssm_alpha: upload_gguf_matrix(ctx, stream, m, ssm_alpha, d, h_cnt, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?,
-                            ssm_beta: upload_gguf_matrix(ctx, stream, m, ssm_beta, d, h_cnt * r_cnt, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?,
+                            ssm_alpha: upload_gguf_matrix(ctx, stream, m, ssm_alpha, d, h_cnt, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                            ssm_beta: upload_gguf_matrix(ctx, stream, m, ssm_beta, d, h_cnt * r_cnt, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
                             ssm_a: upload_gguf_f32(ctx, stream, m, ssm_a, h_cnt, &mut vram_used, vram_cap_bytes)?,
                             ssm_dt_bias: upload_gguf_f32(ctx, stream, m, ssm_dt_bias, h_cnt, &mut vram_used, vram_cap_bytes)?,
                             ssm_norm: upload_gguf_f32(ctx, stream, m, ssm_norm, inner, &mut vram_used, vram_cap_bytes)?,
                         })
                     }
                     NemoChonkMixerTensors::MqaDsa { .. } => {
-                        GpuMixerWeights::MqaDsa(load_mqa(&lt.mixer, &mut vram_used)?)
+                        GpuMixerWeights::MqaDsa(load_mqa(&lt.mixer, &mut staging, &mut vram_used)?)
                     }
                 };
 
@@ -3023,16 +3234,12 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                         GpuFfnWeights::Dense {
                             inter_dim: inter,
                             ffn_norm: upload_gguf_f32(ctx, stream, m, ffn_norm, d, &mut vram_used, vram_cap_bytes)?,
-                            ffn_up: upload_gguf_matrix(ctx, stream, m, ffn_up, d, inter, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?,
-                            ffn_down: if sparse_wdown {
-                                upload_gguf_matrix_col_major(ctx, stream, m, ffn_down, inter, d, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?
-                            } else {
-                                upload_gguf_matrix(ctx, stream, m, ffn_down, inter, d, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?
-                            },
+                            ffn_up: upload_gguf_matrix(ctx, stream, m, ffn_up, d, inter, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                            ffn_down: upload_gguf_matrix(ctx, stream, m, ffn_down, inter, d, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
                         }
                     }
                     NemoChonkFfnTensors::LatentMoE { .. } => {
-                        GpuFfnWeights::LatentMoE(load_moe(&lt.ffn, &mut vram_used)?)
+                        GpuFfnWeights::LatentMoE(load_moe(&lt.ffn, &mut staging, &mut vram_used)?)
                     }
                 };
 
@@ -3054,11 +3261,11 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                 nextn_hnorm,
                 nextn_shared_head_norm,
             } => {
-                let mixer = load_mqa(&lt.mixer, &mut vram_used)?;
-                let moe = load_moe(&lt.ffn, &mut vram_used)?;
+                let mixer = load_mqa(&lt.mixer, &mut staging, &mut vram_used)?;
+                let moe = load_moe(&lt.ffn, &mut staging, &mut vram_used)?;
                 mtp = Some(GpuMtpWeights {
                     layer_idx: il,
-                    nextn_eh_proj: upload_gguf_matrix(ctx, stream, m, nextn_eh_proj, 2 * d, d, trunk_quant, trunk_q4k_head, pool, &mut vram_used, vram_cap_bytes)?,
+                    nextn_eh_proj: upload_gguf_matrix(ctx, stream, m, nextn_eh_proj, 2 * d, d, trunk_quant, trunk_q4k_head, pool, &mut staging, &mut vram_used, vram_cap_bytes)?,
                     nextn_enorm: upload_gguf_f32(ctx, stream, m, nextn_enorm, d, &mut vram_used, vram_cap_bytes)?,
                     nextn_hnorm: upload_gguf_f32(ctx, stream, m, nextn_hnorm, d, &mut vram_used, vram_cap_bytes)?,
                     nextn_shared_head_norm: upload_gguf_f32(ctx, stream, m, nextn_shared_head_norm, d, &mut vram_used, vram_cap_bytes)?,
@@ -3070,7 +3277,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
         }
     }
 
-    stream.synchronize()?;
+    staging.finish(stream)?;
 
     let n_layers = layers.len();
     let weights = GpuModelWeights {
@@ -3123,29 +3330,12 @@ fn upload_raw_matrix_from_cpu(
     ctx: &CudaContext,
     stream: &CudaStream,
     mat: &RawWeightMatrix,
+    staging: &mut PinnedUploadStaging,
     vram_used: &mut usize,
     vram_cap: usize,
 ) -> Result<GpuMatrix, String> {
-    GpuMatrix::upload_raw(ctx, stream, mat.ty, mat.rows, mat.cols, &mat.raw, vram_used, vram_cap)
-}
-
-fn upload_raw_matrix_col_major_from_cpu(
-    ctx: &CudaContext,
-    stream: &CudaStream,
-    mat: &RawWeightMatrix,
-    vram_used: &mut usize,
-    vram_cap: usize,
-) -> Result<GpuMatrix, String> {
-    GpuMatrix::upload_col_major(
-        ctx,
-        stream,
-        mat.ty,
-        mat.rows,
-        mat.cols,
-        &mat.raw,
-        None,
-        vram_used,
-        vram_cap,
+    GpuMatrix::upload_raw_staged(
+        ctx, stream, mat.ty, mat.rows, mat.cols, &mat.raw, staging, vram_used, vram_cap,
     )
 }
 
@@ -3164,27 +3354,29 @@ fn upload_opt_lora_from_cpu(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload_mqa_from_cpu(
     ctx: &CudaContext,
     stream: &CudaStream,
     w: &crate::forward_cpu::MqaDsaCpuWeights,
     attn_output_lora: Option<&CpuLoraPair>,
+    staging: &mut PinnedUploadStaging,
     vram_used: &mut usize,
     vram_cap: usize,
 ) -> Result<GpuMqaDsaWeights, String> {
     Ok(GpuMqaDsaWeights {
-        attn_q: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_q, vram_used, vram_cap)?,
-        attn_k: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_k, vram_used, vram_cap)?,
-        attn_v: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_v, vram_used, vram_cap)?,
-        attn_output: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_output, vram_used, vram_cap)?,
+        attn_q: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_q, staging, vram_used, vram_cap)?,
+        attn_k: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_k, staging, vram_used, vram_cap)?,
+        attn_v: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_v, staging, vram_used, vram_cap)?,
+        attn_output: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_output, staging, vram_used, vram_cap)?,
         attn_output_lora: upload_opt_lora_from_cpu(ctx, stream, attn_output_lora, vram_used, vram_cap)?,
         idx_q_norm_w: upload_f32_vec(ctx, stream, &w.idx_q_norm_w, vram_used, vram_cap)?,
         idx_q_norm_b: upload_f32_vec(ctx, stream, &w.idx_q_norm_b, vram_used, vram_cap)?,
         idx_k_norm_w: upload_f32_vec(ctx, stream, &w.idx_k_norm_w, vram_used, vram_cap)?,
         idx_k_norm_b: upload_f32_vec(ctx, stream, &w.idx_k_norm_b, vram_used, vram_cap)?,
-        idx_attn_q_b: upload_raw_matrix_from_cpu(ctx, stream, &w.idx_attn_q_b, vram_used, vram_cap)?,
-        idx_attn_k: upload_raw_matrix_from_cpu(ctx, stream, &w.idx_attn_k, vram_used, vram_cap)?,
-        idx_proj: upload_raw_matrix_from_cpu(ctx, stream, &w.idx_proj, vram_used, vram_cap)?,
+        idx_attn_q_b: upload_raw_matrix_from_cpu(ctx, stream, &w.idx_attn_q_b, staging, vram_used, vram_cap)?,
+        idx_attn_k: upload_raw_matrix_from_cpu(ctx, stream, &w.idx_attn_k, staging, vram_used, vram_cap)?,
+        idx_proj: upload_raw_matrix_from_cpu(ctx, stream, &w.idx_proj, staging, vram_used, vram_cap)?,
     })
 }
 
@@ -3196,7 +3388,7 @@ fn upload_moe_from_cpu(
     moe_idx: usize,
     ffn_latent_up_lora: Option<&CpuLoraPair>,
     ffn_down_shexp_lora: Option<&CpuLoraPair>,
-    sparse_wdown: bool,
+    staging: &mut PinnedUploadStaging,
     vram_used: &mut usize,
     vram_cap: usize,
 ) -> Result<GpuLatentMoeWeights, String> {
@@ -3210,18 +3402,14 @@ fn upload_moe_from_cpu(
         expert_ff: moe.expert_ff,
         ffn_norm: upload_f32_vec(ctx, stream, &moe.ffn_norm, vram_used, vram_cap)?,
         ffn_pre_exp_norm: pre_norm,
-        ffn_gate_inp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_gate_inp, vram_used, vram_cap)?,
+        ffn_gate_inp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_gate_inp, staging, vram_used, vram_cap)?,
         exp_probs_b: upload_f32_vec(ctx, stream, &moe.exp_probs_b, vram_used, vram_cap)?,
-        ffn_latent_down: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_latent_down, vram_used, vram_cap)?,
-        ffn_latent_up: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_latent_up, vram_used, vram_cap)?,
+        ffn_latent_down: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_latent_down, staging, vram_used, vram_cap)?,
+        ffn_latent_up: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_latent_up, staging, vram_used, vram_cap)?,
         ffn_latent_up_lora: upload_opt_lora_from_cpu(ctx, stream, ffn_latent_up_lora, vram_used, vram_cap)?,
         ffn_routed_norm: upload_f32_vec(ctx, stream, &moe.ffn_routed_norm, vram_used, vram_cap)?,
-        ffn_up_shexp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_up_shexp, vram_used, vram_cap)?,
-        ffn_down_shexp: if sparse_wdown {
-            upload_raw_matrix_col_major_from_cpu(ctx, stream, &moe.ffn_down_shexp, vram_used, vram_cap)?
-        } else {
-            upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_down_shexp, vram_used, vram_cap)?
-        },
+        ffn_up_shexp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_up_shexp, staging, vram_used, vram_cap)?,
+        ffn_down_shexp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_down_shexp, staging, vram_used, vram_cap)?,
         ffn_down_shexp_lora: upload_opt_lora_from_cpu(ctx, stream, ffn_down_shexp_lora, vram_used, vram_cap)?,
         router_steer_bias: None,
         router_steer_logit_space: false,
@@ -3241,8 +3429,16 @@ pub fn upload_gpu_from_cpu_model(
     let cfg = &cpu_model.cfg;
     let dl = cfg.moe_latent_size;
     let mut vram_used = 0usize;
+    let mut staging = PinnedUploadStaging::new(ctx);
 
-    let output = upload_raw_matrix_from_cpu(ctx, stream, &cpu_model.output, &mut vram_used, vram_cap_bytes)?;
+    let output = upload_raw_matrix_from_cpu(
+        ctx,
+        stream,
+        &cpu_model.output,
+        &mut staging,
+        &mut vram_used,
+        vram_cap_bytes,
+    )?;
     let output_norm = upload_f32_vec(ctx, stream, &cpu_model.output_norm, &mut vram_used, vram_cap_bytes)?;
     let hc_head_read = upload_f32_vec(ctx, stream, &cpu_model.hc_head_read, &mut vram_used, vram_cap_bytes)?;
 
@@ -3275,7 +3471,13 @@ pub fn upload_gpu_from_cpu_model(
         moe_up_bytes.push(up_b);
         moe_down_bytes.push(dn_b);
         moe_soa16.push(mxfp4_soa16_supported(fe, dl));
-        moe_down_col_major.push(sparse_wdown && fe > 0 && dl > 0 && fe % 32 == 0 && dl % 2 == 0);
+        moe_down_col_major.push(sparse_wdown_enabled_for_matrix(
+            sparse_wdown,
+            WDownMatrixKind::RoutedExpertMxfp4,
+            GgmlType::MXFP4,
+            fe,
+            dl,
+        ));
         let raw_r4_up_b = r4_matrix_bytes(fe, dl)?;
         let raw_cm_dn_b = col_major_mxfp4_bytes(dl, fe)?;
         max_stage_up_b = max_stage_up_b.max(up_b).max(raw_r4_up_b);
@@ -3308,10 +3510,10 @@ pub fn upload_gpu_from_cpu_model(
         let lora_vram_start = vram_used;
         let mixer = match &l.mixer {
             CpuMixerWeights::Gdp(g) => GpuMixerWeights::Gdp(GpuGdpWeights {
-                attn_q: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_q, &mut vram_used, vram_cap_bytes)?,
-                attn_k: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_k, &mut vram_used, vram_cap_bytes)?,
-                attn_v: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_v, &mut vram_used, vram_cap_bytes)?,
-                attn_output: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_output, &mut vram_used, vram_cap_bytes)?,
+                attn_q: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_q, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                attn_k: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_k, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                attn_v: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_v, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                attn_output: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_output, &mut staging, &mut vram_used, vram_cap_bytes)?,
                 attn_output_lora: upload_opt_lora_from_cpu(
                     ctx,
                     stream,
@@ -3319,10 +3521,10 @@ pub fn upload_gpu_from_cpu_model(
                     &mut vram_used,
                     vram_cap_bytes,
                 )?,
-                attn_gate: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_gate, &mut vram_used, vram_cap_bytes)?,
+                attn_gate: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_gate, &mut staging, &mut vram_used, vram_cap_bytes)?,
                 ssm_conv1d: upload_f32_vec(ctx, stream, &g.ssm_conv1d, &mut vram_used, vram_cap_bytes)?,
-                ssm_alpha: upload_raw_matrix_from_cpu(ctx, stream, &g.ssm_alpha, &mut vram_used, vram_cap_bytes)?,
-                ssm_beta: upload_raw_matrix_from_cpu(ctx, stream, &g.ssm_beta, &mut vram_used, vram_cap_bytes)?,
+                ssm_alpha: upload_raw_matrix_from_cpu(ctx, stream, &g.ssm_alpha, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                ssm_beta: upload_raw_matrix_from_cpu(ctx, stream, &g.ssm_beta, &mut staging, &mut vram_used, vram_cap_bytes)?,
                 ssm_a: upload_f32_vec(ctx, stream, &g.ssm_a, &mut vram_used, vram_cap_bytes)?,
                 ssm_dt_bias: upload_f32_vec(ctx, stream, &g.ssm_dt_bias, &mut vram_used, vram_cap_bytes)?,
                 ssm_norm: upload_f32_vec(ctx, stream, &g.ssm_norm, &mut vram_used, vram_cap_bytes)?,
@@ -3332,6 +3534,7 @@ pub fn upload_gpu_from_cpu_model(
                 stream,
                 mqa,
                 ll.and_then(|x| x.attn_output.as_ref()),
+                &mut staging,
                 &mut vram_used,
                 vram_cap_bytes,
             )?),
@@ -3346,12 +3549,8 @@ pub fn upload_gpu_from_cpu_model(
             } => GpuFfnWeights::Dense {
                 inter_dim: *inter_dim,
                 ffn_norm: upload_f32_vec(ctx, stream, ffn_norm, &mut vram_used, vram_cap_bytes)?,
-                ffn_up: upload_raw_matrix_from_cpu(ctx, stream, ffn_up, &mut vram_used, vram_cap_bytes)?,
-                ffn_down: if sparse_wdown {
-                    upload_raw_matrix_col_major_from_cpu(ctx, stream, ffn_down, &mut vram_used, vram_cap_bytes)?
-                } else {
-                    upload_raw_matrix_from_cpu(ctx, stream, ffn_down, &mut vram_used, vram_cap_bytes)?
-                },
+                ffn_up: upload_raw_matrix_from_cpu(ctx, stream, ffn_up, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                ffn_down: upload_raw_matrix_from_cpu(ctx, stream, ffn_down, &mut staging, &mut vram_used, vram_cap_bytes)?,
             },
             CpuFfnWeights::LatentMoE(moe) => {
                 let moe_idx = register_moe(moe)?;
@@ -3362,7 +3561,7 @@ pub fn upload_gpu_from_cpu_model(
                     moe_idx,
                     ll.and_then(|x| x.ffn_latent_up.as_ref()),
                     ll.and_then(|x| x.ffn_down_shexp.as_ref()),
-                    sparse_wdown,
+                    &mut staging,
                     &mut vram_used,
                     vram_cap_bytes,
                 )?)
@@ -3387,13 +3586,13 @@ pub fn upload_gpu_from_cpu_model(
             let moe_idx = register_moe(&m.moe)?;
             Some(GpuMtpWeights {
                 layer_idx: m.layer_idx,
-                nextn_eh_proj: upload_raw_matrix_from_cpu(ctx, stream, &m.nextn_eh_proj, &mut vram_used, vram_cap_bytes)?,
+                nextn_eh_proj: upload_raw_matrix_from_cpu(ctx, stream, &m.nextn_eh_proj, &mut staging, &mut vram_used, vram_cap_bytes)?,
                 nextn_enorm: upload_f32_vec(ctx, stream, &m.nextn_enorm, &mut vram_used, vram_cap_bytes)?,
                 nextn_hnorm: upload_f32_vec(ctx, stream, &m.nextn_hnorm, &mut vram_used, vram_cap_bytes)?,
                 nextn_shared_head_norm: upload_f32_vec(ctx, stream, &m.nextn_shared_head_norm, &mut vram_used, vram_cap_bytes)?,
                 attn_norm: upload_f32_vec(ctx, stream, &m.attn_norm, &mut vram_used, vram_cap_bytes)?,
-                mixer: upload_mqa_from_cpu(ctx, stream, &m.mixer, None, &mut vram_used, vram_cap_bytes)?,
-                moe: upload_moe_from_cpu(ctx, stream, &m.moe, moe_idx, None, None, sparse_wdown, &mut vram_used, vram_cap_bytes)?,
+                mixer: upload_mqa_from_cpu(ctx, stream, &m.mixer, None, &mut staging, &mut vram_used, vram_cap_bytes)?,
+                moe: upload_moe_from_cpu(ctx, stream, &m.moe, moe_idx, None, None, &mut staging, &mut vram_used, vram_cap_bytes)?,
             })
         }
         None => None,
@@ -3497,19 +3696,19 @@ pub fn upload_gpu_from_cpu_model(
                     let su = stage_up.as_ref().ok_or_else(|| {
                         "upload_gpu_from_cpu_model missing stage_up for SoA16".to_string()
                     })?;
-                    su.upload_at_async(0, &raw_up, stream)?;
+                    staging.upload_bytes(su, 0, &raw_up, stream)?;
                     ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_base, fe, dl, stream)?;
                 } else {
-                    pool_bufs[pidx].upload_at_async(slot_off, &raw_up, stream)?;
+                    staging.upload_bytes(&pool_bufs[pidx], slot_off, &raw_up, stream)?;
                 }
                 if use_down_col {
                     if let Some(dn_col_slice) = arena_dn_col {
-                        pool_bufs[pidx].upload_at_async(slot_off + up_b, dn_col_slice, stream)?;
+                        staging.upload_bytes(&pool_bufs[pidx], slot_off + up_b, dn_col_slice, stream)?;
                     } else {
                         let sd = stage_dn.as_ref().ok_or_else(|| {
                             "upload_gpu_from_cpu_model missing stage_dn for ColMajor".to_string()
                         })?;
-                        sd.upload_at_async(0, &raw_dn, stream)?;
+                        staging.upload_bytes(sd, 0, &raw_dn, stream)?;
                         ptx.repack_mxfp4_col_major(
                             sd.as_device_ptr(),
                             dst_base + up_b as u64,
@@ -3522,7 +3721,7 @@ pub fn upload_gpu_from_cpu_model(
                     let sd = stage_dn.as_ref().ok_or_else(|| {
                         "upload_gpu_from_cpu_model missing stage_dn for SoA16".to_string()
                     })?;
-                    sd.upload_at_async(0, &raw_dn, stream)?;
+                    staging.upload_bytes(sd, 0, &raw_dn, stream)?;
                     ptx.repack_mxfp4_soa16(
                         sd.as_device_ptr(),
                         dst_base + up_b as u64,
@@ -3531,9 +3730,11 @@ pub fn upload_gpu_from_cpu_model(
                         stream,
                     )?;
                 } else {
-                    pool_bufs[pidx].upload_at_async(slot_off + up_b, &raw_dn, stream)?;
+                    staging.upload_bytes(&pool_bufs[pidx], slot_off + up_b, &raw_dn, stream)?;
                 }
-                stream.synchronize()?;
+                if !staging.is_pinned() {
+                    stream.synchronize()?;
+                }
             }
             if let Some(ar) = &mut arena {
                 ar.insert_expert_mxfp4(moe.layer_idx, eid, dl, fe, &raw_up, &raw_dn)?;
@@ -3553,7 +3754,7 @@ pub fn upload_gpu_from_cpu_model(
         copy_layer_experts(&m.moe, cur_moe)?;
     }
 
-    stream.synchronize()?;
+    staging.finish(stream)?;
 
     let n_layers = layers.len();
     let weights = GpuModelWeights {

@@ -10,8 +10,8 @@ use crate::state::{
 
 use super::dflash2_gpu::Dflash2GpuState;
 use super::{
-    CompactLogitsRow, CompactLogitsWire, MixerLayerDev, Qwen4LayerDev, Qwen4Runtime,
-    COMPACT_LOGITS_PARTS, COMPACT_LOGITS_TOP_K,
+    CompactLogitsRow, CompactLogitsWire, DraftHead1BitDev, MixerLayerDev, Qwen4LayerDev,
+    Qwen4Runtime, COMPACT_LOGITS_PARTS, COMPACT_LOGITS_TOP_K,
 };
 
 impl Qwen4Runtime {
@@ -148,22 +148,24 @@ impl Qwen4Runtime {
                     .map_or(0, |c| c.page_table.as_device_ptr());
             }
             self.slot_ptrs.qsa_page_table[qs].upload_async(&ptrs, stream)?;
-            for (s, slot) in self.slots.iter().enumerate() {
-                ptrs[s] = slot.qsa_idx_raw_dptr(qs);
+            if self.cfg.has_indexer() {
+                for (s, slot) in self.slots.iter().enumerate() {
+                    ptrs[s] = slot.qsa_idx_raw_dptr(qs);
+                }
+                self.slot_ptrs.qsa_idx_raw[qs].upload_async(&ptrs, stream)?;
+                for (s, slot) in self.slots.iter().enumerate() {
+                    ptrs[s] = slot.qsa_idx_pool.as_device_ptr(qs);
+                }
+                self.slot_ptrs.qsa_idx_pool[qs].upload_async(&ptrs, stream)?;
+                for s in 0..n_slots {
+                    ptrs[s] = self.spec_shadow_ref(s).map_or(0, |sh| {
+                        sh.qsa_replay_k_idx_raw
+                            .get(qs)
+                            .map_or(0, CudaBuffer::as_device_ptr)
+                    });
+                }
+                self.slot_ptrs.qsa_replay_k_idx[qs].upload_async(&ptrs, stream)?;
             }
-            self.slot_ptrs.qsa_idx_raw[qs].upload_async(&ptrs, stream)?;
-            for (s, slot) in self.slots.iter().enumerate() {
-                ptrs[s] = slot.qsa_idx_pool.as_device_ptr(qs);
-            }
-            self.slot_ptrs.qsa_idx_pool[qs].upload_async(&ptrs, stream)?;
-            for s in 0..n_slots {
-                ptrs[s] = self.spec_shadow_ref(s).map_or(0, |sh| {
-                    sh.qsa_replay_k_idx_raw
-                        .get(qs)
-                        .map_or(0, CudaBuffer::as_device_ptr)
-                });
-            }
-            self.slot_ptrs.qsa_replay_k_idx[qs].upload_async(&ptrs, stream)?;
         }
 
         for s in 0..n_slots {
@@ -353,14 +355,16 @@ impl Qwen4Runtime {
                     }
                 }
             }
-            for qs in 0..n_qsa {
-                // SAFETY: Both slots are mapped and sized identically for QSA idx ring.
-                unsafe {
-                    self.stream_compute.copy_dtod_raw_async(
-                        self.slots[dst_slot].qsa_idx_raw_dptr(qs),
-                        self.slots[src_slot].qsa_idx_raw_dptr(qs),
-                        qsa_idx_raw_bytes,
-                    )?;
+            if qsa_idx_raw_bytes > 0 {
+                for qs in 0..n_qsa {
+                    // SAFETY: Both slots are mapped and sized identically for QSA idx ring.
+                    unsafe {
+                        self.stream_compute.copy_dtod_raw_async(
+                            self.slots[dst_slot].qsa_idx_raw_dptr(qs),
+                            self.slots[src_slot].qsa_idx_raw_dptr(qs),
+                            qsa_idx_raw_bytes,
+                        )?;
+                    }
                 }
             }
         } else {
@@ -558,7 +562,11 @@ impl Qwen4Runtime {
         } else {
             0
         };
-        let n_qsa = self.cfg.n_qsa_trunk();
+        let n_qsa = if self.cfg.has_indexer() {
+            self.cfg.n_qsa_trunk()
+        } else {
+            0
+        };
         let mut gdn_descs = vec![GdnCommitLayerDesc::default(); n_gdn.max(1)];
         let mut ple_descs = vec![PleCommitLayerDesc::default(); n_ple.max(1)];
         let mut qsa_descs = vec![QsaCommitLayerDesc::default(); n_qsa.max(1)];
@@ -593,11 +601,13 @@ impl Qwen4Runtime {
                         };
                     }
                     MixerLayerDev::Qsa(qsa) => {
-                        let qs = qsa.qsa_slot;
-                        qsa_descs[qs] = QsaCommitLayerDesc {
-                            k_idx_raw_ptr: sh.qsa_replay_k_idx_raw[qs].as_device_ptr(),
-                            k_raw_ring_ptr: slot.qsa_idx_raw_dptr(qs),
-                        };
+                        if n_qsa > 0 {
+                            let qs = qsa.qsa_slot;
+                            qsa_descs[qs] = QsaCommitLayerDesc {
+                                k_idx_raw_ptr: sh.qsa_replay_k_idx_raw[qs].as_device_ptr(),
+                                k_raw_ring_ptr: slot.qsa_idx_raw_dptr(qs),
+                            };
+                        }
                     }
                 }
             }
@@ -711,7 +721,11 @@ impl Qwen4Runtime {
         } else {
             0
         };
-        let n_qsa = self.cfg.n_qsa_trunk();
+        let n_qsa = if self.cfg.has_indexer() {
+            self.cfg.n_qsa_trunk()
+        } else {
+            0
+        };
         let hc_dim = self.cfg.hc_dim();
         let conv_ch = self.cfg.gdn_conv_ch();
         let h_k = self.cfg.ssm_group_count;
@@ -945,10 +959,12 @@ impl Qwen4Runtime {
     pub fn vram_bytes(&self) -> usize {
         let dense: usize = self.grids.bytes()
             + self.token_embd.bytes()
-            + self.output_hc_norm.bytes()
-            + self.output_hc_down.bytes()
-            + self.output_hc_up.bytes()
+            + self.output_norm.bytes()
             + self.output_weight.bytes()
+            + self
+                .draft_head_1bit
+                .as_ref()
+                .map_or(0, DraftHead1BitDev::vram_bytes)
             + self.layers.iter().map(Qwen4LayerDev::bytes).sum::<usize>()
             + self.mtp_head.as_ref().map_or(0, Qwen4MtpHeadDev::vram_bytes)
             + self.mtp_block.as_ref().map_or(0, Qwen4LayerDev::bytes);

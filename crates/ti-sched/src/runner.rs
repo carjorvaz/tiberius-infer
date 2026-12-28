@@ -47,6 +47,7 @@ pub trait ModelRunner {
     fn set_batch_proj_scales(&mut self, _row_proj_scales: &[f32]) {}
     fn set_batch_engram_alphas(&mut self, _row_engram_alphas: &[f32]) {}
     fn set_batch_steer_strengths(&mut self, _row_steer_strengths: &[f32]) {}
+    fn set_batch_cassette_betas(&mut self, _row_cassette_betas: &[f32]) {}
     fn reserve_positions(
         &mut self,
         seq: &mut SeqKvState,
@@ -251,6 +252,7 @@ pub struct RequestAdapter {
     pub proj_scale: f32,
     pub engram_alpha: f32,
     pub steer_strength: f32,
+    pub cassette_beta: f32,
     pub adapter_key: u64,
 }
 
@@ -261,6 +263,7 @@ impl Default for RequestAdapter {
             proj_scale: 0.0,
             engram_alpha: 0.0,
             steer_strength: 0.0,
+            cassette_beta: 0.0,
             adapter_key: 0,
         }
     }
@@ -285,6 +288,25 @@ impl RequestAdapter {
         steer_strength: f32,
         adapter_key: u64,
     ) -> Self {
+        Self::with_cassette(
+            lora_scale,
+            proj_scale,
+            engram_alpha,
+            steer_strength,
+            0.0,
+            adapter_key,
+        )
+    }
+
+    #[inline]
+    pub fn with_cassette(
+        lora_scale: f32,
+        proj_scale: f32,
+        engram_alpha: f32,
+        steer_strength: f32,
+        cassette_beta: f32,
+        adapter_key: u64,
+    ) -> Self {
         let ls = if lora_scale.is_finite() && lora_scale != 0.0 {
             lora_scale
         } else {
@@ -305,7 +327,12 @@ impl RequestAdapter {
         } else {
             0.0
         };
-        if ls == 0.0 && ps == 0.0 && ea == 0.0 && ss == 0.0 {
+        let cb = if cassette_beta.is_finite() && cassette_beta != 0.0 {
+            cassette_beta
+        } else {
+            0.0
+        };
+        if ls == 0.0 && ps == 0.0 && ea == 0.0 && ss == 0.0 && cb == 0.0 {
             Self::default()
         } else {
             Self {
@@ -313,18 +340,32 @@ impl RequestAdapter {
                 proj_scale: ps,
                 engram_alpha: ea,
                 steer_strength: ss,
+                cassette_beta: cb,
                 adapter_key,
             }
         }
     }
 
     #[inline]
-    pub fn normalized(self) -> Self {
-        Self::with_all(
+    pub fn with_cassette_beta(self, cassette_beta: f32, adapter_key: u64) -> Self {
+        Self::with_cassette(
             self.lora_scale,
             self.proj_scale,
             self.engram_alpha,
             self.steer_strength,
+            cassette_beta,
+            adapter_key,
+        )
+    }
+
+    #[inline]
+    pub fn normalized(self) -> Self {
+        Self::with_cassette(
+            self.lora_scale,
+            self.proj_scale,
+            self.engram_alpha,
+            self.steer_strength,
+            self.cassette_beta,
             self.adapter_key,
         )
     }
@@ -335,6 +376,7 @@ impl RequestAdapter {
             || self.is_proj_active()
             || self.is_engram_active()
             || self.is_steer_active()
+            || self.is_cassette_active()
     }
 
     #[inline]
@@ -355,6 +397,11 @@ impl RequestAdapter {
     #[inline]
     pub fn is_steer_active(&self) -> bool {
         self.steer_strength.is_finite() && self.steer_strength != 0.0
+    }
+
+    #[inline]
+    pub fn is_cassette_active(&self) -> bool {
+        self.cassette_beta.is_finite() && self.cassette_beta != 0.0
     }
 }
 
@@ -382,6 +429,7 @@ pub struct MockModelRunner {
     pub last_batch_proj_scales: Vec<f32>,
     pub last_batch_engram_alphas: Vec<f32>,
     pub last_batch_steer_strengths: Vec<f32>,
+    pub last_batch_cassette_betas: Vec<f32>,
 }
 
 impl MockModelRunner {
@@ -399,6 +447,7 @@ impl MockModelRunner {
             last_batch_proj_scales: Vec::new(),
             last_batch_engram_alphas: Vec::new(),
             last_batch_steer_strengths: Vec::new(),
+            last_batch_cassette_betas: Vec::new(),
         }
     }
 }
@@ -456,6 +505,12 @@ impl ModelRunner for MockModelRunner {
         self.last_batch_steer_strengths.clear();
         self.last_batch_steer_strengths
             .extend_from_slice(row_steer_strengths);
+    }
+
+    fn set_batch_cassette_betas(&mut self, row_cassette_betas: &[f32]) {
+        self.last_batch_cassette_betas.clear();
+        self.last_batch_cassette_betas
+            .extend_from_slice(row_cassette_betas);
     }
 
     fn reserve_positions(

@@ -884,6 +884,7 @@ fn verify_arch_kernels_extra(
             let mut sn = d_sn.as_device_ptr();
             let mut yf = d_gn.as_device_ptr();
             let mut yq = d_gnq.as_device_ptr();
+            let mut gsilu = 0i32;
             let mut p3 = [
                 &mut oi as *mut u64 as *mut c_void,
                 &mut zi as *mut u64 as *mut c_void,
@@ -893,6 +894,7 @@ fn verify_arch_kernels_extra(
                 &mut mi as *mut i32 as *mut c_void,
                 &mut hvi as *mut i32 as *mut c_void,
                 &mut ep as *mut f32 as *mut c_void,
+                &mut gsilu as *mut i32 as *mut c_void,
             ];
             // SAFETY: Argument types match k_gdn_{conv1d_silu,l2norm_qk_and_gates,gated_rmsnorm_q8_1} ABIs.
             unsafe {
@@ -2184,6 +2186,220 @@ fn verify_arch_kernels_extra(
     }
 
     super::wave12_13a::verify_wave12_sm75_kernels(ctx, k, stream)?;
+
+    {
+        let m = 2usize;
+        let h_v = 4usize;
+        let eps = 1e-6f32;
+        let mut o_host = vec![0.0f32; m * h_v * 128];
+        let mut z_host = vec![0.0f32; m * h_v * 128];
+        let mut sn_host = vec![0.0f32; 128];
+        for (i, v) in o_host.iter_mut().enumerate() {
+            *v = ((i as f32 * 0.173).sin()) * 0.8;
+        }
+        for (i, v) in z_host.iter_mut().enumerate() {
+            *v = ((i as f32 * 0.231).cos()) * 1.5;
+        }
+        for (i, v) in sn_host.iter_mut().enumerate() {
+            *v = 0.75 + 0.01 * (i as f32);
+        }
+        let d_o = ctx.alloc_bytes(o_host.len() * 4)?;
+        let d_z = ctx.alloc_bytes(z_host.len() * 4)?;
+        let d_sn = ctx.alloc_bytes(sn_host.len() * 4)?;
+        let d_yf = ctx.alloc_bytes(o_host.len() * 4)?;
+        d_o.upload_async(&o_host, stream)?;
+        d_z.upload_async(&z_host, stream)?;
+        d_sn.upload_async(&sn_host, stream)?;
+        {
+            let mut oi = d_o.as_device_ptr();
+            let mut zi = d_z.as_device_ptr();
+            let mut sn = d_sn.as_device_ptr();
+            let mut yf = d_yf.as_device_ptr();
+            let mut yq = 0u64;
+            let mut mi = m as i32;
+            let mut hvi = h_v as i32;
+            let mut ep = eps;
+            let mut gsilu = 1i32;
+            let mut p = [
+                &mut oi as *mut u64 as *mut c_void,
+                &mut zi as *mut u64 as *mut c_void,
+                &mut sn as *mut u64 as *mut c_void,
+                &mut yf as *mut u64 as *mut c_void,
+                &mut yq as *mut u64 as *mut c_void,
+                &mut mi as *mut i32 as *mut c_void,
+                &mut hvi as *mut i32 as *mut c_void,
+                &mut ep as *mut f32 as *mut c_void,
+                &mut gsilu as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_gdn_gated_rmsnorm_q8_1(..., gate_silu=1) ABI.
+            unsafe {
+                k.gdn_gated_rmsnorm_q8_1.launch(
+                    ((m * h_v) as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut p,
+                )?;
+            }
+        }
+        let mut gpu_y = vec![0.0f32; o_host.len()];
+        d_yf.download_async(&mut gpu_y, stream)?;
+        stream.synchronize()?;
+        let mut ref_head = [0.0f32; 128];
+        for r in 0..(m * h_v) {
+            let off = r * 128;
+            ti_qwen4::cpu_ref::gdn_gated_rmsnorm_step(
+                &o_host[off..off + 128],
+                &z_host[off..off + 128],
+                &sn_host,
+                eps,
+                true,
+                &mut ref_head,
+            );
+            for c in 0..128 {
+                let diff = (gpu_y[off + c] - ref_head[c]).abs();
+                if diff > 1e-4 * ref_head[c].abs().max(1.0) {
+                    return Err(format!(
+                        "waveA13A gdn gate_silu=1 parity failed r={r} c={c} gpu={} ref={}",
+                        gpu_y[off + c],
+                        ref_head[c]
+                    ));
+                }
+            }
+        }
+
+        let v = 512usize;
+        let d = 128usize;
+        let m_scr = 2usize;
+        let k_sel = 8usize;
+        let mut w_f32 = vec![0.0f32; v * d];
+        for r in 0..v {
+            let sign_bias = if r % 19 == 0 { 1.2f32 } else { 0.15f32 };
+            for c in 0..d {
+                let s = if ((r * 31 + c * 17) & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                w_f32[r * d + c] = sign_bias * s + 0.02 * (((r + c) % 7) as f32 - 3.0);
+            }
+        }
+        let mut x_scr = vec![0.0f32; m_scr * d];
+        for r in 0..m_scr {
+            for c in 0..d {
+                let s = if (((r * 19) * 31 + c * 17) & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                x_scr[r * d + c] = s * (0.5 + 0.01 * (c as f32));
+            }
+        }
+        let meta = ti_qwen4::draft_head_1bit::DraftHead1BitMeta::from_f32_rows(&w_f32, v, d)?;
+        let dev = ti_qwen4::runtime::DraftHead1BitDev::upload(ctx, &meta, stream)?;
+        let d_xs = ctx.alloc_bytes(x_scr.len() * 4)?;
+        d_xs.upload_async(&x_scr, stream)?;
+        {
+            let mut xp = d_xs.as_device_ptr();
+            let mut xs = dev.x_sum.as_device_ptr();
+            let mut xn = dev.x_norm.as_device_ptr();
+            let mut mi = m_scr as i32;
+            let mut di = d as i32;
+            let mut p1 = [
+                &mut xp as *mut u64 as *mut c_void,
+                &mut xs as *mut u64 as *mut c_void,
+                &mut xn as *mut u64 as *mut c_void,
+                &mut mi as *mut i32 as *mut c_void,
+                &mut di as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_dflash2_1bit_row_stats ABI.
+            unsafe {
+                k.dflash2_1bit_row_stats.launch(
+                    (m_scr as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut p1,
+                )?;
+            }
+            let mut sb = dev.sign_bits.as_device_ptr();
+            let mut mu = dev.row_mu.as_device_ptr();
+            let mut sc = dev.row_scale.as_device_ptr();
+            let mut ew = dev.row_err_w.as_device_ptr();
+            let mut lb = dev.row_lb.as_device_ptr();
+            let mut ub = dev.row_ub.as_device_ptr();
+            let mut bm = dev.blk_max_ub.as_device_ptr();
+            let mut vi = v as i32;
+            let mut p2 = [
+                &mut sb as *mut u64 as *mut c_void,
+                &mut mu as *mut u64 as *mut c_void,
+                &mut sc as *mut u64 as *mut c_void,
+                &mut ew as *mut u64 as *mut c_void,
+                &mut xp as *mut u64 as *mut c_void,
+                &mut xs as *mut u64 as *mut c_void,
+                &mut xn as *mut u64 as *mut c_void,
+                &mut lb as *mut u64 as *mut c_void,
+                &mut ub as *mut u64 as *mut c_void,
+                &mut bm as *mut u64 as *mut c_void,
+                &mut mi as *mut i32 as *mut c_void,
+                &mut vi as *mut i32 as *mut c_void,
+                &mut di as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_dflash2_1bit_screen_blocks ABI.
+            unsafe {
+                k.dflash2_1bit_screen_blocks.launch(
+                    (dev.n_blocks as u32, m_scr as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut p2,
+                )?;
+            }
+            let mut cid = dev.cand_ids.as_device_ptr();
+            let mut ccnt = dev.cand_count_mapped.as_device_ptr();
+            let mut nbi = dev.n_blocks as i32;
+            let mut ksi = k_sel as i32;
+            let mut capi = dev.cand_cap as i32;
+            let mut p3 = [
+                &mut lb as *mut u64 as *mut c_void,
+                &mut ub as *mut u64 as *mut c_void,
+                &mut bm as *mut u64 as *mut c_void,
+                &mut cid as *mut u64 as *mut c_void,
+                &mut ccnt as *mut u64 as *mut c_void,
+                &mut mi as *mut i32 as *mut c_void,
+                &mut vi as *mut i32 as *mut c_void,
+                &mut nbi as *mut i32 as *mut c_void,
+                &mut ksi as *mut i32 as *mut c_void,
+                &mut capi as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_dflash2_1bit_collect_cands ABI.
+            unsafe {
+                k.dflash2_1bit_collect_cands
+                    .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut p3)?;
+            }
+        }
+        stream.synchronize()?;
+        // SAFETY: stream synchronized after k_dflash2_1bit_collect_cands wrote cand_count_mapped[0].
+        let cnt = unsafe { core::ptr::read_volatile(dev.cand_count_mapped.as_ptr() as *const i32) };
+        if cnt <= 0 || (cnt as usize) > dev.cand_cap {
+            return Err(format!("waveA13A 1bit draft head invalid cand_count={cnt}"));
+        }
+        let mut cands = vec![0i32; cnt as usize];
+        dev.cand_ids.download_at_async(0, &mut cands, stream)?;
+        stream.synchronize()?;
+        for r in 0..m_scr {
+            let mut exact: Vec<(usize, f32)> = (0..v)
+                .map(|row| {
+                    let mut acc = 0.0f64;
+                    for c in 0..d {
+                        acc += (w_f32[row * d + c] as f64) * (x_scr[r * d + c] as f64);
+                    }
+                    (row, acc as f32)
+                })
+                .collect();
+            exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for &(top_row, _) in exact.iter().take(k_sel) {
+                if !cands.contains(&(top_row as i32)) {
+                    return Err(format!(
+                        "waveA13A 1bit draft head missed exact top-{k_sel} row={top_row} for m={r}"
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 

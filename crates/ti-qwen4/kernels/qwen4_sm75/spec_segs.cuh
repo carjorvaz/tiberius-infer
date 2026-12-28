@@ -1347,7 +1347,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_decode_q8_gqa_splitk_batched(
     const uint8_t* kv_q8_base = reinterpret_cast<const uint8_t*>(__ldg(slot_vram_kv_ptrs + slot_id));
     const uint8_t* host_kv_base = reinterpret_cast<const uint8_t*>(__ldg(slot_host_kv_ptrs + slot_id));
     const int* page_table = reinterpret_cast<const int*>(__ldg(slot_page_table_ptrs + slot_id));
-    const int* row_cells = cell_ids + (size_t)t * 2051;
+    const int* row_cells = (cell_ids != nullptr) ? (cell_ids + (size_t)t * 2051) : nullptr;
 
     const int G = H_q / H_kv;
     const int hq0 = hkv * G;
@@ -1355,7 +1355,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_decode_q8_gqa_splitk_batched(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const bool use_sparse = (q_pos + 1 > 2051);
+    const bool use_sparse = (cell_ids != nullptr) && (q_pos + 1 > 2051);
     const int n_cells = use_sparse ? n_cells_in : (q_pos + 1);
     const float* Q_t = Q + (size_t)t * (size_t)H_q * 256;
 
@@ -1553,7 +1553,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_decode_q8_gqa_splitk_profile(
     const uint8_t* kv_q8_base = reinterpret_cast<const uint8_t*>(__ldg(slot_vram_kv_ptrs + slot_id));
     const uint8_t* host_kv_base = reinterpret_cast<const uint8_t*>(__ldg(slot_host_kv_ptrs + slot_id));
     const int* page_table = reinterpret_cast<const int*>(__ldg(slot_page_table_ptrs + slot_id));
-    const int* row_cells = cell_ids + (size_t)t * 2051;
+    const int* row_cells = (cell_ids != nullptr) ? (cell_ids + (size_t)t * 2051) : nullptr;
 
     const int G = H_q / H_kv;
     const int hq0 = hkv * G;
@@ -1561,7 +1561,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_decode_q8_gqa_splitk_profile(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const bool use_sparse = (q_pos + 1 > 2051);
+    const bool use_sparse = (cell_ids != nullptr) && (q_pos + 1 > 2051);
     const int n_cells = use_sparse ? n_cells_in : (q_pos + 1);
     const float* Q_t = Q + (size_t)t * (size_t)H_q * 256;
 

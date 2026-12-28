@@ -730,7 +730,7 @@ __global__ void k_gather_attn_kv_f16(
     const int32_t* __restrict__ pos,
     __half* __restrict__ kv_dst,
     int B, int head_dim, int swa_window, int raw_ring_size,
-    int comp_stride, int k_sel, int stride_k
+    int comp_stride, int k_sel, int stride_k, int raw_valid_start
 ) {
     const int j = blockIdx.x;
     const int b = blockIdx.y;
@@ -738,8 +738,8 @@ __global__ void k_gather_attn_kv_f16(
     if (b >= B || j >= stride_k) return;
 
     const int cur_pos = pos[b];
-    const int raw_start = max(0, cur_pos - swa_window + 1);
-    const int n_raw = cur_pos - raw_start + 1;
+    const int raw_start = min(cur_pos + 1, max(raw_valid_start, max(0, cur_pos - swa_window + 1)));
+    const int n_raw = max(0, cur_pos - raw_start + 1);
 
     const __half* src = nullptr;
     if (j < n_raw) {
@@ -778,7 +778,7 @@ __global__ void k_attn_softmax_sinks_f16(
     const int32_t* __restrict__ n_visible,
     const int32_t* __restrict__ pos,
     __half* __restrict__ probs_f16,
-    int B, int n_head, int swa_window, int k_sel, int stride_k, int has_comp
+    int B, int n_head, int swa_window, int k_sel, int stride_k, int has_comp, int raw_valid_start
 ) {
     __shared__ float s_tmp[4];
     __shared__ float s_mmax;
@@ -789,8 +789,8 @@ __global__ void k_attn_softmax_sinks_f16(
     if (h >= n_head || b >= B) return;
 
     const int cur_pos = pos[b];
-    const int raw_start = max(0, cur_pos - swa_window + 1);
-    const int n_raw = cur_pos - raw_start + 1;
+    const int raw_start = min(cur_pos + 1, max(raw_valid_start, max(0, cur_pos - swa_window + 1)));
+    const int n_raw = max(0, cur_pos - raw_start + 1);
     const int lim = (has_comp && topk_ids != nullptr && n_visible != nullptr) ? min(n_visible[b], k_sel) : 0;
     const int n_tot = n_raw + lim;
     const int32_t* row_ids = (lim > 0) ? (topk_ids + (size_t)b * k_sel) : nullptr;
@@ -879,7 +879,7 @@ __global__ void k_attn_softmax_sinks_swa_f16(
     const float* __restrict__ attn_sinks,
     const int32_t* __restrict__ pos,
     __half* __restrict__ probs_f16,
-    int B, int n_head, int swa_window, int span_start, int span_len, int stride_k
+    int B, int n_head, int swa_window, int span_start, int span_len, int stride_k, int raw_valid_start
 ) {
     __shared__ float s_tmp[4];
     __shared__ float s_mmax;
@@ -890,7 +890,7 @@ __global__ void k_attn_softmax_sinks_swa_f16(
     if (h >= n_head || b >= B) return;
 
     const int cur_pos = pos[b];
-    const int raw_start = max(0, cur_pos - swa_window + 1);
+    const int raw_start = min(cur_pos + 1, max(raw_valid_start, max(0, cur_pos - swa_window + 1)));
     const int j_lo = max(0, raw_start - span_start);
     const int j_hi = min(span_len - 1, cur_pos - span_start);
 
@@ -949,7 +949,7 @@ __global__ void k_dsv41_attn_f16(
     const float* __restrict__ attn_sinks,
     float* __restrict__ out,
     int nt, int n_head, int head_dim, int swa_window, int raw_ring_size,
-    int comp_stride, int k_sel, float kq_scale
+    int comp_stride, int k_sel, float kq_scale, int raw_valid_start
 ) {
     __shared__ float s_m[8];
     __shared__ float s_l[8];
@@ -980,7 +980,7 @@ __global__ void k_dsv41_attn_f16(
     float l = (warp == 0) ? 1.0f : 0.0f;
 
     const int cur_pos = pos[t];
-    const int raw_start = max(0, cur_pos - swa_window + 1);
+    const int raw_start = min(cur_pos + 1, max(raw_valid_start, max(0, cur_pos - swa_window + 1)));
 
     for (int p = raw_start + warp; p <= cur_pos; p += n_warps) {
         const __half2* k2 = reinterpret_cast<const __half2*>(raw_ring + (size_t)(p % raw_ring_size) * head_dim);
@@ -1321,7 +1321,7 @@ __global__ void __launch_bounds__(256, 4) k_dsv41_attn_mqa_f16(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     int nt, int n_head, int head_dim, int swa_window, int raw_ring_size,
-    int comp_stride, int k_sel, float kq_scale, int split_kv
+    int comp_stride, int k_sel, float kq_scale, int split_kv, int raw_valid_start
 ) {
     __shared__ __half s_kv[8][512];
     __shared__ uint8_t s_valid[8];
@@ -1334,8 +1334,8 @@ __global__ void __launch_bounds__(256, 4) k_dsv41_attn_mqa_f16(
     if (t >= nt) return;
 
     const int cur_pos = pos[t];
-    const int raw_start = max(0, cur_pos - swa_window + 1);
-    const int n_raw = cur_pos - raw_start + 1;
+    const int raw_start = min(cur_pos + 1, max(raw_valid_start, max(0, cur_pos - swa_window + 1)));
+    const int n_raw = max(0, cur_pos - raw_start + 1);
     const int n_comp = (comp_cache != nullptr && topk_ids != nullptr && n_visible != nullptr)
         ? min(n_visible[t], k_sel)
         : 0;

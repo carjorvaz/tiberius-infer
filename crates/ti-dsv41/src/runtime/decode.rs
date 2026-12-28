@@ -6,6 +6,10 @@ use ti_format::gguf::GgmlType;
 use ti_moe::dax_throttle::{DaxCachePriorDecision, DaxStepDecision, DaxThrottleMode};
 use ti_moe::thermal::OptaneThermalPoller;
 
+use crate::config::{
+    plan_dsv41_yoco_prefill, plan_short_followup_chunks, DSV41_SHORT_FOLLOWUP_MAX_M,
+    DSV41_YOCO_SPLIT_LAYER,
+};
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
 use crate::engram::{
     engram_hash_histories, engram_hash_sequence, gather_engram_rows_f32_typed,
@@ -35,6 +39,7 @@ use super::{
 #[derive(Clone, Copy, Debug)]
 pub enum Dsv41HeadReadout<'a> {
     Full,
+    GreedyArgmax4B,
     CompactGreedy { want_prob_t1: bool },
     CompactTopK64 { inv_temps: &'a [f32] },
     CompactHist1024 {
@@ -2638,6 +2643,7 @@ impl Dsv41Runtime {
         let mut ks_i = k_sel_layer as i32;
         let mut kqs = kq_scale;
         let mut sp_i = split_kv as i32;
+        let mut rvs_i = self.effective_raw_valid_start(il, kv_slot_idx);
 
         let (mqa_fn, mqa_gx) = if use_r2_attn {
             (&self.kernels.dsv41_attn_mqa_tc_f16, div_ceil(nh, 16))
@@ -2672,6 +2678,7 @@ impl Dsv41Runtime {
                     &mut ks_i as *mut _ as *mut c_void,
                     &mut kqs as *mut _ as *mut c_void,
                     &mut sp_i as *mut _ as *mut c_void,
+                    &mut rvs_i as *mut _ as *mut c_void,
                 ],
             )?;
         }
@@ -3870,6 +3877,19 @@ impl Dsv41Runtime {
         } else {
             1.0
         };
+        if self.cassette_active {
+            if let Some(ref cb_buf) = lyr.cassette_bias {
+                let rb_p = self.cassette_betas_ptr(sub0 + run_off);
+                self.compact_shortlist_ptx.add_cassette_bias_f32(
+                    l_p,
+                    cb_buf.as_device_ptr(),
+                    rb_p,
+                    run_len,
+                    self.cfg.n_expert,
+                    &self.stream,
+                )?;
+            }
+        }
         // SAFETY: moe_logits, exp_probs_b, router_steer, mailbox, and topk output buffers match moe_route kernel ABIs.
         unsafe {
             if allow_ddio {
@@ -5044,6 +5064,56 @@ impl Dsv41Runtime {
                     unsafe { pin_slice::<f32>(&self.pin_logits, n_logit_rows * out_vocab) };
                 Ok((Dsv41HeadOutput::Full(log_sl.to_vec()), n_logit_rows * out_vocab * 4))
             }
+            Dsv41HeadReadout::GreedyArgmax4B => {
+                self.compact_shortlist_ptx.argmax_id_4b(
+                    self.dev_logits.as_device_ptr(),
+                    self.dev_compact_scratch.as_device_ptr(),
+                    self.compact_argmax_layout,
+                    self.dev_compact_out.as_device_ptr(),
+                    n_logit_rows,
+                    out_vocab,
+                    &self.stream,
+                )?;
+                {
+                    // SAFETY: pin_compact_out holds >= DSV41_MAX_SPEC_M * 4 bytes for packed i32 token IDs.
+                    let dst = unsafe {
+                        pin_mut_slice::<i32>(&mut self.pin_compact_out, n_logit_rows)
+                    };
+                    self.dev_compact_out.download_at_async(0, dst, &self.stream)?;
+                }
+                if do_head_prof {
+                    if let Some(ref gb) = self.gpu_breakdown {
+                        gb.ev_head_end.record(&self.stream)?;
+                    }
+                }
+                if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
+                    self.record_and_promote_vcache(
+                        prev_il,
+                        &eids_buf[..eids_len],
+                        true,
+                        0.999,
+                        self.runtime_cfg.vcache_hysteresis,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                // SAFETY: stream.synchronize() completed DMA of packed i32 IDs into pin_compact_out.
+                let ids = unsafe { pin_slice::<i32>(&self.pin_compact_out, n_logit_rows) };
+                let mut rows = Vec::with_capacity(n_logit_rows);
+                for &raw_id in ids {
+                    let tid = if raw_id >= 0 && (raw_id as usize) < out_vocab {
+                        raw_id as usize
+                    } else {
+                        0
+                    };
+                    rows.push(Dsv41CompactRow {
+                        pairs: vec![(tid, 0.0)],
+                        sum_exp_all: 1.0,
+                        entropy_nats: 0.0,
+                    });
+                }
+                self.greedy_argmax_4b_steps = self.greedy_argmax_4b_steps.saturating_add(1);
+                Ok((Dsv41HeadOutput::Compact(rows), n_logit_rows * 4))
+            }
             Dsv41HeadReadout::CompactGreedy { want_prob_t1 } => {
                 let scalar_inv_t = if want_prob_t1 { 1.0f32 } else { 0.0f32 };
                 self.compact_shortlist_ptx.argmax_prob(
@@ -5414,6 +5484,154 @@ impl Dsv41Runtime {
         }
     }
 
+    pub fn forward_chunk_greedy_argmax_4b_for_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        history: &[i32],
+        start_pos: usize,
+    ) -> Result<i32, String> {
+        let rows = self.forward_chunk_compact_for_slot(
+            slot,
+            tokens,
+            history,
+            start_pos,
+            Dsv41HeadReadout::GreedyArgmax4B,
+        )?;
+        let first = rows
+            .first()
+            .and_then(|r| r.pairs.first())
+            .ok_or_else(|| "forward_chunk_greedy_argmax_4b_for_slot: empty output".to_string())?;
+        Ok(first.0 as i32)
+    }
+
+    fn shift_dev_rows_left_non_overlapping(
+        buf: &ti_cuda::CudaBuffer,
+        drop_rows: usize,
+        keep_rows: usize,
+        row_bytes: usize,
+        stream: &ti_cuda::CudaStream,
+    ) -> Result<(), String> {
+        if drop_rows == 0 || keep_rows == 0 || row_bytes == 0 {
+            return Ok(());
+        }
+        let base = buf.as_device_ptr();
+        let mut done = 0usize;
+        while done < keep_rows {
+            let step = (keep_rows - done).min(drop_rows);
+            let dst_off = done.saturating_mul(row_bytes);
+            let src_ptr = base.wrapping_add((done + drop_rows).saturating_mul(row_bytes) as u64);
+            buf.copy_from_dev_async(dst_off, src_ptr, step.saturating_mul(row_bytes), stream)?;
+            done += step;
+        }
+        Ok(())
+    }
+
+    fn compact_prefill_device_rows(
+        &mut self,
+        drop_rows: usize,
+        keep_rows: usize,
+        new_start_pos: usize,
+        shift_idx: bool,
+    ) -> Result<(), String> {
+        if drop_rows == 0 || keep_rows == 0 {
+            return Ok(());
+        }
+        let d = self.cfg.n_embd;
+        let hc = self.cfg.hc_mult;
+        Self::shift_dev_rows_left_non_overlapping(
+            &self.inp_buf,
+            drop_rows,
+            keep_rows,
+            hc * d * 4,
+            &self.stream,
+        )?;
+        Self::shift_dev_rows_left_non_overlapping(
+            &self.pre_prev,
+            drop_rows,
+            keep_rows,
+            hc * 4,
+            &self.stream,
+        )?;
+        if shift_idx {
+            if self.cfg.indexer_top_k > 0 {
+                Self::shift_dev_rows_left_non_overlapping(
+                    &self.topk_idx,
+                    drop_rows,
+                    keep_rows,
+                    self.cfg.indexer_top_k * 4,
+                    &self.stream,
+                )?;
+            }
+            if self.cfg.cand_topk_blocks > 0 {
+                Self::shift_dev_rows_left_non_overlapping(
+                    &self.cand_blocks,
+                    drop_rows,
+                    keep_rows,
+                    self.cfg.cand_topk_blocks * 4,
+                    &self.stream,
+                )?;
+            }
+        }
+        if self.lora_active {
+            Self::shift_dev_rows_left_non_overlapping(
+                &self.d_lora_scales,
+                drop_rows,
+                keep_rows,
+                4,
+                &self.stream,
+            )?;
+        }
+        if self.ortho_proj_active {
+            Self::shift_dev_rows_left_non_overlapping(
+                &self.d_proj_scales,
+                drop_rows,
+                keep_rows,
+                4,
+                &self.stream,
+            )?;
+        }
+        if self.router_steer_active {
+            Self::shift_dev_rows_left_non_overlapping(
+                &self.d_steer_scales,
+                drop_rows,
+                keep_rows,
+                4,
+                &self.stream,
+            )?;
+        }
+        if self.cassette_active {
+            if let Some(ref d_betas) = self.d_cassette_betas {
+                Self::shift_dev_rows_left_non_overlapping(
+                    d_betas,
+                    drop_rows,
+                    keep_rows,
+                    4,
+                    &self.stream,
+                )?;
+            }
+        }
+        self.stream.synchronize()?;
+        {
+            // SAFETY: stream synced before updating pin_pos/pin_n_vis_*; keep_rows <= max_chunk.
+            let pos_sl = unsafe { pin_mut_slice::<i32>(&mut self.pin_pos, keep_rows) };
+            // SAFETY: pin_n_vis_r2 holds max_chunk i32 elements and keep_rows <= max_chunk.
+            let r2_sl = unsafe { pin_mut_slice::<i32>(&mut self.pin_n_vis_r2, keep_rows) };
+            // SAFETY: pin_n_vis_r1 holds max_chunk i32 elements and keep_rows <= max_chunk.
+            let r1_sl = unsafe { pin_mut_slice::<i32>(&mut self.pin_n_vis_r1, keep_rows) };
+            for i in 0..keep_rows {
+                let p = (new_start_pos + i) as i32;
+                pos_sl[i] = p;
+                r2_sl[i] = (p + 1) / 2;
+                r1_sl[i] = p + 1;
+            }
+            self.dev_pos.upload_at_async(0, pos_sl, &self.stream)?;
+            self.dev_n_vis_r2.upload_at_async(0, r2_sl, &self.stream)?;
+            self.dev_n_vis_r1.upload_at_async(0, r1_sl, &self.stream)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_chunk_impl_slot_readout(
         &mut self,
@@ -5426,6 +5644,70 @@ impl Dsv41Runtime {
         spec_mode: bool,
         readout: Dsv41HeadReadout<'_>,
     ) -> Result<Option<Dsv41HeadOutput>, String> {
+        if tokens.len() > DSV41_SHORT_FOLLOWUP_MAX_M
+            && self.extract_last_tok_residuals.is_none()
+        {
+            if let Some(chunks) = plan_short_followup_chunks(
+                self.runtime_cfg.short_followup_policy(),
+                start_pos,
+                tokens.len(),
+                self.use_cuda_graphs,
+                self.opt_mt,
+                all_logits,
+                spec_mode,
+                false,
+            ) {
+                let all_lora = if self.pending_row_lora_scales.len() == tokens.len() {
+                    core::mem::take(&mut self.pending_row_lora_scales)
+                } else {
+                    Vec::new()
+                };
+                let all_proj = if self.pending_row_proj_scales.len() == tokens.len() {
+                    core::mem::take(&mut self.pending_row_proj_scales)
+                } else {
+                    Vec::new()
+                };
+                let all_steer = if self.pending_row_steer_scales.len() == tokens.len() {
+                    core::mem::take(&mut self.pending_row_steer_scales)
+                } else {
+                    Vec::new()
+                };
+                let all_cassette = if self.pending_row_cassette_betas.len() == tokens.len() {
+                    core::mem::take(&mut self.pending_row_cassette_betas)
+                } else {
+                    Vec::new()
+                };
+                let mut out = None;
+                for (ci, &(off, take)) in chunks.iter().enumerate() {
+                    let is_last = ci + 1 == chunks.len();
+                    if all_lora.len() == tokens.len() {
+                        self.set_batch_lora_scales(&all_lora[off..off + take]);
+                    }
+                    if all_proj.len() == tokens.len() {
+                        self.set_batch_proj_scales(&all_proj[off..off + take]);
+                    }
+                    if all_steer.len() == tokens.len() {
+                        self.set_batch_steer_scales(&all_steer[off..off + take]);
+                    }
+                    if all_cassette.len() == tokens.len() {
+                        self.set_batch_cassette_betas(&all_cassette[off..off + take]);
+                    }
+                    out = self.forward_chunk_impl_slot_readout(
+                        kv_slot_idx,
+                        &tokens[off..off + take],
+                        history,
+                        start_pos + off,
+                        return_logits && is_last,
+                        false,
+                        false,
+                        readout,
+                    )?;
+                    self.short_followup_graph_steps =
+                        self.short_followup_graph_steps.saturating_add(1);
+                }
+                return Ok(out);
+            }
+        }
         if tokens.len() > self.max_chunk
             && self.runtime_cfg.layer_major_prefill
             && !all_logits
@@ -5477,6 +5759,7 @@ impl Dsv41Runtime {
         let _ = self.prepare_lora_scales_for_batch(nt)?;
         let _ = self.prepare_proj_scales_for_batch(nt)?;
         let _ = self.prepare_steer_scales_for_batch(nt)?;
+        let _ = self.prepare_cassette_betas_for_batch(nt)?;
         let _ = self
             .compact_shortlist_ptx
             .ensure_ptxgen(&self.ctx, self.runtime_cfg.enable_ptxgen)?;
@@ -5632,27 +5915,148 @@ impl Dsv41Runtime {
             self.prefill_prompt_counts.fill(0);
         }
 
-        for il in 0..self.cfg.block_count {
-            let ratio = self.cfg.compress_ratios[il] as usize;
-            let cp_dec = self.cache_prior_decision_for_layer(il, nt);
+        let yoco_known_end = self
+            .active_prompt_end_pos
+            .or(if return_logits { Some(start_pos + nt) } else { None });
+        let yoco_plan = if can_hoist_all
+            && self.extract_last_tok_residuals.is_none()
+            && yoco_known_end.is_some()
+            && (self.cfg.cand_src < 0 || self.cfg.cand_src as usize >= DSV41_YOCO_SPLIT_LAYER)
+            && self.cfg.kv_src.get(DSV41_YOCO_SPLIT_LAYER).copied() == Some(DSV41_YOCO_SPLIT_LAYER as i32)
+            && self.cfg.topk_src.get(DSV41_YOCO_SPLIT_LAYER).copied() == Some(DSV41_YOCO_SPLIT_LAYER as i32)
+        {
+            let prompt_end = yoco_known_end.unwrap_or(start_pos + nt);
+            let prompt_len = prompt_end.saturating_sub(start_pos);
+            let plan = plan_dsv41_yoco_prefill(
+                start_pos,
+                prompt_len,
+                self.cfg.block_count,
+                self.cfg.sliding_window,
+                self.runtime_cfg.ced_exact_tail_shed,
+                self.runtime_cfg.yoco_prefill_keep,
+                all_logits,
+                spec_mode,
+                if dspark_active { DSPARK_CAPTURE_MAX_M } else { 0 },
+            )?;
+            if plan.is_active() && prompt_end >= start_pos + nt {
+                Some(plan)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-            if !use_dg && !spec_mode && !debug_stats && !do_gpu_prof && self.can_hoist_prefill_layer(il, nt) {
+        let mut active_nt = nt;
+        let mut active_start_pos = start_pos;
+        let n_layers_total = self.cfg.block_count;
+        self.active_prefill_raw_valid_start = 0;
+        self.active_prefill_skip_l20_comp = false;
+
+        let loop_res: Result<(), String> = (|| {
+        for il in 0..n_layers_total {
+            if let Some(plan) = yoco_plan {
+                if il == DSV41_YOCO_SPLIT_LAYER {
+                    let req_start = plan.layer_required_start(il, n_layers_total);
+                    self.active_prefill_raw_valid_start = req_start;
+                    if req_start > active_start_pos {
+                        self.run_layer20_comp_only_chunk(
+                            kv_slot_idx,
+                            active_nt,
+                            active_start_pos,
+                            0,
+                        )?;
+                        match plan.layer_active_slice(il, n_layers_total, active_start_pos, active_nt) {
+                            None => {
+                                self.ced_yoco_skipped_layers = self
+                                    .ced_yoco_skipped_layers
+                                    .saturating_add((n_layers_total - il) as u64);
+                                if plan.is_yoco_compact() {
+                                    let kv_mut = self.kv_slot_mut(kv_slot_idx);
+                                    kv_mut.consumer_raw_valid_start = kv_mut
+                                        .consumer_raw_valid_start
+                                        .max(active_start_pos + active_nt);
+                                }
+                                active_nt = 0;
+                                break;
+                            }
+                            Some((drop_off, keep_m)) => {
+                                if drop_off > 0 {
+                                    let next_start = active_start_pos + drop_off;
+                                    self.compact_prefill_device_rows(drop_off, keep_m, next_start, false)?;
+                                    active_start_pos = next_start;
+                                    active_nt = keep_m;
+                                    cand_sub_max.clear();
+                                    cand_sub_max.resize(active_nt.div_ceil(ATTN_SUBCHUNK), 0);
+                                    self.active_prefill_skip_l20_comp = true;
+                                    if plan.is_yoco_compact() {
+                                        let kv_mut = self.kv_slot_mut(kv_slot_idx);
+                                        kv_mut.consumer_raw_valid_start = kv_mut
+                                            .consumer_raw_valid_start
+                                            .max(plan.consumer_valid_start);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if il > DSV41_YOCO_SPLIT_LAYER {
+                    self.active_prefill_skip_l20_comp = false;
+                    let req_start = plan.layer_required_start(il, n_layers_total);
+                    self.active_prefill_raw_valid_start = req_start;
+                    match plan.layer_active_slice(il, n_layers_total, active_start_pos, active_nt) {
+                        None => {
+                            self.ced_yoco_skipped_layers = self
+                                .ced_yoco_skipped_layers
+                                .saturating_add((n_layers_total - il) as u64);
+                            active_nt = 0;
+                            break;
+                        }
+                        Some((drop_off, _keep_m)) => {
+                            let aligned_drop = drop_off & !(ATTN_SUBCHUNK - 1);
+                            if aligned_drop > 0 && aligned_drop < active_nt {
+                                let keep_aligned = active_nt - aligned_drop;
+                                let next_start = active_start_pos + aligned_drop;
+                                self.compact_prefill_device_rows(
+                                    aligned_drop,
+                                    keep_aligned,
+                                    next_start,
+                                    true,
+                                )?;
+                                let drop_subs = aligned_drop / ATTN_SUBCHUNK;
+                                if drop_subs < cand_sub_max.len() {
+                                    cand_sub_max.copy_within(drop_subs.., 0);
+                                    cand_sub_max.truncate(keep_aligned.div_ceil(ATTN_SUBCHUNK));
+                                } else {
+                                    cand_sub_max.clear();
+                                    cand_sub_max.resize(keep_aligned.div_ceil(ATTN_SUBCHUNK), 0);
+                                }
+                                active_start_pos = next_start;
+                                active_nt = keep_aligned;
+                            }
+                        }
+                    }
+                }
+            }
+            let ratio = self.cfg.compress_ratios[il] as usize;
+            let cp_dec = self.cache_prior_decision_for_layer(il, active_nt);
+
+            if !use_dg && !spec_mode && !debug_stats && !do_gpu_prof && self.can_hoist_prefill_layer(il, active_nt) {
                 self.run_hoisted_prefill_layer(
                     il,
                     kv_slot_idx,
-                    nt,
+                    active_nt,
                     history,
-                    start_pos,
+                    active_start_pos,
                     dspark_active,
                     &mut cand_sub_max,
                     &mut pf_prof,
                 )?;
             } else {
                 let mut sub0 = 0usize;
-                while sub0 < nt {
+                while sub0 < active_nt {
                     let sub_idx = sub0 / ATTN_SUBCHUNK;
-                    let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
-                    let sub_pos = start_pos + sub0;
+                    let sub_m = (active_nt - sub0).min(ATTN_SUBCHUNK);
+                    let sub_pos = active_start_pos + sub0;
 
                     if do_gpu_prof {
                         if let Some(ref gb) = self.gpu_breakdown {
@@ -5727,8 +6131,8 @@ impl Dsv41Runtime {
 
                     let t_tr = Instant::now();
                     if dspark_active && sub0 == 0 && (37..=39).contains(&il) {
-                        let cap_n = nt.min(DSPARK_CAPTURE_MAX_M);
-                        let cap_off = nt - cap_n;
+                        let cap_n = active_nt.min(DSPARK_CAPTURE_MAX_M);
+                        let cap_off = active_nt - cap_n;
                         let main_h_ptr = self
                             .dspark_main_hidden
                             .as_ref()
@@ -5747,7 +6151,7 @@ impl Dsv41Runtime {
                     } else {
                         self.run_or_capture_pre_attn(
                             dg_target,
-                            nt,
+                            active_nt,
                             il,
                             sub0,
                             sub_m,
@@ -5856,13 +6260,13 @@ impl Dsv41Runtime {
                     pf_prof.record_sub(sub_idx, 3, &self.stream)?;
 
                     let t_post = Instant::now();
-                    let use_ddio_sub = self.can_use_ddio_post_attn(nt)
+                    let use_ddio_sub = self.can_use_ddio_post_attn(active_nt)
                         && !guard_mixed_bos
                         && sub0 == 0
-                        && sub_m == nt;
+                        && sub_m == active_nt;
                     self.run_or_capture_post_attn(
                         dg_target,
-                        nt,
+                        active_nt,
                         il,
                         sub0,
                         sub_m,
@@ -5923,8 +6327,9 @@ impl Dsv41Runtime {
                     }
                     pf_prof.record_sub(sub_idx, 4, &self.stream)?;
 
-                    if !hoist_shexp {
-                        self.run_or_capture_shexp(dg_target, nt, il, sub0, sub_m, use_dg, &mut cap)?;
+                    let hoist_shexp_layer = hoist_shexp && active_nt > ATTN_SUBCHUNK;
+                    if !hoist_shexp_layer {
+                        self.run_or_capture_shexp(dg_target, active_nt, il, sub0, sub_m, use_dg, &mut cap)?;
                     }
                     let post_us = t_post.elapsed().as_micros() as u64;
                     if self.profile_phases {
@@ -5941,9 +6346,9 @@ impl Dsv41Runtime {
                     sub0 += sub_m;
                 }
 
-                if hoist_shexp {
+                if hoist_shexp && active_nt > ATTN_SUBCHUNK {
                     let t_sh = Instant::now();
-                    self.launch_layer_shexp_batched(il, nt)?;
+                    self.launch_layer_shexp_batched(il, active_nt)?;
                     let sh_us = t_sh.elapsed().as_micros() as u64;
                     if self.profile_phases {
                         self.stats.trunk_us += sh_us;
@@ -5954,7 +6359,7 @@ impl Dsv41Runtime {
             pf_prof.record_tail(0, &self.stream)?;
 
             let t_moe = Instant::now();
-            let use_ddio_layer = self.can_use_ddio_post_attn(nt) && !guard_mixed_bos;
+            let use_ddio_layer = self.can_use_ddio_post_attn(active_nt) && !guard_mixed_bos;
             let need_d2h_sync = !use_ddio_layer || cp_dec.cache_prior_active;
             if need_d2h_sync {
                 self.ev_d2h_done.record(&self.stream_d2h)?;
@@ -6004,8 +6409,8 @@ impl Dsv41Runtime {
             }
             self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sync_us);
 
-            let cur_len = nt * d;
-            self.populate_layer_routing_from_host(il, nt, cp_dec, use_ddio_layer)?;
+            let cur_len = active_nt * d;
+            self.populate_layer_routing_from_host(il, active_nt, cp_dec, use_ddio_layer)?;
 
             self.sync_soa_repack_on_main_stream()?;
             let mut n_cpu = 0usize;
@@ -6027,9 +6432,9 @@ impl Dsv41Runtime {
             self.phase_telemetry.vcache_hits = self.phase_telemetry.vcache_hits.saturating_add(layer_vcache_hits);
             self.phase_telemetry.vcache_misses = self.phase_telemetry.vcache_misses.saturating_add(layer_vcache_misses);
 
-            let allow_pcie_split = ((nt >= 16 && self.prefill_pcie_frac > 0.0)
+            let allow_pcie_split = ((active_nt >= 16 && self.prefill_pcie_frac > 0.0)
                 || allow_decode_mt_pcie_split(
-                    nt,
+                    active_nt,
                     self.deterministic,
                     self.opt_mt,
                     self.decode_mt_pcie_frac,
@@ -6037,7 +6442,7 @@ impl Dsv41Runtime {
                 ))
                 && !self.pcie_misses.is_empty();
             if allow_pcie_split {
-                if nt >= 16 && self.opt_gpu_soa && self.d_pcie_r4_stage.is_some() {
+                if active_nt >= 16 && self.opt_gpu_soa && self.d_pcie_r4_stage.is_some() {
                     let exp_pairs = &self.exp_pairs;
                     let moe = &self.moe;
                     self.pcie_misses.sort_by(|&a, &b| {
@@ -6062,7 +6467,7 @@ impl Dsv41Runtime {
                     let exp_pairs = &self.exp_pairs;
                     self.pcie_misses.sort_by(|&a, &b| exp_pairs[b].len().cmp(&exp_pairs[a].len()));
                 }
-                let take_pcie = if nt >= 16 {
+                let take_pcie = if active_nt >= 16 {
                     self.choose_prefill_pcie_take(4)
                 } else {
                     let want_pcie =
@@ -6095,7 +6500,7 @@ impl Dsv41Runtime {
                 }
             }
 
-            if nt == 1 {
+            if active_nt == 1 {
                 self.run_moe_decode_m1(
                     dg_target,
                     il,
@@ -6109,7 +6514,7 @@ impl Dsv41Runtime {
                 )?;
             } else if self.opt_mt
                 && !self.deterministic
-                && nt <= 8
+                && active_nt <= 8
                 && self.moe.layers[il].gate_ty == self.moe.layers[il].up_ty
                 && matches!(
                     self.moe.layers[il].gate_ty,
@@ -6137,7 +6542,7 @@ impl Dsv41Runtime {
                 self.run_moe_decode_mt_grouped(
                     dg_target,
                     il,
-                    nt,
+                    active_nt,
                     n_cpu,
                     cur_len,
                     defer_hc_ffn,
@@ -6149,7 +6554,7 @@ impl Dsv41Runtime {
                 self.run_moe_batched_general(
                     dg_target,
                     il,
-                    nt,
+                    active_nt,
                     n_cpu,
                     cur_len,
                     defer_hc_ffn,
@@ -6173,7 +6578,7 @@ impl Dsv41Runtime {
             let t_ffn = Instant::now();
             skip_next_pre_attn = self.run_or_capture_ffn_post(
                 dg_target,
-                nt,
+                active_nt,
                 il,
                 can_merge_next,
                 async_engram,
@@ -6265,6 +6670,16 @@ impl Dsv41Runtime {
                 eprintln!("[debug il={il:2}] top_ids={:?} inpL_l2={l2:.4} head={:?}", &ids_sl[(nt - 1) * 6..nt * 6], &dbg[..4]);
             }
         }
+        Ok(())
+        })();
+        self.active_prefill_raw_valid_start = 0;
+        self.active_prefill_skip_l20_comp = false;
+        loop_res?;
+        self.dspark_captured_tokens = if dspark_active {
+            active_nt.min(DSPARK_CAPTURE_MAX_M)
+        } else {
+            0
+        };
         self.decode_scratch.cand_sub_max = cand_sub_max;
 
         if do_prefill_hot_promote
@@ -6329,7 +6744,8 @@ impl Dsv41Runtime {
                 gb.ev_head_start.record(&self.stream)?;
             }
         }
-        self.run_or_capture_head(dg_target, nt, all_logits, use_dg)?;
+        let head_nt = if active_nt > 0 { active_nt } else { nt };
+        self.run_or_capture_head(dg_target, head_nt, all_logits, use_dg)?;
 
         let n_logit_rows = if all_logits { nt } else { 1 };
         let (out_val, pcie_bytes) =
@@ -6465,7 +6881,8 @@ impl Dsv41Runtime {
         if nt == 0 {
             return Ok(match readout {
                 Dsv41HeadReadout::Full => Dsv41HeadOutput::Full(Vec::new()),
-                Dsv41HeadReadout::CompactGreedy { .. }
+                Dsv41HeadReadout::GreedyArgmax4B
+                | Dsv41HeadReadout::CompactGreedy { .. }
                 | Dsv41HeadReadout::CompactTopK64 { .. }
                 | Dsv41HeadReadout::CompactHist1024 { .. } => {
                     Dsv41HeadOutput::Compact(Vec::new())
@@ -6593,6 +7010,7 @@ impl Dsv41Runtime {
         let _ = self.prepare_lora_scales_for_batch(nt)?;
         let _ = self.prepare_proj_scales_for_batch(nt)?;
         let _ = self.prepare_steer_scales_for_batch(nt)?;
+        let _ = self.prepare_cassette_betas_for_batch(nt)?;
         let _ = self
             .compact_shortlist_ptx
             .ensure_ptxgen(&self.ctx, self.runtime_cfg.enable_ptxgen)?;
@@ -7327,7 +7745,8 @@ impl Dsv41Runtime {
             self.pace_dax_thermal_after_step();
             return Ok(match readout {
                 Dsv41HeadReadout::Full => Dsv41HeadOutput::Full(Vec::new()),
-                Dsv41HeadReadout::CompactGreedy { .. }
+                Dsv41HeadReadout::GreedyArgmax4B
+                | Dsv41HeadReadout::CompactGreedy { .. }
                 | Dsv41HeadReadout::CompactTopK64 { .. }
                 | Dsv41HeadReadout::CompactHist1024 { .. } => {
                     Dsv41HeadOutput::Compact(Vec::new())

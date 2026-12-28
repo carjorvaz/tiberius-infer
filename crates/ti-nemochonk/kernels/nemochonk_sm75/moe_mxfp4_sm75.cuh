@@ -15,25 +15,25 @@ __device__ __forceinline__ uint32_t nc_soa16_extract_row_u32(uint4 qb4, int R) {
     return __byte_perm(lo2, hi2, 0x5410u);
 }
 
-__device__ __forceinline__ void nc_mxfp4_soa16_dp32_row(
+__device__ __forceinline__ void nc_mxfp4_soa16_dp32_row_paired(
     int R,
     const uint4 q0,
     const uint4 q1,
     const uint4 q2,
     const uint4 q3,
     const uint32_t e4,
-    const int2 q8_0,
-    const int2 q8_1,
-    const int2 q8_2,
-    const int2 q8_3,
+    const int2 p0,
+    const int2 p1,
+    const int2 p2,
+    const int2 p3,
     const float dy,
     float& acc
 ) {
     const float dw = nc_e8m0_to_fp32_half((uint8_t)((e4 >> (R * 8)) & 0xffu));
-    int dp = nc_mxfp4_word_dp4a(nc_soa16_extract_row_u32(q0, R), q8_0.x, q8_2.x, 0);
-    dp = nc_mxfp4_word_dp4a(nc_soa16_extract_row_u32(q1, R), q8_0.y, q8_2.y, dp);
-    dp = nc_mxfp4_word_dp4a(nc_soa16_extract_row_u32(q2, R), q8_1.x, q8_3.x, dp);
-    dp = nc_mxfp4_word_dp4a(nc_soa16_extract_row_u32(q3, R), q8_1.y, q8_3.y, dp);
+    int dp = nc_mxfp4_word_dp4a_paired(nc_soa16_extract_row_u32(q0, R), p0.x, p0.y, 0);
+    dp = nc_mxfp4_word_dp4a_paired(nc_soa16_extract_row_u32(q1, R), p1.x, p1.y, dp);
+    dp = nc_mxfp4_word_dp4a_paired(nc_soa16_extract_row_u32(q2, R), p2.x, p2.y, dp);
+    dp = nc_mxfp4_word_dp4a_paired(nc_soa16_extract_row_u32(q3, R), p3.x, p3.y, dp);
     acc = fmaf(dw * dy, (float)dp, acc);
 }
 
@@ -55,10 +55,26 @@ __device__ __forceinline__ void nc_mxfp4_soa16_dp32_4rows(
     const uint4 q2 = __ldg(reinterpret_cast<const uint4*>(bp + 1024) + lane);
     const uint4 q3 = __ldg(reinterpret_cast<const uint4*>(bp + 1536) + lane);
     const uint32_t e4 = __ldg(reinterpret_cast<const uint32_t*>(bp + 2048) + lane);
-    nc_mxfp4_soa16_dp32_row(0, q0, q1, q2, q3, e4, q8_0, q8_1, q8_2, q8_3, dy, a0);
-    nc_mxfp4_soa16_dp32_row(1, q0, q1, q2, q3, e4, q8_0, q8_1, q8_2, q8_3, dy, a1);
-    nc_mxfp4_soa16_dp32_row(2, q0, q1, q2, q3, e4, q8_0, q8_1, q8_2, q8_3, dy, a2);
-    nc_mxfp4_soa16_dp32_row(3, q0, q1, q2, q3, e4, q8_0, q8_1, q8_2, q8_3, dy, a3);
+    const int2 p0 = make_int2(
+        (int)__byte_perm((uint32_t)q8_0.x, (uint32_t)q8_2.x, 0x5140u),
+        (int)__byte_perm((uint32_t)q8_0.x, (uint32_t)q8_2.x, 0x7362u)
+    );
+    const int2 p1 = make_int2(
+        (int)__byte_perm((uint32_t)q8_0.y, (uint32_t)q8_2.y, 0x5140u),
+        (int)__byte_perm((uint32_t)q8_0.y, (uint32_t)q8_2.y, 0x7362u)
+    );
+    const int2 p2 = make_int2(
+        (int)__byte_perm((uint32_t)q8_1.x, (uint32_t)q8_3.x, 0x5140u),
+        (int)__byte_perm((uint32_t)q8_1.x, (uint32_t)q8_3.x, 0x7362u)
+    );
+    const int2 p3 = make_int2(
+        (int)__byte_perm((uint32_t)q8_1.y, (uint32_t)q8_3.y, 0x5140u),
+        (int)__byte_perm((uint32_t)q8_1.y, (uint32_t)q8_3.y, 0x7362u)
+    );
+    nc_mxfp4_soa16_dp32_row_paired(0, q0, q1, q2, q3, e4, p0, p1, p2, p3, dy, a0);
+    nc_mxfp4_soa16_dp32_row_paired(1, q0, q1, q2, q3, e4, p0, p1, p2, p3, dy, a1);
+    nc_mxfp4_soa16_dp32_row_paired(2, q0, q1, q2, q3, e4, p0, p1, p2, p3, dy, a2);
+    nc_mxfp4_soa16_dp32_row_paired(3, q0, q1, q2, q3, e4, p0, p1, p2, p3, dy, a3);
 }
 
 __device__ __forceinline__ void nc_mxfp4_soa16_grouped_row(
@@ -83,14 +99,11 @@ __device__ __forceinline__ void nc_mxfp4_soa16_grouped_row(
     const uint32_t r1 = nc_soa16_extract_row_u32(q1, R);
     const uint32_t r2 = nc_soa16_extract_row_u32(q2, R);
     const uint32_t r3 = nc_soa16_extract_row_u32(q3, R);
-    const int w0_lo = nc_mxfp4_nibbles4_to_i8x4(r0 & 0x0f0f0f0fu);
-    const int w0_hi = nc_mxfp4_nibbles4_to_i8x4((r0 >> 4) & 0x0f0f0f0fu);
-    const int w1_lo = nc_mxfp4_nibbles4_to_i8x4(r1 & 0x0f0f0f0fu);
-    const int w1_hi = nc_mxfp4_nibbles4_to_i8x4((r1 >> 4) & 0x0f0f0f0fu);
-    const int w2_lo = nc_mxfp4_nibbles4_to_i8x4(r2 & 0x0f0f0f0fu);
-    const int w2_hi = nc_mxfp4_nibbles4_to_i8x4((r2 >> 4) & 0x0f0f0f0fu);
-    const int w3_lo = nc_mxfp4_nibbles4_to_i8x4(r3 & 0x0f0f0f0fu);
-    const int w3_hi = nc_mxfp4_nibbles4_to_i8x4((r3 >> 4) & 0x0f0f0f0fu);
+    int w0_lo, w0_hi, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi;
+    nc_mxfp4_word_to_i8x2_split(r0, w0_lo, w0_hi);
+    nc_mxfp4_word_to_i8x2_split(r1, w1_lo, w1_hi);
+    nc_mxfp4_word_to_i8x2_split(r2, w2_lo, w2_hi);
+    nc_mxfp4_word_to_i8x2_split(r3, w3_lo, w3_hi);
     #pragma unroll
     for (int m = 0; m < 4; ++m) {
         if (m < m_cnt) {
@@ -137,14 +150,11 @@ __device__ __forceinline__ void nc_mxfp4_soa16_grouped8_row(
     const uint32_t r1 = nc_soa16_extract_row_u32(q1, R);
     const uint32_t r2 = nc_soa16_extract_row_u32(q2, R);
     const uint32_t r3 = nc_soa16_extract_row_u32(q3, R);
-    const int w0_lo = nc_mxfp4_nibbles4_to_i8x4(r0 & 0x0f0f0f0fu);
-    const int w0_hi = nc_mxfp4_nibbles4_to_i8x4((r0 >> 4) & 0x0f0f0f0fu);
-    const int w1_lo = nc_mxfp4_nibbles4_to_i8x4(r1 & 0x0f0f0f0fu);
-    const int w1_hi = nc_mxfp4_nibbles4_to_i8x4((r1 >> 4) & 0x0f0f0f0fu);
-    const int w2_lo = nc_mxfp4_nibbles4_to_i8x4(r2 & 0x0f0f0f0fu);
-    const int w2_hi = nc_mxfp4_nibbles4_to_i8x4((r2 >> 4) & 0x0f0f0f0fu);
-    const int w3_lo = nc_mxfp4_nibbles4_to_i8x4(r3 & 0x0f0f0f0fu);
-    const int w3_hi = nc_mxfp4_nibbles4_to_i8x4((r3 >> 4) & 0x0f0f0f0fu);
+    int w0_lo, w0_hi, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi;
+    nc_mxfp4_word_to_i8x2_split(r0, w0_lo, w0_hi);
+    nc_mxfp4_word_to_i8x2_split(r1, w1_lo, w1_hi);
+    nc_mxfp4_word_to_i8x2_split(r2, w2_lo, w2_hi);
+    nc_mxfp4_word_to_i8x2_split(r3, w3_lo, w3_hi);
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
         if (m < m_cnt) {
@@ -192,8 +202,8 @@ __device__ __forceinline__ void nc_gemv_mxfp4_raw_impl(
         const uint8_t* blk = w_row + (size_t)b * 17u;
         const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
         const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-        const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-        const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+        int w_lo, w_hi;
+        nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
 
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
@@ -236,14 +246,11 @@ __device__ __forceinline__ void nc_mxfp4_soa16_grouped4_row(
     const uint32_t r1 = nc_soa16_extract_row_u32(q1, R);
     const uint32_t r2 = nc_soa16_extract_row_u32(q2, R);
     const uint32_t r3 = nc_soa16_extract_row_u32(q3, R);
-    const int w0_lo = nc_mxfp4_nibbles4_to_i8x4(r0 & 0x0f0f0f0fu);
-    const int w0_hi = nc_mxfp4_nibbles4_to_i8x4((r0 >> 4) & 0x0f0f0f0fu);
-    const int w1_lo = nc_mxfp4_nibbles4_to_i8x4(r1 & 0x0f0f0f0fu);
-    const int w1_hi = nc_mxfp4_nibbles4_to_i8x4((r1 >> 4) & 0x0f0f0f0fu);
-    const int w2_lo = nc_mxfp4_nibbles4_to_i8x4(r2 & 0x0f0f0f0fu);
-    const int w2_hi = nc_mxfp4_nibbles4_to_i8x4((r2 >> 4) & 0x0f0f0f0fu);
-    const int w3_lo = nc_mxfp4_nibbles4_to_i8x4(r3 & 0x0f0f0f0fu);
-    const int w3_hi = nc_mxfp4_nibbles4_to_i8x4((r3 >> 4) & 0x0f0f0f0fu);
+    int w0_lo, w0_hi, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi;
+    nc_mxfp4_word_to_i8x2_split(r0, w0_lo, w0_hi);
+    nc_mxfp4_word_to_i8x2_split(r1, w1_lo, w1_hi);
+    nc_mxfp4_word_to_i8x2_split(r2, w2_lo, w2_hi);
+    nc_mxfp4_word_to_i8x2_split(r3, w3_lo, w3_hi);
     #pragma unroll
     for (int m = 0; m < MC; ++m) {
         const int tid_m = (m == 0) ? t0 : (m == 1) ? t1 : (m == 2) ? t2 : t3;
@@ -430,14 +437,11 @@ __device__ __forceinline__ void nc_moe_coexec_r4_up_chunk(
         const float dw1 = nc_e8m0_to_fp32_half(__ldg(blk + 65));
         const float dw2 = nc_e8m0_to_fp32_half(__ldg(blk + 66));
         const float dw3 = nc_e8m0_to_fp32_half(__ldg(blk + 67));
-        const int w0_lo = nc_mxfp4_nibbles4_to_i8x4(q0 & 0x0f0f0f0fu);
-        const int w0_hi = nc_mxfp4_nibbles4_to_i8x4((q0 >> 4) & 0x0f0f0f0fu);
-        const int w1_lo = nc_mxfp4_nibbles4_to_i8x4(q1 & 0x0f0f0f0fu);
-        const int w1_hi = nc_mxfp4_nibbles4_to_i8x4((q1 >> 4) & 0x0f0f0f0fu);
-        const int w2_lo = nc_mxfp4_nibbles4_to_i8x4(q2 & 0x0f0f0f0fu);
-        const int w2_hi = nc_mxfp4_nibbles4_to_i8x4((q2 >> 4) & 0x0f0f0f0fu);
-        const int w3_lo = nc_mxfp4_nibbles4_to_i8x4(q3 & 0x0f0f0f0fu);
-        const int w3_hi = nc_mxfp4_nibbles4_to_i8x4((q3 >> 4) & 0x0f0f0f0fu);
+        int w0_lo, w0_hi, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi;
+        nc_mxfp4_word_to_i8x2_split(q0, w0_lo, w0_hi);
+        nc_mxfp4_word_to_i8x2_split(q1, w1_lo, w1_hi);
+        nc_mxfp4_word_to_i8x2_split(q2, w2_lo, w2_hi);
+        nc_mxfp4_word_to_i8x2_split(q3, w3_lo, w3_hi);
 
         #pragma unroll
         for (int m = 0; m < MC; ++m) {
@@ -512,7 +516,7 @@ __device__ __forceinline__ void nc_moe_coexec_col_down_chunk(
             const uint32_t n1 = is_hi ? (uint32_t)(b1 >> 4) : (uint32_t)(b1 & 0x0fu);
             const uint32_t n2 = is_hi ? (uint32_t)(b2 >> 4) : (uint32_t)(b2 & 0x0fu);
             const uint32_t n3 = is_hi ? (uint32_t)(b3 >> 4) : (uint32_t)(b3 & 0x0fu);
-            const int w4 = nc_mxfp4_nibbles4_to_i8x4(n0 | (n1 << 8) | (n2 << 16) | (n3 << 24));
+            const int w4 = nc_mxfp4_packed4_to_i8x4(n0 | (n1 << 4) | (n2 << 8) | (n3 << 12));
             #pragma unroll
             for (int m = 0; m < MC; ++m) {
                 const nc_block_q8_1* yb = mid_base + (size_t)(m0 + m) * (size_t)nb_cols + bg;
@@ -588,9 +592,7 @@ __device__ __forceinline__ void nc_moe_grouped_col_sparse_down_tile(
             const int c = __ffs((int)um) - 1;
             um &= (um - 1u);
             const uint8_t packed = __ldg(cols_data + (size_t)c * col_nb + byte_off);
-            const int w2 = nc_mxfp4_nibbles4_to_i8x4(
-                (uint32_t)(packed & 0x0fu) | (((uint32_t)packed & 0xf0u) << 4)
-            );
+            const int w2 = nc_mxfp4_packed4_to_i8x4((uint32_t)packed);
             const float w_lo = (float)(int8_t)(w2 & 0xff);
             const float w_hi = (float)(int8_t)((w2 >> 8) & 0xff);
             const int k = k_base + c;
@@ -674,9 +676,7 @@ __device__ __forceinline__ void nc_moe_grouped8_col_down_q8_tile(
             const int c = __ffs((int)um) - 1;
             um &= (um - 1u);
             const uint8_t packed = has_lo ? __ldg(cols_data + (size_t)c * col_nb + byte_off) : 0u;
-            const int w2 = nc_mxfp4_nibbles4_to_i8x4(
-                (uint32_t)(packed & 0x0fu) | (((uint32_t)packed & 0xf0u) << 4)
-            );
+            const int w2 = nc_mxfp4_packed4_to_i8x4((uint32_t)packed);
             const int w_lo = (int)(int8_t)(w2 & 0xff);
             const int w_hi = (int)(int8_t)((w2 >> 8) & 0xff);
             #pragma unroll
@@ -764,9 +764,7 @@ __device__ __forceinline__ void nc_moe_coexec_col_sparse_down_chunk(
             const int c = __ffs((int)um) - 1;
             um &= (um - 1u);
             const uint8_t packed = __ldg(cols_data + (size_t)c * col_nb + byte_off);
-            const int w2 = nc_mxfp4_nibbles4_to_i8x4(
-                (uint32_t)(packed & 0x0fu) | (((uint32_t)packed & 0xf0u) << 4)
-            );
+            const int w2 = nc_mxfp4_packed4_to_i8x4((uint32_t)packed);
             const float w_lo = (float)(int8_t)(w2 & 0xff);
             const float w_hi = (float)(int8_t)((w2 >> 8) & 0xff);
             const int k = k_base + c;
@@ -1132,8 +1130,8 @@ __global__ void __launch_bounds__(256, 4) k_nc_dequant_mxfp4_f16(
     const uint8_t* blk = W + (size_t)blk_idx * 17u;
     const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
     const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-    const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-    const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+    int w_lo, w_hi;
+    nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
     __half* out = dst + (size_t)blk_idx * 32u;
     nc_store_dequant4_f16_i8x4(out + l * 4, w_lo, dw);
     nc_store_dequant4_f16_i8x4(out + 16 + l * 4, w_hi, dw);
@@ -1170,8 +1168,8 @@ __global__ void __launch_bounds__(256, 4) k_nc_dequant_mxfp4_r4_f16(
         ? __ldg(reinterpret_cast<const uint32_t*>(blk + sub_r * 16 + w * 4))
         : nc_load_u32_unaligned_ldg(blk + sub_r * 16 + w * 4);
     const float dw = nc_e8m0_to_fp32_half(__ldg(blk + 64 + sub_r));
-    const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-    const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+    int w_lo, w_hi;
+    nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
     __half* out = dst + (size_t)row * (size_t)K + (size_t)b * 32u;
     nc_store_dequant4_f16_i8x4(out + w * 4, w_lo, dw);
     nc_store_dequant4_f16_i8x4(out + 16 + w * 4, w_hi, dw);
@@ -1216,8 +1214,10 @@ __global__ void __launch_bounds__(128, 4) k_nc_dequant_mxfp4_col_f16(
         }
         const uint8_t* cp = cols_data + (size_t)c * (size_t)col_nb + (size_t)r_blk * 16u + w * 4;
         const uint32_t q4 = nc_load_u32_unaligned_ldg(cp);
-        const uint32_t w_lo = (uint32_t)nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-        const uint32_t w_hi = (uint32_t)nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+        int w_lo_i, w_hi_i;
+        nc_mxfp4_word_to_i8x2_split(q4, w_lo_i, w_hi_i);
+        const uint32_t w_lo = (uint32_t)w_lo_i;
+        const uint32_t w_hi = (uint32_t)w_hi_i;
         const int r0 = w * 4;
         s_q[r0 + 0][c] = (int8_t)(w_lo & 0xffu);
         s_q[r0 + 1][c] = (int8_t)((w_lo >> 8) & 0xffu);
@@ -1238,11 +1238,10 @@ __global__ void __launch_bounds__(128, 4) k_nc_dequant_mxfp4_col_f16(
             const int pair = w * 4 + j;
             if (pair < n_pairs) {
                 const uint32_t bval = (uint32_t)__ldg(cp + pair);
-                const uint32_t w_lo = (uint32_t)nc_mxfp4_nibbles4_to_i8x4(bval & 0x0fu);
-                const uint32_t w_hi = (uint32_t)nc_mxfp4_nibbles4_to_i8x4((bval >> 4) & 0x0fu);
-                s_q[pair * 2][c] = (int8_t)(w_lo & 0xffu);
+                const uint32_t w2 = (uint32_t)nc_mxfp4_packed4_to_i8x4(bval);
+                s_q[pair * 2][c] = (int8_t)(w2 & 0xffu);
                 if (pair * 2 + 1 < rem_r) {
-                    s_q[pair * 2 + 1][c] = (int8_t)(w_hi & 0xffu);
+                    s_q[pair * 2 + 1][c] = (int8_t)((w2 >> 8) & 0xffu);
                 }
             }
         }
@@ -1353,14 +1352,19 @@ __global__ void __launch_bounds__(256, 2) k_nc_dequant_mxfp4_soa16_f16(
         const uint32_t w1 = nc_soa16_extract_row_u32(q1, r);
         const uint32_t w2 = nc_soa16_extract_row_u32(q2, r);
         const uint32_t w3 = nc_soa16_extract_row_u32(q3, r);
-        nc_store_dequant4_f16_i8x4(out + 0, nc_mxfp4_nibbles4_to_i8x4(w0 & 0x0f0f0f0fu), dw);
-        nc_store_dequant4_f16_i8x4(out + 16, nc_mxfp4_nibbles4_to_i8x4((w0 >> 4) & 0x0f0f0f0fu), dw);
-        nc_store_dequant4_f16_i8x4(out + 4, nc_mxfp4_nibbles4_to_i8x4(w1 & 0x0f0f0f0fu), dw);
-        nc_store_dequant4_f16_i8x4(out + 20, nc_mxfp4_nibbles4_to_i8x4((w1 >> 4) & 0x0f0f0f0fu), dw);
-        nc_store_dequant4_f16_i8x4(out + 8, nc_mxfp4_nibbles4_to_i8x4(w2 & 0x0f0f0f0fu), dw);
-        nc_store_dequant4_f16_i8x4(out + 24, nc_mxfp4_nibbles4_to_i8x4((w2 >> 4) & 0x0f0f0f0fu), dw);
-        nc_store_dequant4_f16_i8x4(out + 12, nc_mxfp4_nibbles4_to_i8x4(w3 & 0x0f0f0f0fu), dw);
-        nc_store_dequant4_f16_i8x4(out + 28, nc_mxfp4_nibbles4_to_i8x4((w3 >> 4) & 0x0f0f0f0fu), dw);
+        int d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi;
+        nc_mxfp4_word_to_i8x2_split(w0, d0_lo, d0_hi);
+        nc_mxfp4_word_to_i8x2_split(w1, d1_lo, d1_hi);
+        nc_mxfp4_word_to_i8x2_split(w2, d2_lo, d2_hi);
+        nc_mxfp4_word_to_i8x2_split(w3, d3_lo, d3_hi);
+        nc_store_dequant4_f16_i8x4(out + 0, d0_lo, dw);
+        nc_store_dequant4_f16_i8x4(out + 16, d0_hi, dw);
+        nc_store_dequant4_f16_i8x4(out + 4, d1_lo, dw);
+        nc_store_dequant4_f16_i8x4(out + 20, d1_hi, dw);
+        nc_store_dequant4_f16_i8x4(out + 8, d2_lo, dw);
+        nc_store_dequant4_f16_i8x4(out + 24, d2_hi, dw);
+        nc_store_dequant4_f16_i8x4(out + 12, d3_lo, dw);
+        nc_store_dequant4_f16_i8x4(out + 28, d3_hi, dw);
     }
 }
 
@@ -1403,30 +1407,32 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_topk_mxfp4_up_relu2_q8(
         const int* qp = reinterpret_cast<const int*>(yb->qs);
         const int q_lo = __ldg(qp + l);
         const int q_hi = __ldg(qp + 4 + l);
+        const int q_p0 = (int)__byte_perm((uint32_t)q_lo, (uint32_t)q_hi, 0x5140u);
+        const int q_p1 = (int)__byte_perm((uint32_t)q_lo, (uint32_t)q_hi, 0x7362u);
         const size_t bo = (size_t)b * 17u;
 
         {
             const uint8_t* blk = r0 + bo;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
-            const int dp = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_lo, q_hi, 0);
+            const int dp = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_p0, q_p1, 0);
             a0 = fmaf(dw * dy, (float)dp, a0);
         }
         {
             const uint8_t* blk = r1 + bo;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
-            const int dp = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_lo, q_hi, 0);
+            const int dp = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_p0, q_p1, 0);
             a1 = fmaf(dw * dy, (float)dp, a1);
         }
         {
             const uint8_t* blk = r2 + bo;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
-            const int dp = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_lo, q_hi, 0);
+            const int dp = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_p0, q_p1, 0);
             a2 = fmaf(dw * dy, (float)dp, a2);
         }
         {
             const uint8_t* blk = r3 + bo;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
-            const int dp = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_lo, q_hi, 0);
+            const int dp = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_p0, q_p1, 0);
             a3 = fmaf(dw * dy, (float)dp, a3);
         }
     }
@@ -1494,17 +1500,19 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_topk_mxfp4_down_p4(
         const int* qp = reinterpret_cast<const int*>(yb->qs);
         const int q_lo = __ldg(qp + l);
         const int q_hi = __ldg(qp + 4 + l);
+        const int q_p0 = (int)__byte_perm((uint32_t)q_lo, (uint32_t)q_hi, 0x5140u);
+        const int q_p1 = (int)__byte_perm((uint32_t)q_lo, (uint32_t)q_hi, 0x7362u);
         const size_t bo = (size_t)b * 17u;
 
         const uint8_t* b0 = wd0 + bo;
         const float dw0 = nc_e8m0_to_fp32_half(__ldg(b0));
-        const int dp0 = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(b0 + 1 + l * 4), q_lo, q_hi, 0);
+        const int dp0 = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(b0 + 1 + l * 4), q_p0, q_p1, 0);
         a0 = fmaf(dw0 * dy, (float)dp0, a0);
 
         if (has1) {
             const uint8_t* b1 = wd1 + bo;
             const float dw1 = nc_e8m0_to_fp32_half(__ldg(b1));
-            const int dp1 = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(b1 + 1 + l * 4), q_lo, q_hi, 0);
+            const int dp1 = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(b1 + 1 + l * 4), q_p0, q_p1, 0);
             a1 = fmaf(dw1 * dy, (float)dp1, a1);
         }
     }
@@ -1560,8 +1568,8 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_grouped_mxfp4_up_relu2_q8(
                 const uint8_t* blk = w_row + (size_t)b * 17u;
                 const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
                 const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-                const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-                const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+                int w_lo, w_hi;
+                nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
                 #pragma unroll
                 for (int m = 0; m < 4; ++m) {
                     if (m < m_cnt) {
@@ -1640,8 +1648,8 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_grouped_mxfp4_down_scatter_ad
             const uint8_t* blk = wd + (size_t)b * 17u;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
             const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-            const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-            const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+            int w_lo, w_hi;
+            nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
             #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 if (m < m_cnt) {
@@ -2187,8 +2195,8 @@ __device__ __forceinline__ void nc_moe_grouped8_mxfp4_up_relu2_q8_body(
                 const uint8_t* blk = w_row + (size_t)b * 17u;
                 const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
                 const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-                const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-                const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+                int w_lo, w_hi;
+                nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
                 #pragma unroll
                 for (int m = 0; m < 8; ++m) {
                     if (m < m_cnt) {
@@ -2299,8 +2307,8 @@ __device__ __forceinline__ void nc_moe_grouped8_mxfp4_down_det_body(
             const uint8_t* blk = wd + (size_t)b * 17u;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
             const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-            const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-            const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+            int w_lo, w_hi;
+            nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
             #pragma unroll
             for (int m = 0; m < 8; ++m) {
                 if (m < m_cnt) {
@@ -3833,8 +3841,8 @@ __device__ __forceinline__ void nc_moe_grouped4_mxfp4_up_relu2_q8_body(
                 const uint8_t* blk = w_row + (size_t)b * 17u;
                 const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
                 const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-                const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-                const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+                int w_lo, w_hi;
+                nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
                 #pragma unroll
                 for (int m = 0; m < 4; ++m) {
                     if (m < m_cnt) {
@@ -3948,8 +3956,8 @@ __device__ __forceinline__ void nc_moe_grouped4_mxfp4_down_det_body(
             const uint8_t* blk = w_row + (size_t)b * 17u;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
             const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-            const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-            const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+            int w_lo, w_hi;
+            nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
             #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 if (m < m_cnt) {
@@ -4449,30 +4457,32 @@ __global__ void __launch_bounds__(256, 2) k_nc_moe_topk_mxfp4_up_relu2_sparse(
         const int* qp = reinterpret_cast<const int*>(yb->qs);
         const int q_lo = __ldg(qp + l);
         const int q_hi = __ldg(qp + 4 + l);
+        const int q_p0 = (int)__byte_perm((uint32_t)q_lo, (uint32_t)q_hi, 0x5140u);
+        const int q_p1 = (int)__byte_perm((uint32_t)q_lo, (uint32_t)q_hi, 0x7362u);
         const size_t bo = (size_t)b * 17u;
 
         {
             const uint8_t* blk = r0 + bo;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
-            const int dp = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_lo, q_hi, 0);
+            const int dp = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_p0, q_p1, 0);
             a0 = fmaf(dw * dy, (float)dp, a0);
         }
         {
             const uint8_t* blk = r1 + bo;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
-            const int dp = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_lo, q_hi, 0);
+            const int dp = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_p0, q_p1, 0);
             a1 = fmaf(dw * dy, (float)dp, a1);
         }
         {
             const uint8_t* blk = r2 + bo;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
-            const int dp = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_lo, q_hi, 0);
+            const int dp = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_p0, q_p1, 0);
             a2 = fmaf(dw * dy, (float)dp, a2);
         }
         {
             const uint8_t* blk = r3 + bo;
             const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
-            const int dp = nc_mxfp4_word_dp4a(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_lo, q_hi, 0);
+            const int dp = nc_mxfp4_word_dp4a_paired(nc_load_u32_unaligned_ldg(blk + 1 + l * 4), q_p0, q_p1, 0);
             a3 = fmaf(dw * dy, (float)dp, a3);
         }
     }
@@ -4629,8 +4639,8 @@ __device__ __forceinline__ void nc_moe_grouped4_mxfp4_up_relu2_sparse_body(
                 const uint8_t* blk = w_row + (size_t)b * 17u;
                 const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
                 const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-                const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-                const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+                int w_lo, w_hi;
+                nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
                 #pragma unroll
                 for (int m = 0; m < 4; ++m) {
                     if (m < m_cnt) {
@@ -4852,8 +4862,8 @@ __device__ __forceinline__ void nc_moe_grouped8_mxfp4_up_relu2_sparse_body(
                 const uint8_t* blk = w_row + (size_t)b * 17u;
                 const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
                 const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
-                const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-                const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+                int w_lo, w_hi;
+                nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
                 #pragma unroll
                 for (int m = 0; m < 8; ++m) {
                     if (m < m_cnt) {
@@ -5187,9 +5197,7 @@ __global__ void __launch_bounds__(64, 8) k_nc_moe_topk_mxfp4_col_sparse_down(
                 const int c = __ffs((int)um) - 1;
                 um &= (um - 1u);
                 const uint8_t packed = __ldg(cols_data + (size_t)c * col_nb + byte_off);
-                const int w2 = nc_mxfp4_nibbles4_to_i8x4(
-                    (uint32_t)(packed & 0x0fu) | (((uint32_t)packed & 0xf0u) << 4)
-                );
+                const int w2 = nc_mxfp4_packed4_to_i8x4((uint32_t)packed);
                 const float w_lo = (float)(int8_t)(w2 & 0xff);
                 const float w_hi = (float)(int8_t)((w2 >> 8) & 0xff);
                 const float xv = __ldg(mid_h + k_base + c);

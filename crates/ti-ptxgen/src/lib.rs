@@ -15,10 +15,10 @@ pub use emit::{
 };
 pub use gemv::{
     emit_fused_down_res_norm_q8_kernel, emit_fused_gate_up_swiglu_q8_kernel, emit_gemv_kernel,
-    emit_horizontal_fused_gemv_kernel, emit_lora_low_rank_add_kernel,
-    emit_soa16_expert_select_gate_up_kernel, validate_epilogue, AvalonTailMode, EpilogueOp,
-    FusedDownResNormSpec, FusedGateUpSwiGluSpec, GemvSpec, HorizontalFusedBranch,
-    HorizontalFusedGemvSpec, Soa16MoeSpec,
+    emit_horizontal_fused_gemv_kernel, emit_lora_a_proj_f16_kernel, emit_lora_b_add_f16_kernel,
+    emit_lora_low_rank_add_kernel, emit_soa16_expert_select_gate_up_kernel, validate_epilogue,
+    AvalonTailMode, EpilogueOp, FusedDownResNormSpec, FusedGateUpSwiGluSpec, GemvSpec,
+    HorizontalFusedBranch, HorizontalFusedGemvSpec, Soa16MoeSpec, LORA_2STAGE_M_TILE,
 };
 pub use isa::{
     is_valid_ptx_ident, AddrSpace, CmpOp, LaunchBounds, LdCachePolicy, MemOrder, MemScope, Pred,

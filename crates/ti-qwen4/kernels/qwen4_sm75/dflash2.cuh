@@ -1251,6 +1251,242 @@ __global__ void __launch_bounds__(256, 4) k_dflash2_topk_s2(
     }
 }
 
+__global__ void __launch_bounds__(256, 4) k_dflash2_1bit_row_stats(
+    const float* __restrict__ x,
+    float* __restrict__ out_sum,
+    float* __restrict__ out_norm,
+    int M, int D
+) {
+    __shared__ float s_sum[8];
+    __shared__ float s_sq[8];
+    const int r = blockIdx.x;
+    if (r >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* xr = x + (size_t)r * (size_t)D;
+    float ls = 0.0f;
+    float lq = 0.0f;
+    for (int i = tid; i < D; i += 256) {
+        const float v = __ldg(xr + i);
+        ls += v;
+        lq = fmaf(v, v, lq);
+    }
+    ls = warp_reduce_sum(ls);
+    lq = warp_reduce_sum(lq);
+    if (lane == 0) {
+        s_sum[warp] = ls;
+        s_sq[warp] = lq;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float ts = (lane < 8) ? s_sum[lane] : 0.0f;
+        float tq = (lane < 8) ? s_sq[lane] : 0.0f;
+        ts = warp_reduce_sum(ts);
+        tq = warp_reduce_sum(tq);
+        if (lane == 0) {
+            out_sum[r] = ts;
+            out_norm[r] = sqrtf(tq) * 1.00002f;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_dflash2_1bit_screen_blocks(
+    const uint32_t* __restrict__ sign_bits,
+    const float* __restrict__ row_mu,
+    const float* __restrict__ row_scale,
+    const float* __restrict__ row_err_w,
+    const float* __restrict__ x,
+    const float* __restrict__ x_sum,
+    const float* __restrict__ x_norm,
+    float* __restrict__ row_lb,
+    float* __restrict__ row_ub,
+    float* __restrict__ blk_max_ub,
+    int M, int V, int D
+) {
+    __shared__ float s_x[4096];
+    __shared__ float s_wub[8];
+    const int blk = blockIdx.x;
+    const int r = blockIdx.y;
+    const int n_blocks = (V + 127) >> 7;
+    if (blk >= n_blocks || r >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r0 = blk * 128;
+    const int r1 = min(r0 + 128, V);
+    const int words_per_row = (D + 31) >> 5;
+    const float sx = __ldg(x_sum + r);
+    const float nx = __ldg(x_norm + r);
+    const float eps_slack = 1e-4f * (nx + 1.0f) + 1e-5f;
+    const float* xr = x + (size_t)r * (size_t)D;
+    const size_t row_off = (size_t)r * (size_t)V;
+
+    float w_max_ub = __int_as_float(0xff800000u);
+
+    for (int k0 = 0; k0 < D; k0 += 4096) {
+        const int klen = min(4096, D - k0);
+        const bool is_first = (k0 == 0);
+        const bool is_last = (k0 + 4096 >= D);
+        for (int i = tid; i < klen; i += 256) {
+            s_x[i] = __ldg(xr + k0 + i);
+        }
+        __syncthreads();
+        const int w0 = k0 >> 5;
+        const int wlen = (klen + 31) >> 5;
+        for (int ri = 0; ri < 16; ++ri) {
+            const int vrow = r0 + warp * 16 + ri;
+            if (vrow >= r1) break;
+            const uint32_t* srow = sign_bits + (size_t)vrow * (size_t)words_per_row + w0;
+            float a = 0.0f;
+            for (int wi = lane; wi < wlen; wi += 32) {
+                uint32_t bits = __ldg(srow + wi);
+                const int j0 = wi << 5;
+                const int jlim = min(32, klen - j0);
+                for (int b = 0; b < jlim; ++b) {
+                    const uint32_t xb = __float_as_uint(s_x[j0 + b]);
+                    const uint32_t flip = ((~bits) & 1u) << 31;
+                    a += __uint_as_float(xb ^ flip);
+                    bits >>= 1;
+                }
+            }
+            const float ds_tile = warp_reduce_sum(a);
+            if (lane == 0) {
+                const float ds = is_first ? ds_tile : (row_lb[row_off + vrow] + ds_tile);
+                if (is_last) {
+                    const float hat = fmaf(__ldg(row_scale + vrow), ds, __ldg(row_mu + vrow) * sx);
+                    const float rad = fmaf(__ldg(row_err_w + vrow), nx, eps_slack);
+                    const float lb = hat - rad;
+                    const float ub = hat + rad;
+                    row_lb[row_off + vrow] = lb;
+                    row_ub[row_off + vrow] = ub;
+                    w_max_ub = fmaxf(w_max_ub, ub);
+                } else {
+                    row_lb[row_off + vrow] = ds;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) s_wub[warp] = w_max_ub;
+    __syncthreads();
+    if (tid == 0) {
+        float bmax = s_wub[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) bmax = fmaxf(bmax, s_wub[w]);
+        blk_max_ub[(size_t)r * (size_t)n_blocks + blk] = bmax;
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_dflash2_1bit_collect_cands(
+    const float* __restrict__ row_lb,
+    const float* __restrict__ row_ub,
+    const float* __restrict__ blk_max_ub,
+    int* __restrict__ out_cand_ids,
+    int* __restrict__ out_cand_count,
+    int M, int V, int n_blocks, int k_sel, int cand_cap
+) {
+    __shared__ float s_thresh[16];
+    __shared__ float s_top_lb[32];
+    __shared__ float s_wv[8];
+    __shared__ int s_wt[8];
+    __shared__ int s_win;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float neg_inf = __int_as_float(0xff800000u);
+    const int m_clamped = min(M, 16);
+    const int k_clamped = min(k_sel, 32);
+
+    if (tid == 0) *out_cand_count = 0;
+
+    for (int r = 0; r < m_clamped; ++r) {
+        if (tid < k_clamped) s_top_lb[tid] = neg_inf;
+        __syncthreads();
+        const float* lb_r = row_lb + (size_t)r * (size_t)V;
+        for (int base = 0; base < V; base += 256) {
+            const int pos = base + tid;
+            float my_v = (pos < V) ? __ldg(lb_r + pos) : neg_inf;
+            bool active = (pos < V) && (my_v > s_top_lb[k_clamped - 1]);
+            while (__syncthreads_or(active)) {
+                float cv = active ? my_v : neg_inf;
+                int cthr = active ? tid : 256;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_down_sync(0xffffffffu, cv, off);
+                    const int othr = __shfl_down_sync(0xffffffffu, cthr, off);
+                    if (othr < 256 && (cthr >= 256 || ov > cv)) {
+                        cv = ov; cthr = othr;
+                    }
+                }
+                if (lane == 0) {
+                    s_wv[warp] = cv;
+                    s_wt[warp] = cthr;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    float bv = neg_inf;
+                    int bthr = 256;
+                    #pragma unroll
+                    for (int w = 0; w < 8; ++w) {
+                        if (s_wt[w] < 256 && (bthr >= 256 || s_wv[w] > bv)) {
+                            bv = s_wv[w]; bthr = s_wt[w];
+                        }
+                    }
+                    if (bthr < 256 && bv > s_top_lb[k_clamped - 1]) {
+                        int ins = k_clamped - 1;
+                        while (ins > 0 && bv > s_top_lb[ins - 1]) {
+                            s_top_lb[ins] = s_top_lb[ins - 1];
+                            --ins;
+                        }
+                        s_top_lb[ins] = bv;
+                    }
+                    s_win = bthr;
+                }
+                __syncthreads();
+                if (tid == s_win) {
+                    active = false;
+                } else if (active && my_v <= s_top_lb[k_clamped - 1]) {
+                    active = false;
+                }
+            }
+        }
+        if (tid == 0) s_thresh[r] = s_top_lb[k_clamped - 1];
+        __syncthreads();
+    }
+
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        bool blk_keep = false;
+        for (int r = 0; r < m_clamped; ++r) {
+            if (__ldg(blk_max_ub + (size_t)r * (size_t)n_blocks + blk) >= s_thresh[r]) {
+                blk_keep = true;
+                break;
+            }
+        }
+        if (!blk_keep) continue;
+        const int r0 = blk * 128;
+        if (tid < 128) {
+            const int vrow = r0 + tid;
+            if (vrow < V) {
+                bool keep = false;
+                for (int r = 0; r < m_clamped; ++r) {
+                    if (__ldg(row_ub + (size_t)r * (size_t)V + vrow) >= s_thresh[r]) {
+                        keep = true;
+                        break;
+                    }
+                }
+                if (keep) {
+                    const int slot = atomicAdd(out_cand_count, 1);
+                    if (slot < cand_cap) {
+                        out_cand_ids[slot] = vrow;
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256, 2) k_dflash2_select_path(
     const Dflash2StepParams* __restrict__ params,
     const uint8_t* __restrict__ pred_cb,

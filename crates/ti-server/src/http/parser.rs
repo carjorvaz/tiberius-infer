@@ -2,6 +2,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ti_format::json::JVal;
+use ti_moe::cassette::{
+    validate_cassette_beta, validate_cassette_name, CASSETTE_BETA_MAX, CASSETTE_BETA_MIN,
+};
 use ti_sched::{Priority, SamplingParams, CONTRASTIVE_BETA_MAX};
 
 use crate::tokenizer::{
@@ -21,6 +24,12 @@ pub const ENGRAM_ALPHA_MAX: f32 = ti_format::ortho_proj::ENGRAM_ALPHA_MAX;
 pub const ROUTER_STEER_STRENGTH_MIN: f32 = ti_format::router_steer::ROUTER_STEER_STRENGTH_MIN;
 pub const ROUTER_STEER_STRENGTH_MAX: f32 = ti_format::router_steer::ROUTER_STEER_STRENGTH_MAX;
 pub const CONTRASTIVE_BETA_MIN: f32 = 0.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CassetteRequestSpec {
+    pub name: Option<String>,
+    pub beta: Option<f32>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpParseError {
@@ -701,6 +710,74 @@ pub fn parse_router_steer_strength(root: &JVal) -> Result<Option<f32>, String> {
         ));
     }
     Ok(Some(if val == 0.0 { 0.0 } else { val }))
+}
+
+fn parse_cassette_beta_value(v: &JVal, key: &str) -> Result<Option<f32>, String> {
+    if matches!(v, JVal::Null) {
+        return Ok(None);
+    }
+    let raw = v
+        .as_f64()
+        .map_err(|_| format!("{key}: expected a finite number"))?;
+    if !raw.is_finite()
+        || raw < (CASSETTE_BETA_MIN as f64)
+        || raw > (CASSETTE_BETA_MAX as f64)
+    {
+        return Err(format!(
+            "{key}: must be finite and within {CASSETTE_BETA_MIN}..={CASSETTE_BETA_MAX}"
+        ));
+    }
+    let val = validate_cassette_beta(raw as f32).map_err(|e| format!("{key}: {e}"))?;
+    Ok(Some(val))
+}
+
+fn parse_cassette_name_str(raw: &str, key: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Ok("off".to_string());
+    }
+    validate_cassette_name(trimmed).map_err(|e| format!("{key}: {e}"))?;
+    Ok(trimmed.to_string())
+}
+
+pub fn parse_cassette_request(root: &JVal) -> Result<Option<CassetteRequestSpec>, String> {
+    let mut name: Option<String> = None;
+    let mut beta: Option<f32> = None;
+    if let Some(v) = root.get("cassette") {
+        match v {
+            JVal::Null => {}
+            JVal::Str(s) => {
+                name = Some(parse_cassette_name_str(s, "cassette")?);
+            }
+            JVal::Obj(obj) => {
+                if let Some(nv) = obj.get("name") {
+                    if !matches!(nv, JVal::Null) {
+                        let s = nv
+                            .as_str()
+                            .map_err(|_| "cassette.name: expected a string".to_string())?;
+                        name = Some(parse_cassette_name_str(s, "cassette.name")?);
+                    }
+                }
+                if let Some(bv) = obj.get("beta") {
+                    beta = parse_cassette_beta_value(bv, "cassette.beta")?;
+                }
+            }
+            _ => return Err("cassette: expected a string, object, or null".to_string()),
+        }
+    }
+    if let Some(bv) = root.get("cassette_beta") {
+        if let Some(b) = parse_cassette_beta_value(bv, "cassette_beta")? {
+            beta = Some(b);
+        }
+    }
+    if name.is_none() && beta.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(CassetteRequestSpec { name, beta }))
+    }
 }
 
 fn parse_budget_int(val: &JVal, key: &str) -> Result<Option<usize>, String> {

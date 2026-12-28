@@ -1,9 +1,10 @@
 use crate::emit::{emit_module_ptx, PtxModule};
 use crate::gemv::{
     emit_fused_down_res_norm_q8_kernel, emit_fused_gate_up_swiglu_q8_kernel, emit_gemv_kernel,
-    emit_horizontal_fused_gemv_kernel, emit_lora_low_rank_add_kernel,
-    emit_soa16_expert_select_gate_up_kernel, AvalonTailMode, EpilogueOp, FusedDownResNormSpec,
-    FusedGateUpSwiGluSpec, GemvSpec, HorizontalFusedBranch, HorizontalFusedGemvSpec, Soa16MoeSpec,
+    emit_horizontal_fused_gemv_kernel, emit_lora_a_proj_f16_kernel, emit_lora_b_add_f16_kernel,
+    emit_lora_low_rank_add_kernel, emit_soa16_expert_select_gate_up_kernel, AvalonTailMode,
+    EpilogueOp, FusedDownResNormSpec, FusedGateUpSwiGluSpec, GemvSpec, HorizontalFusedBranch,
+    HorizontalFusedGemvSpec, Soa16MoeSpec,
 };
 use crate::isa::{LdCachePolicy, PtrKind, PtxGenError, SM75_MAX_LORA_RANK, SM75_SM_COUNT};
 use crate::megakernel::{emit_persistent_megakernel, MegakernelKind, MegakernelSpec};
@@ -82,8 +83,8 @@ const RECIPE_M1_Q8_0: KernelRecipe = KernelRecipe {
 
 const RECIPE_HFUSED_QKVG: KernelRecipe = KernelRecipe {
     warps_per_cta: 4,
-    rows_per_warp: 1,
-    m_tile: 1,
+    rows_per_warp: 2,
+    m_tile: 4,
     unroll_k: 2,
     prefetch_stages: 2,
     vec_width: 16,
@@ -97,7 +98,7 @@ const RECIPE_HFUSED_QKVG: KernelRecipe = KernelRecipe {
 const RECIPE_FUSED_SWIGLU: KernelRecipe = KernelRecipe {
     warps_per_cta: 8,
     rows_per_warp: 1,
-    m_tile: 1,
+    m_tile: 4,
     unroll_k: 2,
     prefetch_stages: 2,
     vec_width: 16,
@@ -419,6 +420,16 @@ pub fn emit_muse_builtin_module() -> Result<PtxModule, PtxGenError> {
     })?)?;
     m.add_kernel(emit_lora_low_rank_add_kernel(
         "k_ptxgen_lora_low_rank_add_f16_r32",
+        SM75_MAX_LORA_RANK,
+        RECIPE_M1_Q8_0,
+    )?)?;
+    m.add_kernel(emit_lora_a_proj_f16_kernel(
+        "k_ptxgen_lora_a_proj_f16_r32",
+        SM75_MAX_LORA_RANK,
+        RECIPE_M1_Q8_0,
+    )?)?;
+    m.add_kernel(emit_lora_b_add_f16_kernel(
+        "k_ptxgen_lora_b_add_f16_r32",
         SM75_MAX_LORA_RANK,
         RECIPE_M1_Q8_0,
     )?)?;

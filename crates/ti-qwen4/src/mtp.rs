@@ -3,6 +3,35 @@ use ti_format::gguf::GgmlType;
 
 use crate::config::Qwen4Config;
 
+pub enum MtpHeadNormDev {
+    Hc {
+        hc_head_norm: CudaBuffer,
+        hc_head_down_buf: CudaBuffer,
+        hc_head_down_ty: GgmlType,
+        hc_head_down_soa: bool,
+        hc_head_up_buf: CudaBuffer,
+        hc_head_up_ty: GgmlType,
+        hc_head_up_soa: bool,
+    },
+    Standard {
+        shared_head_norm: CudaBuffer,
+    },
+}
+
+impl MtpHeadNormDev {
+    pub fn vram_bytes(&self) -> usize {
+        match self {
+            Self::Hc {
+                hc_head_norm,
+                hc_head_down_buf,
+                hc_head_up_buf,
+                ..
+            } => hc_head_norm.bytes() + hc_head_down_buf.bytes() + hc_head_up_buf.bytes(),
+            Self::Standard { shared_head_norm } => shared_head_norm.bytes(),
+        }
+    }
+}
+
 pub struct Qwen4MtpHeadDev {
     pub layer: usize,
     pub enorm: CudaBuffer,
@@ -10,13 +39,7 @@ pub struct Qwen4MtpHeadDev {
     pub eh_proj_buf: CudaBuffer,
     pub eh_proj_ty: GgmlType,
     pub eh_proj_soa: bool,
-    pub hc_head_norm: CudaBuffer,
-    pub hc_head_down_buf: CudaBuffer,
-    pub hc_head_down_ty: GgmlType,
-    pub hc_head_down_soa: bool,
-    pub hc_head_up_buf: CudaBuffer,
-    pub hc_head_up_ty: GgmlType,
-    pub hc_head_up_soa: bool,
+    pub head_norm: MtpHeadNormDev,
     pub h_flat_buf: CudaBuffer,
     pub eh_buf: CudaBuffer,
     pub eh_q8_buf: CudaBuffer,
@@ -25,6 +48,7 @@ pub struct Qwen4MtpHeadDev {
 }
 
 impl Qwen4MtpHeadDev {
+    #[allow(clippy::too_many_arguments)]
     pub fn alloc_scratch(
         ctx: &CudaContext,
         cfg: &Qwen4Config,
@@ -34,13 +58,7 @@ impl Qwen4MtpHeadDev {
         eh_proj_buf: CudaBuffer,
         eh_proj_ty: GgmlType,
         eh_proj_soa: bool,
-        hc_head_norm: CudaBuffer,
-        hc_head_down_buf: CudaBuffer,
-        hc_head_down_ty: GgmlType,
-        hc_head_down_soa: bool,
-        hc_head_up_buf: CudaBuffer,
-        hc_head_up_ty: GgmlType,
-        hc_head_up_soa: bool,
+        head_norm: MtpHeadNormDev,
     ) -> Result<Self, String> {
         let d = cfg.n_embd;
         let hc = cfg.hc_mult;
@@ -58,13 +76,7 @@ impl Qwen4MtpHeadDev {
             eh_proj_buf,
             eh_proj_ty,
             eh_proj_soa,
-            hc_head_norm,
-            hc_head_down_buf,
-            hc_head_down_ty,
-            hc_head_down_soa,
-            hc_head_up_buf,
-            hc_head_up_ty,
-            hc_head_up_soa,
+            head_norm,
             h_flat_buf,
             eh_buf,
             eh_q8_buf,
@@ -77,9 +89,7 @@ impl Qwen4MtpHeadDev {
         self.enorm.bytes()
             + self.hnorm.bytes()
             + self.eh_proj_buf.bytes()
-            + self.hc_head_norm.bytes()
-            + self.hc_head_down_buf.bytes()
-            + self.hc_head_up_buf.bytes()
+            + self.head_norm.vram_bytes()
             + self.h_flat_buf.bytes()
             + self.eh_buf.bytes()
             + self.eh_q8_buf.bytes()

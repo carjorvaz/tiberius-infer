@@ -104,7 +104,8 @@ impl Dsv41Runtime {
         }
         self.vcache.sync_copy_stream()?;
         self.poll_vcache_and_repack()?;
-        self.kv_slot(slot).snapshot_to_host(&self.stream)
+        self.kv_slot(slot)
+            .snapshot_to_host_ex(self.runtime_cfg.yoco_snapshot_split, &self.stream)
     }
 
     pub fn restore_kv_slot(

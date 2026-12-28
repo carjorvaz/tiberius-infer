@@ -2,7 +2,9 @@
 
 pub mod config;
 pub mod cpu_iq;
+pub mod cpu_ref;
 pub mod dflash2;
+pub mod draft_head_1bit;
 pub mod moe;
 pub mod mtp;
 pub mod ple;

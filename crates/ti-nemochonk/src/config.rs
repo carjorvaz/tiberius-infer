@@ -2073,6 +2073,45 @@ pub struct NemoChonkRuntimeConfig {
     pub router_steer_strength: f32,
     pub hist1024_sampling: bool,
     pub sparse_wdown: bool,
+    pub gpu_greedy_argmax: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WDownMatrixKind {
+    RoutedExpertMxfp4,
+    SharedExpert,
+    DenseFfn,
+}
+
+#[inline]
+pub const fn sparse_wdown_enabled_for_matrix(
+    sparse_wdown: bool,
+    kind: WDownMatrixKind,
+    ty: GgmlType,
+    fe: usize,
+    dl: usize,
+) -> bool {
+    sparse_wdown
+        && matches!(kind, WDownMatrixKind::RoutedExpertMxfp4)
+        && matches!(ty, GgmlType::MXFP4)
+        && fe > 0
+        && dl > 0
+        && fe % 32 == 0
+        && dl % 2 == 0
+}
+
+#[inline]
+pub fn greedy_argmax_readout_eligible(
+    gpu_greedy_argmax: bool,
+    temperature: f32,
+    top_k: usize,
+    has_penalties: bool,
+    has_contrastive_beta: bool,
+) -> bool {
+    gpu_greedy_argmax
+        && !has_penalties
+        && !has_contrastive_beta
+        && (temperature <= 0.0 || top_k == 1)
 }
 
 impl Default for NemoChonkRuntimeConfig {
@@ -2111,6 +2150,7 @@ impl Default for NemoChonkRuntimeConfig {
             router_steer_strength: ROUTER_STEER_DEFAULT_STRENGTH,
             hist1024_sampling: false,
             sparse_wdown: false,
+            gpu_greedy_argmax: true,
         }
     }
 }
@@ -2264,6 +2304,9 @@ impl NemoChonkRuntimeConfig {
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_SPARSE_WDOWN")) {
             cfg.sparse_wdown = parse_env_bool("TI_NEMOCHONK_SPARSE_WDOWN", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_GPU_GREEDY_ARGMAX")) {
+            cfg.gpu_greedy_argmax = parse_env_bool("TI_NEMOCHONK_GPU_GREEDY_ARGMAX", &v)?;
         }
         cfg.validate()?;
         Ok(cfg)

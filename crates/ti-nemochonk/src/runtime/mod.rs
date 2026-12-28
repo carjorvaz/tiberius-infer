@@ -34,10 +34,10 @@ use ti_sched::{
 };
 
 use crate::config::{
-    parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget, NemoChonkBudgetInput,
-    NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkEngramConfig, NemoChonkKvQuant,
-    NemoChonkRuntimeConfig, NemoChonkTensorMap, NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB,
-    NEMOCHONK_MTP_MAX_DEPTH,
+    greedy_argmax_readout_eligible, parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget,
+    NemoChonkBudgetInput, NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkEngramConfig,
+    NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkTensorMap,
+    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_MTP_MAX_DEPTH,
 };
 use crate::cpu_moe::{CpuMoePrecision, NemochonkExpertProfiler};
 use crate::forward_cpu::{
@@ -1087,6 +1087,7 @@ fn should_checkpoint_prefix_len(prev_len: usize, cur_len: usize) -> bool {
 
 enum NcReadoutPlan {
     Full,
+    GreedyArgmax,
     CompactTopK64 {
         inv_temps: Vec<f32>,
         top_k: usize,
@@ -1099,9 +1100,24 @@ enum NcReadoutPlan {
 }
 
 impl NcReadoutPlan {
-    fn for_sampling(row_sampling: &[&SamplingParams], hist1024_enabled: bool) -> Self {
+    fn for_sampling(
+        row_sampling: &[&SamplingParams],
+        hist1024_enabled: bool,
+        gpu_greedy_argmax: bool,
+    ) -> Self {
         if row_sampling.is_empty() {
             return Self::Full;
+        }
+        if row_sampling.iter().all(|sp| {
+            greedy_argmax_readout_eligible(
+                gpu_greedy_argmax,
+                sp.temperature,
+                sp.top_k,
+                sp.has_penalties(),
+                sp.has_contrastive_beta(),
+            )
+        }) {
+            return Self::GreedyArgmax;
         }
         let wants_hist1024 = hist1024_enabled
             && row_sampling.iter().any(|sp| {
@@ -1168,6 +1184,7 @@ impl NcReadoutPlan {
     fn as_readout(&self) -> GpuLogitReadout<'_> {
         match self {
             Self::Full => GpuLogitReadout::Full,
+            Self::GreedyArgmax => GpuLogitReadout::GreedyArgmax,
             Self::CompactTopK64 { inv_temps, top_k } => GpuLogitReadout::CompactWithZ {
                 inv_temps,
                 top_k: *top_k,
@@ -1189,6 +1206,7 @@ impl NcReadoutPlan {
 fn finalize_planned_logit_rows(
     plan: &NcReadoutPlan,
     compact_wires: &[NcCompactLogitsWire],
+    argmax_ids: &[u32],
     full_logits: &[f32],
     row_sampling: &[&SamplingParams],
     sc: &mut GpuScratch,
@@ -1207,6 +1225,26 @@ fn finalize_planned_logit_rows(
                 out.push(LogitRow::Full(
                     full_logits[i * vocab..(i + 1) * vocab].to_vec(),
                 ));
+            }
+            Ok(out)
+        }
+        NcReadoutPlan::GreedyArgmax => {
+            if argmax_ids.len() != row_sampling.len() {
+                return Err(format!(
+                    "finalize_planned_logit_rows argmax_ids len {} != row_sampling len {}",
+                    argmax_ids.len(),
+                    row_sampling.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(argmax_ids.len());
+            for &id in argmax_ids {
+                let tok = id as usize;
+                if tok >= vocab {
+                    return Err(format!(
+                        "finalize_planned_logit_rows argmax id {tok} >= vocab {vocab}"
+                    ));
+                }
+                out.push(LogitRow::Compact(vec![(tok, 0.0f32)]));
             }
             Ok(out)
         }
@@ -3155,11 +3193,17 @@ impl NemoChonkRuntime {
                     wdown_total_cols: out.total_wdown_stats.total_cols as u64,
                     ..GpuStepTimings::default()
                 };
+                let argmax_ids = if matches!(readout, GpuLogitReadout::GreedyArgmax) {
+                    vec![argmax_f32(&out.logits)? as u32]
+                } else {
+                    Vec::new()
+                };
                 self.record_gpu_timings(&timings);
                 Ok(GpuStepTrace {
                     h_final: out.h_final,
                     logits: out.logits,
                     compact_wires: Vec::new(),
+                    argmax_ids,
                     checkpoints,
                     moe_topk,
                     timings,
@@ -4337,6 +4381,7 @@ impl NemoChonkRuntime {
                     let readout_plan = NcReadoutPlan::for_sampling(
                         &sub_sampling,
                         self.rt_cfg.hist1024_sampling,
+                        self.rt_cfg.gpu_greedy_argmax,
                     );
                     let readout = readout_plan.as_readout();
                     let out = forward_batch_gpu_with_adapters_ext(
@@ -4374,6 +4419,7 @@ impl NemoChonkRuntime {
                     let rows = finalize_planned_logit_rows(
                         &readout_plan,
                         &out.compact_wires,
+                        &out.argmax_ids,
                         &out.logits,
                         &sub_sampling,
                         &mut g.scratch,
@@ -4522,6 +4568,7 @@ impl NemoChonkRuntime {
             let readout_plan = NcReadoutPlan::for_sampling(
                 &sub_sampling,
                 self.rt_cfg.hist1024_sampling,
+                self.rt_cfg.gpu_greedy_argmax,
             );
             let readout = readout_plan.as_readout();
             let out = forward_batch_gpu_with_adapters_ext(
@@ -4556,6 +4603,7 @@ impl NemoChonkRuntime {
             let rows = finalize_planned_logit_rows(
                 &readout_plan,
                 &out.compact_wires,
+                &out.argmax_ids,
                 &out.logits,
                 &sub_sampling,
                 &mut g.scratch,
@@ -4793,9 +4841,11 @@ impl NemoChonkRuntime {
                             false
                         };
                         let readout_plan = match row_sampling {
-                            Some(rs) => {
-                                NcReadoutPlan::for_sampling(rs, self.rt_cfg.hist1024_sampling)
-                            }
+                            Some(rs) => NcReadoutPlan::for_sampling(
+                                rs,
+                                self.rt_cfg.hist1024_sampling,
+                                self.rt_cfg.gpu_greedy_argmax,
+                            ),
                             None => NcReadoutPlan::Full,
                         };
                         let readout = readout_plan.as_readout();
@@ -4835,6 +4885,7 @@ impl NemoChonkRuntime {
                             Some(rs) => finalize_planned_logit_rows(
                                 &readout_plan,
                                 &out.compact_wires,
+                                &out.argmax_ids,
                                 &out.logits,
                                 rs,
                                 &mut g.scratch,
@@ -4989,7 +5040,11 @@ impl NemoChonkRuntime {
                     None
                 };
                 let readout_plan = match single_sp {
-                    Some(sp) => NcReadoutPlan::for_sampling(&[sp], self.rt_cfg.hist1024_sampling),
+                    Some(sp) => NcReadoutPlan::for_sampling(
+                        &[sp],
+                        self.rt_cfg.hist1024_sampling,
+                        self.rt_cfg.gpu_greedy_argmax,
+                    ),
                     None => NcReadoutPlan::Full,
                 };
                 let readout = readout_plan.as_readout();
@@ -5014,6 +5069,7 @@ impl NemoChonkRuntime {
                             let mut rows = finalize_planned_logit_rows(
                                 &readout_plan,
                                 &tr.compact_wires,
+                                &tr.argmax_ids,
                                 &tr.logits,
                                 &[sp],
                                 &mut g.scratch,
@@ -5300,9 +5356,43 @@ impl NemoChonkRuntime {
 
         while output_ids.len() < max_new_tokens {
             if eff_depth == 0 {
-                let tr = self.forward_token_with_trace(slot, next_tok as u32, false)?;
+                let use_gpu_argmax = is_gpu && self.rt_cfg.gpu_greedy_argmax;
+                let tr = if use_gpu_argmax {
+                    let lora_scale = self.slot_lora_scales.get(slot).copied().unwrap_or(0.0);
+                    let proj_scale = self.effective_slot_proj_scale(slot);
+                    let engram_alpha = self.effective_slot_engram_alpha(slot);
+                    let steer_strength = self.effective_slot_steer_strength(slot);
+                    self.forward_token_with_trace_and_adapters_ext(
+                        slot,
+                        next_tok as u32,
+                        lora_scale,
+                        proj_scale,
+                        engram_alpha,
+                        steer_strength,
+                        None,
+                        GpuLogitReadout::GreedyArgmax,
+                        false,
+                    )?
+                } else {
+                    self.forward_token_with_trace(slot, next_tok as u32, false)?
+                };
                 self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
-                next_tok = argmax_f32(&tr.logits)?;
+                next_tok = if use_gpu_argmax {
+                    let id = tr
+                        .argmax_ids
+                        .first()
+                        .copied()
+                        .ok_or_else(|| "decode GPU greedy argmax returned empty ids".to_string())?
+                        as usize;
+                    if id >= vocab {
+                        return Err(format!(
+                            "decode GPU greedy argmax id {id} out of vocab 0..{vocab}"
+                        ));
+                    }
+                    id as i32
+                } else {
+                    argmax_f32(&tr.logits)?
+                };
                 cur_h = tr.h_final;
                 output_ids.push(next_tok);
                 continue;
@@ -5401,7 +5491,20 @@ impl NemoChonkRuntime {
                 } else {
                     Vec::new()
                 };
-                let zero_inv = vec![0.0f32; verify_u32.len()];
+                let use_gpu_argmax = self.rt_cfg.gpu_greedy_argmax;
+                let zero_inv = if use_gpu_argmax {
+                    Vec::new()
+                } else {
+                    vec![0.0f32; verify_u32.len()]
+                };
+                let verify_readout = if use_gpu_argmax {
+                    GpuLogitReadout::GreedyArgmax
+                } else {
+                    GpuLogitReadout::CompactWithZ {
+                        inv_temps: &zero_inv,
+                        top_k: 1,
+                    }
+                };
                 let logit_rows: Vec<usize> = (0..=k).collect();
                 let prec = self.cpu_precision();
                 let out = {
@@ -5447,10 +5550,7 @@ impl NemoChonkRuntime {
                         &verify_proj_scales,
                         &verify_steer_strengths,
                         engram_active,
-                        GpuLogitReadout::CompactWithZ {
-                            inv_temps: &zero_inv,
-                            top_k: 1,
-                        },
+                        verify_readout,
                         GpuBatchMode::SpecVerify {
                             slot,
                             start_pos: base_seq_len,
@@ -5466,16 +5566,35 @@ impl NemoChonkRuntime {
                 self.record_gpu_timings(&out.timings);
                 for r in 0..=k {
                     self.slot_tokens[slot].push(verify_inputs[r]);
-                    let pred = out
-                        .compact_wires
-                        .get(r)
-                        .and_then(|w| w.ids.first().copied())
-                        .ok_or_else(|| format!("SpecVerify missing compact argmax for row {r}"))?;
-                    if pred < 0 || (pred as usize) >= vocab {
-                        return Err(format!(
-                            "SpecVerify compact argmax id {pred} out of vocab 0..{vocab}"
-                        ));
-                    }
+                    let pred = if use_gpu_argmax {
+                        let id = out
+                            .argmax_ids
+                            .get(r)
+                            .copied()
+                            .ok_or_else(|| {
+                                format!("SpecVerify missing greedy argmax for row {r}")
+                            })? as usize;
+                        if id >= vocab {
+                            return Err(format!(
+                                "SpecVerify greedy argmax id {id} out of vocab 0..{vocab}"
+                            ));
+                        }
+                        id as i32
+                    } else {
+                        let p = out
+                            .compact_wires
+                            .get(r)
+                            .and_then(|w| w.ids.first().copied())
+                            .ok_or_else(|| {
+                                format!("SpecVerify missing compact argmax for row {r}")
+                            })?;
+                        if p < 0 || (p as usize) >= vocab {
+                            return Err(format!(
+                                "SpecVerify compact argmax id {p} out of vocab 0..{vocab}"
+                            ));
+                        }
+                        p
+                    };
                     target_preds.push(pred);
                     step_hs.push(out.h_finals[r * d..(r + 1) * d].to_vec());
                 }

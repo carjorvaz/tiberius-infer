@@ -52,7 +52,12 @@ impl Dspark1017Runner {
         let d = self.model.cfg.n_embd;
         let hd = DSV41_HEAD_DIM;
         let swa = self.model.cfg.sliding_window;
-        let cap_n = n_committed.min(DSPARK_CAPTURE_MAX_M);
+        let rt_cap = rt.dspark_captured_tokens();
+        let cap_n = if rt_cap > 0 {
+            n_committed.min(DSPARK_CAPTURE_MAX_M).min(rt_cap)
+        } else {
+            n_committed.min(DSPARK_CAPTURE_MAX_M)
+        };
         let cap_start_pos = start_pos + (n_committed - cap_n);
         let end_pos = start_pos + n_committed;
 

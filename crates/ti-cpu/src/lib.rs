@@ -5,12 +5,24 @@ pub mod avx512_sk;
 
 pub mod gguf_kquant;
 pub mod moe_pool;
+pub mod prefetch;
 pub mod q8_0_r16;
 pub mod q8_act;
 pub mod signal;
 pub mod sk_formats;
 pub mod worker_pool;
 
+pub use gguf_kquant::{
+    dequantize_row_mxfp4, dot_mxfp4_q8_0_scalar, e8m0_to_fp32_half, matmul_kquant_r4_q8_k_m4,
+    matmul_mxfp4_r4_act, matmul_mxfp4_r4_act_scalar, BlockMxfp4R4, KQuantR4Type, BLOCK_MXFP4_BYTES,
+    BLOCK_MXFP4_R4_BYTES, KVALUES_MXFP4_X2, KVALUES_MXFP4_X2_BIASED_U8, QK_MXFP4,
+    R4_REGISTER_M_TILE,
+};
+pub use prefetch::{
+    active_cpu_prefetch_mode, cpu_prefetch_mode_from_env, parse_cpu_prefetch_mode,
+    set_cpu_prefetch_mode_override, CpuPrefetchMode, CPU_PREFETCH_AUTO_T0_MIN_M,
+    TI_CPU_PREFETCH_MODE_ENV,
+};
 pub use signal::{install_shutdown_handler, shutdown_requested};
 
 pub use worker_pool::{

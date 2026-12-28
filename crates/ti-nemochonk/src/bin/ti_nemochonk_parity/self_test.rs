@@ -6,8 +6,9 @@ use ti_format::gguf::GgmlType;
 use ti_format::router_steer::RouterSteerSpace;
 use ti_moe::dax_throttle::apply_cache_prior_rerank;
 use ti_nemochonk::config::{
-    ExpertGatingFunc, NemoChonkConfig, NemoChonkKvQuant, NemoChonkRuntimeConfig,
-    NemoChonkTensorMap, RouterBiasSpace, NEMOCHONK_DEFAULT_L2_EPS, NEMOCHONK_RELU2_TANH_CLAMP,
+    greedy_argmax_readout_eligible, sparse_wdown_enabled_for_matrix, ExpertGatingFunc,
+    NemoChonkConfig, NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkTensorMap, RouterBiasSpace,
+    WDownMatrixKind, NEMOCHONK_DEFAULT_L2_EPS, NEMOCHONK_RELU2_TANH_CLAMP,
 };
 use ti_nemochonk::cpu_moe::{
     route_nemochonk_topk_vec, AsyncCpuMoeRunner, BatchExpertRoute, CpuMoePrecision,
@@ -5463,6 +5464,130 @@ fn test_wave_a12_legacy_ab_toggle() -> Result<(), String> {
     Ok(())
 }
 
+fn test_wave_a13a_greedy_argmax_kernel(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    if !sparse_wdown_enabled_for_matrix(true, WDownMatrixKind::RoutedExpertMxfp4, GgmlType::MXFP4, 256, 128)
+        || sparse_wdown_enabled_for_matrix(false, WDownMatrixKind::RoutedExpertMxfp4, GgmlType::MXFP4, 256, 128)
+        || sparse_wdown_enabled_for_matrix(true, WDownMatrixKind::SharedExpert, GgmlType::Q8_0, 256, 128)
+        || sparse_wdown_enabled_for_matrix(true, WDownMatrixKind::SharedExpert, GgmlType::MXFP4, 256, 128)
+        || sparse_wdown_enabled_for_matrix(true, WDownMatrixKind::DenseFfn, GgmlType::Q8_0, 256, 128)
+        || sparse_wdown_enabled_for_matrix(true, WDownMatrixKind::DenseFfn, GgmlType::BF16, 256, 128)
+    {
+        return Err("wave_a13a sparse_wdown_enabled_for_matrix violated routed-MXFP4-only contract".to_string());
+    }
+    if !greedy_argmax_readout_eligible(true, 0.0, 0, false, false)
+        || !greedy_argmax_readout_eligible(true, 0.7, 1, false, false)
+        || greedy_argmax_readout_eligible(false, 0.0, 0, false, false)
+        || greedy_argmax_readout_eligible(true, 0.7, 40, false, false)
+        || greedy_argmax_readout_eligible(true, 0.0, 0, true, false)
+        || greedy_argmax_readout_eligible(true, 0.0, 0, false, true)
+    {
+        return Err("wave_a13a greedy_argmax_readout_eligible contract failed".to_string());
+    }
+
+    let vocab = 4096usize;
+    let n_blocks = vocab.div_ceil(2048).clamp(1, 64);
+    let mut rng = Lcg(0xA13A_4B01_CAFE_BABEu64);
+    for m in [1usize, 4usize] {
+        let mut h_logits = rng.vec_f32(m * vocab, 4.0);
+        h_logits[17] = 10.0;
+        h_logits[2049] = 10.0;
+        h_logits[3] = f32::NAN;
+        if m == 4 {
+            h_logits[vocab + 4095] = 12.5;
+            h_logits[2 * vocab + 1024] = 11.25;
+            h_logits[2 * vocab + 3072] = 11.25;
+            h_logits[3 * vocab] = 9.75;
+        }
+        let d_logits = ctx.alloc_bytes(h_logits.len() * 4)?;
+        let d_pv = ctx.alloc_bytes(m * n_blocks * 4)?;
+        let d_pi = ctx.alloc_bytes(m * n_blocks * 4)?;
+        let d_out = ctx.alloc_bytes(m * 4)?;
+        d_logits.upload_async(&h_logits, stream)?;
+        ptx.argmax_logits(
+            d_logits.as_device_ptr(),
+            d_pv.as_device_ptr(),
+            d_pi.as_device_ptr(),
+            d_out.as_device_ptr(),
+            0,
+            m,
+            vocab,
+            n_blocks,
+            stream,
+        )?;
+        let mut h_out = vec![-1i32; m];
+        d_out.download_async(&mut h_out, stream)?;
+        stream.synchronize()?;
+        for r in 0..m {
+            let row = &h_logits[r * vocab..(r + 1) * vocab];
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = 0usize;
+            for (i, &v) in row.iter().enumerate() {
+                if !v.is_nan() && (v > best_v || (v == best_v && i < best_i)) {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            if h_out[r] != best_i as i32 {
+                return Err(format!(
+                    "wave_a13a argmax_logits M={m} row={r}: got {} != expected {best_i}",
+                    h_out[r]
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn test_wave_a13a_greedy_argmax_e2e() -> Result<(), String> {
+    let cpu_model = build_synthetic_e2e_model()?;
+    let full_cfg = NemoChonkRuntimeConfig {
+        deterministic: true,
+        vcache_max_swaps: 0,
+        cpu_threads: 2,
+        max_context: 64,
+        max_slots: 1,
+        mtp_draft_depth: 3,
+        kv_quant: NemoChonkKvQuant::F16,
+        use_cuda_graphs: false,
+        gpu_greedy_argmax: false,
+        ..NemoChonkRuntimeConfig::default()
+    };
+    let fast_cfg = NemoChonkRuntimeConfig {
+        gpu_greedy_argmax: true,
+        ..full_cfg.clone()
+    };
+    let mut full_rt = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, full_cfg)?;
+    let mut fast_rt = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, fast_cfg)?;
+    let _ = full_rt.set_vcache_swaps_frozen(true);
+    let _ = fast_rt.set_vcache_swaps_frozen(true);
+    let prompt = [3i32, 11, 29, 7];
+
+    let full_d0 = full_rt.generate_greedy_mtp(0, &prompt, 6, false, 0)?;
+    let fast_d0 = fast_rt.generate_greedy_mtp(0, &prompt, 6, false, 0)?;
+    if full_d0.output_ids != fast_d0.output_ids {
+        return Err(format!(
+            "wave_a13a greedy argmax E2E d0 mismatch: full={:?} vs fast={:?}",
+            full_d0.output_ids, fast_d0.output_ids
+        ));
+    }
+
+    full_rt.reset_slot(0)?;
+    fast_rt.reset_slot(0)?;
+    let full_d3 = full_rt.generate_greedy_mtp(0, &prompt, 6, true, 3)?;
+    let fast_d3 = fast_rt.generate_greedy_mtp(0, &prompt, 6, true, 3)?;
+    if full_d3.output_ids != fast_d3.output_ids {
+        return Err(format!(
+            "wave_a13a greedy argmax E2E mtp3 mismatch: full={:?} vs fast={:?}",
+            full_d3.output_ids, fast_d3.output_ids
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     validate_smem_caps()?;
     let info = {
@@ -5487,6 +5612,7 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
         test_wave_a9_steer_moe_router(&ctx, &ptx, &stream)?;
         test_wave_a10_hist1024(&ctx, &ptx, &stream)?;
         test_wave_a12_sparse_wdown(&ctx, &ptx, &cublas, &stream)?;
+        test_wave_a13a_greedy_argmax_kernel(&ctx, &ptx, &stream)?;
         stream.synchronize()?;
         info
     };
@@ -5495,9 +5621,10 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     test_layer_major_span_vs_chunk()?;
     test_whole_graph_vs_eager()?;
     test_wave_a12_legacy_ab_toggle()?;
+    test_wave_a13a_greedy_argmax_e2e()?;
 
     println!(
-        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+wave_a4_q4k_shortlist_cache_prior_grouped4_coexec_span+wave_a9_engram_gate_inject+wave_a9_compact_logits_z+wave_a9_steer_moe_router+wave_a10_hist1024+wave_a12_sparse_wdown+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify+layer_major_span_vs_chunk+whole_graph_vs_eager+wave_a12_ab_toggle",
+        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+wave_a4_q4k_shortlist_cache_prior_grouped4_coexec_span+wave_a9_engram_gate_inject+wave_a9_compact_logits_z+wave_a9_steer_moe_router+wave_a10_hist1024+wave_a12_sparse_wdown+wave_a13a_greedy_argmax_4b+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify+layer_major_span_vs_chunk+whole_graph_vs_eager+wave_a12_ab_toggle+wave_a13a_greedy_argmax_e2e",
         info.name, info.cc_major, info.cc_minor, info.sms
     );
     Ok(())

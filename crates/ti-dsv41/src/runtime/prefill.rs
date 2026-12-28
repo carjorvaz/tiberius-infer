@@ -8,6 +8,7 @@ use ti_cuda::{
 use ti_format::gguf::GgmlType;
 use ti_format::ortho_proj::{apply_ortho_proj_layer_f32, validate_proj_strength};
 
+use crate::config::{plan_dsv41_yoco_prefill, DSV41_YOCO_SPLIT_LAYER};
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
 use crate::engram::{
@@ -1476,7 +1477,9 @@ impl Dsv41Runtime {
             let topk_src_il = self.cfg.topk_src[il] as usize;
             let kv_slot = Dsv41KvCache::comp_slot_for_src_layer(kv_src_il).ok_or("bad kv_src")?;
 
-            if kv_src_il == il {
+            if kv_src_il == il
+                && !(il == DSV41_YOCO_SPLIT_LAYER && self.active_prefill_skip_l20_comp)
+            {
                 let lyr = &self.layers[il];
                 let wkv = lyr.attn_comp_wkv.ok_or("missing attn_comp_wkv")?;
                 let cnorm = lyr.attn_comp_norm.ok_or("missing attn_comp_norm")?;
@@ -2124,6 +2127,7 @@ impl Dsv41Runtime {
         let kv_ref = self.kv_slot(kv_slot_idx);
         let rrs = kv_ref.raw_ring_size;
         let has_comp_i: i32 = if active_comp_cache != 0 && active_topk != 0 && active_n_vis != 0 { 1 } else { 0 };
+        let raw_valid_start = self.effective_raw_valid_start(il, kv_slot_idx);
         let mut b0 = 0usize;
         while b0 < sub_m {
             let b_cnt = (sub_m - b0).min(ATTN_TC_B);
@@ -2138,7 +2142,9 @@ impl Dsv41Runtime {
             let out_dst_p = self.attn_out.as_device_ptr() + ((local_off + b0) * nh * hd * 4) as u64;
             let pos_b_p = self.dev_pos.as_device_ptr() + ((sub0 + b0) * 4) as u64;
 
-            let span_start = (sub_pos + b0).saturating_sub(swa.saturating_sub(1));
+            let span_start = (sub_pos + b0)
+                .saturating_sub(swa.saturating_sub(1))
+                .max((raw_valid_start as usize).min(sub_pos + b0));
             let span_end = sub_pos + b0 + b_cnt;
             let span_len = span_end - span_start;
             let span_stride_k = ((span_len + 7) & !7).max(8);
@@ -2213,6 +2219,7 @@ impl Dsv41Runtime {
                     let mut ss_i = span_start as i32;
                     let mut sl_i = span_len as i32;
                     let mut sk_i = span_stride_k as i32;
+                    let mut rvs_i = raw_valid_start;
                     // SAFETY: score and prob slices inside w_f16_stage match k_attn_softmax_sinks_swa_f16 ABI.
                     unsafe {
                         self.kernels.attn_softmax_sinks_swa_f16.launch(
@@ -2231,6 +2238,7 @@ impl Dsv41Runtime {
                                 &mut ss_i as *mut _ as *mut c_void,
                                 &mut sl_i as *mut _ as *mut c_void,
                                 &mut sk_i as *mut _ as *mut c_void,
+                                &mut rvs_i as *mut _ as *mut c_void,
                             ],
                         )?;
                     }
@@ -2290,6 +2298,7 @@ impl Dsv41Runtime {
                 let mut cs_i = DSV41_COMP_STRIDE as i32;
                 let mut ks_i = k_sel_layer as i32;
                 let mut sk_i = stride_k as i32;
+                let mut rvs_i = raw_valid_start;
                 // SAFETY: raw_rings, comp_caches, topk, and w_f16_stage bounds match k_gather_attn_kv_f16 ABI.
                 unsafe {
                     self.kernels.gather_attn_kv_f16.launch(
@@ -2311,6 +2320,7 @@ impl Dsv41Runtime {
                             &mut cs_i as *mut _ as *mut c_void,
                             &mut ks_i as *mut _ as *mut c_void,
                             &mut sk_i as *mut _ as *mut c_void,
+                            &mut rvs_i as *mut _ as *mut c_void,
                         ],
                     )?;
                 }
@@ -2351,6 +2361,7 @@ impl Dsv41Runtime {
                 let mut ks_i = k_sel_layer as i32;
                 let mut sk_i = stride_k as i32;
                 let mut hc_i = has_comp_i;
+                let mut rvs_i = raw_valid_start;
                 // SAFETY: score and prob slices inside w_f16_stage match k_attn_softmax_sinks_f16 ABI.
                 unsafe {
                     self.kernels.attn_softmax_sinks_f16.launch(
@@ -2371,6 +2382,7 @@ impl Dsv41Runtime {
                             &mut ks_i as *mut _ as *mut c_void,
                             &mut sk_i as *mut _ as *mut c_void,
                             &mut hc_i as *mut _ as *mut c_void,
+                            &mut rvs_i as *mut _ as *mut c_void,
                         ],
                     )?;
                 }
@@ -2437,6 +2449,7 @@ impl Dsv41Runtime {
         let mut cs_i = DSV41_COMP_STRIDE as i32;
         let mut ks_i = k_sel_layer as i32;
         let mut kqs = kq_scale;
+        let mut rvs_i = self.effective_raw_valid_start(il, kv_slot_idx);
         let attn_threads = if sub_pos + sub_m < 64 { 128u32 } else { 256u32 };
         // SAFETY: q, KV cache buffers, sinks, and attn_out satisfy k_dsv41_attn_f16 ABI.
         unsafe {
@@ -2462,6 +2475,7 @@ impl Dsv41Runtime {
                     &mut cs_i as *mut _ as *mut c_void,
                     &mut ks_i as *mut _ as *mut c_void,
                     &mut kqs as *mut _ as *mut c_void,
+                    &mut rvs_i as *mut _ as *mut c_void,
                 ],
             )?;
         }
@@ -2904,6 +2918,236 @@ impl Dsv41Runtime {
         true
     }
 
+    pub(super) fn run_layer20_comp_only_chunk(
+        &mut self,
+        kv_slot_idx: usize,
+        nt: usize,
+        start_pos: usize,
+        inp_base_override: u64,
+    ) -> Result<(), String> {
+        let il = DSV41_YOCO_SPLIT_LAYER;
+        if nt == 0 || il >= self.cfg.block_count {
+            return Ok(());
+        }
+        let ratio = self.cfg.compress_ratios[il] as usize;
+        if ratio == 0 || self.cfg.kv_src[il] as usize != il {
+            return Ok(());
+        }
+        let t0_comp = Instant::now();
+        let inp_base = if inp_base_override != 0 {
+            inp_base_override
+        } else {
+            self.inp_buf.as_device_ptr()
+        };
+        let d = self.cfg.n_embd;
+        let hd = DSV41_HEAD_DIM;
+        let idx_dim = DSV41_IDX_DIM;
+        let n_nope = hd - self.cfg.n_rot;
+        let kv_slot = Dsv41KvCache::comp_slot_for_src_layer(il).ok_or("bad kv_src")?;
+
+        let lyr = &self.layers[il];
+        let attn_norm_ptr = self.weight_bufs[lyr.attn_norm.buf_idx].as_device_ptr();
+        let comp_wkv = lyr.attn_comp_wkv.ok_or("missing attn_comp_wkv")?;
+        let comp_wgate = lyr.attn_comp_wgate;
+        let cnorm = lyr.attn_comp_norm.ok_or("missing attn_comp_norm")?;
+        let ik_w = lyr.indexer_attn_k.ok_or("missing indexer_attn_k")?;
+        let ik_n = lyr.indexer_k_norm.ok_or("missing indexer_k_norm")?;
+
+        let comp_kv_all_p = self.dev_moe_out.as_device_ptr();
+        let comp_score_all_p = comp_kv_all_p + align256(nt * hd * 4) as u64;
+        let comp_latent_all_p = comp_score_all_p + align256(nt * hd * 4) as u64;
+        let ik_all_p = comp_latent_all_p + align256(nt * hd * 4) as u64;
+
+        self.hc_pre(
+            inp_base,
+            self.pre_prev.as_device_ptr(),
+            self.cur_f32.as_device_ptr(),
+            nt,
+        )?;
+        self.rms_norm(
+            self.cur_f32.as_device_ptr(),
+            attn_norm_ptr,
+            self.cur_f32.as_device_ptr(),
+            nt,
+            d,
+        )?;
+
+        let comp_wkv_f16 = self.w_f16_stage.as_device_ptr();
+        let comp_wgate_f16 = comp_wkv_f16 + align256(hd * d * 2) as u64;
+        self.dequant_weight_f16(comp_wkv, comp_wkv_f16)?;
+        if ratio == 2 {
+            self.dequant_weight_f16(comp_wgate.ok_or("missing attn_comp_wgate")?, comp_wgate_f16)?;
+        }
+
+        let tile_m = (self.x_f16_stage.bytes() / (d * 2)).min(nt).min(1024).max(1);
+        let mut t0 = 0usize;
+        while t0 < nt {
+            let tm = (nt - t0).min(tile_m);
+            let cur_t = self.cur_f32.as_device_ptr() + (t0 * d * 4) as u64;
+            let xf_p = self.x_f16_stage.as_device_ptr();
+            self.f32_to_f16(cur_t, xf_p, tm * d)?;
+            self._cublas.gemm_f16_tn_f32(
+                comp_wkv_f16,
+                xf_p,
+                comp_kv_all_p + (t0 * hd * 4) as u64,
+                tm,
+                hd,
+                d,
+                &self.stream,
+            )?;
+            if ratio == 2 {
+                self._cublas.gemm_f16_tn_f32(
+                    comp_wgate_f16,
+                    xf_p,
+                    comp_score_all_p + (t0 * hd * 4) as u64,
+                    tm,
+                    hd,
+                    d,
+                    &self.stream,
+                )?;
+            }
+            t0 += tm;
+        }
+
+        let start_blocks = start_pos / ratio;
+        let end_blocks = (start_pos + nt) / ratio;
+        let n_out = end_blocks - start_blocks;
+
+        if ratio == 2 {
+            if n_out > 0 {
+                let kv_ref = self.kv_slot(kv_slot_idx);
+                let mut st_kv = kv_ref.state_kv_r2[kv_slot].as_device_ptr();
+                let mut st_sc = kv_ref.state_score_r2[kv_slot].as_device_ptr();
+                let mut ch_kv = comp_kv_all_p;
+                let mut ch_sc = comp_score_all_p;
+                let mut cnorm_p = self.weight_bufs[cnorm.buf_idx].as_device_ptr();
+                let mut out_l = comp_latent_all_p;
+                let mut sp_i = start_pos as i32;
+                let mut nt_i = nt as i32;
+                let mut hd_i = hd as i32;
+                let mut eps = self.cfg.rms_eps;
+                // SAFETY: device pointers and shapes match k_compress_r2_finish kernel ABI.
+                unsafe {
+                    self.kernels.compress_r2_finish.launch(
+                        (n_out as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut st_kv as *mut _ as *mut c_void,
+                            &mut st_sc as *mut _ as *mut c_void,
+                            &mut ch_kv as *mut _ as *mut c_void,
+                            &mut ch_sc as *mut _ as *mut c_void,
+                            &mut cnorm_p as *mut _ as *mut c_void,
+                            &mut out_l as *mut _ as *mut c_void,
+                            &mut sp_i as *mut _ as *mut c_void,
+                            &mut nt_i as *mut _ as *mut c_void,
+                            &mut hd_i as *mut _ as *mut c_void,
+                            &mut eps as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
+            if (start_pos + nt) % 2 == 1 {
+                let off = (nt - 1) * hd * 4;
+                let kv_ref = self.kv_slot(kv_slot_idx);
+                kv_ref.state_kv_r2[kv_slot].copy_from_dev_async(
+                    0,
+                    comp_kv_all_p + off as u64,
+                    hd * 4,
+                    &self.stream,
+                )?;
+                kv_ref.state_score_r2[kv_slot].copy_from_dev_async(
+                    0,
+                    comp_score_all_p + off as u64,
+                    hd * 4,
+                    &self.stream,
+                )?;
+            }
+        } else if n_out > 0 {
+            self.rms_norm(
+                comp_kv_all_p,
+                self.weight_bufs[cnorm.buf_idx].as_device_ptr(),
+                comp_latent_all_p,
+                n_out,
+                hd,
+            )?;
+        }
+
+        if n_out > 0 {
+            self.matmul(ik_w, comp_latent_all_p, ik_all_p, n_out, false)?;
+            self.rms_norm(
+                ik_all_p,
+                self.weight_bufs[ik_n.buf_idx].as_device_ptr(),
+                ik_all_p,
+                n_out,
+                idx_dim,
+            )?;
+            self.stream.synchronize()?;
+            {
+                // SAFETY: stream synchronized before writing pin_comp_pos; n_out <= nt <= max_chunk.
+                let cp_sl = unsafe { pin_mut_slice::<i32>(&mut self.pin_comp_pos, n_out) };
+                for (b, slot) in cp_sl.iter_mut().enumerate() {
+                    *slot = ((start_blocks + b) * ratio) as i32;
+                }
+                self.dev_comp_pos.upload_at_async(0, cp_sl, &self.stream)?;
+            }
+            self.apply_rope(
+                ik_all_p,
+                self.dev_comp_pos.as_device_ptr(),
+                n_out,
+                1,
+                idx_dim,
+                idx_dim - self.cfg.n_rot,
+                true,
+                1.0,
+            )?;
+            self.apply_rope(
+                comp_latent_all_p,
+                self.dev_comp_pos.as_device_ptr(),
+                n_out,
+                1,
+                hd,
+                n_nope,
+                true,
+                1.0,
+            )?;
+            let mut comp_p = comp_latent_all_p;
+            let mut ik_p = ik_all_p;
+            let mut cc_p = self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
+            let mut first_row = start_blocks as i32;
+            let mut n_blk_i = n_out as i32;
+            let mut hd_i = hd as i32;
+            let mut id_i = idx_dim as i32;
+            let mut st_i = DSV41_COMP_STRIDE as i32;
+            // SAFETY: device pointers and strides match k_pack_comp_cache_f16 ABI.
+            unsafe {
+                self.kernels.pack_comp_cache_f16.launch(
+                    (div_ceil(n_out * DSV41_COMP_STRIDE, 256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut comp_p as *mut _ as *mut c_void,
+                        &mut ik_p as *mut _ as *mut c_void,
+                        &mut cc_p as *mut _ as *mut c_void,
+                        &mut first_row as *mut _ as *mut c_void,
+                        &mut n_blk_i as *mut _ as *mut c_void,
+                        &mut hd_i as *mut _ as *mut c_void,
+                        &mut id_i as *mut _ as *mut c_void,
+                        &mut st_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+        }
+        let comp_us = t0_comp.elapsed().as_micros() as u64;
+        if self.profile_phases {
+            self.stats.trunk_us += comp_us;
+        }
+        self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(comp_us);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_hoisted_prefill_layer(
         &mut self,
@@ -2965,7 +3209,9 @@ impl Dsv41Runtime {
         let kq_scale = 1.0f32 / (hd as f32).sqrt();
         let ratio = self.cfg.compress_ratios[il] as usize;
         let comp_rope = ratio != 0;
-        let has_kv_src = ratio != 0 && self.cfg.kv_src[il] as usize == il;
+        let has_kv_src = ratio != 0
+            && self.cfg.kv_src[il] as usize == il
+            && !(il == DSV41_YOCO_SPLIT_LAYER && self.active_prefill_skip_l20_comp);
         let has_topk_src = ratio != 0 && self.cfg.topk_src[il] as usize == il;
         let pick_blk = has_topk_src && self.cfg.cand_src == il as i32;
         let total_comp_end = if ratio != 0 { (start_pos + nt) / ratio } else { 0 };
@@ -4213,6 +4459,18 @@ impl Dsv41Runtime {
                 d,
                 &self.stream,
             )?;
+            if self.cassette_active {
+                if let Some(ref cb_buf) = self.layers[il].cassette_bias {
+                    self.compact_shortlist_ptx.add_cassette_bias_f32(
+                        self.oa.as_device_ptr(),
+                        cb_buf.as_device_ptr(),
+                        self.cassette_betas_ptr(s3_t0),
+                        tm,
+                        n_exp,
+                        &self.stream,
+                    )?;
+                }
+            }
             {
                 let mut l_p = self.oa.as_device_ptr();
                 let mut b_p = exp_probs_b_ptr;
@@ -6033,14 +6291,14 @@ impl Dsv41Runtime {
         let idx_top_k = self.cfg.indexer_top_k;
         let cand_top_k = self.cfg.cand_topk_blocks;
         let dg_target = DecodeGraphTarget::SingleSlot(kv_slot_idx);
-        let span_lora_scales = if self.lora_pair_count > 0
+        let mut span_lora_scales = if self.lora_pair_count > 0
             && self.pending_row_lora_scales.len() == span_len
         {
             core::mem::take(&mut self.pending_row_lora_scales)
         } else {
             Vec::new()
         };
-        let span_proj_scales = if self.ortho_proj_active_layers > 0
+        let mut span_proj_scales = if self.ortho_proj_active_layers > 0
             && self.pending_row_proj_scales.len() == span_len
         {
             let v = core::mem::take(&mut self.pending_row_proj_scales);
@@ -6050,6 +6308,14 @@ impl Dsv41Runtime {
             v
         } else {
             self.pending_row_proj_scales.clear();
+            Vec::new()
+        };
+        let mut span_cassette_betas = if self.cassette_active_layers > 0
+            && self.pending_row_cassette_betas.len() == span_len
+        {
+            core::mem::take(&mut self.pending_row_cassette_betas)
+        } else {
+            self.pending_row_cassette_betas.clear();
             Vec::new()
         };
 
@@ -6075,10 +6341,10 @@ impl Dsv41Runtime {
                 off += len;
             }
         }
-        let n_chunks = chunk_ranges.len();
+        let mut n_chunks = chunk_ranges.len();
         let slot_bytes = half_chunk * hc * d * 4;
 
-        let out_slabs = self.build_gpu_out_slabs(span_len)?;
+        let mut out_slabs = self.build_gpu_out_slabs(span_len)?;
 
         Self::dequant_token_embd_rows(
             &self.model,
@@ -6127,8 +6393,8 @@ impl Dsv41Runtime {
             .map(|&(_, len)| vec![0usize; len.div_ceil(ATTN_SUBCHUNK)])
             .collect();
 
-        let span_cap_n = span_len.min(DSPARK_CAPTURE_MAX_M);
-        let span_cap_start = span_len - span_cap_n;
+        let mut span_cap_n = span_len.min(DSPARK_CAPTURE_MAX_M);
+        let mut span_cap_start = span_len - span_cap_n;
         let dspark_active = kv_slot_idx == 0
             && hc == 4
             && (d & 3) == 0
@@ -6147,8 +6413,10 @@ impl Dsv41Runtime {
         let ev_pin_cur_done = self.ctx.new_event()?;
         let ev_moe_done = self.ctx.new_event()?;
         let ev_lora_done = self.ctx.new_event()?;
+        let ev_cassette_done = self.ctx.new_event()?;
         let mut pin_emb_busy = false;
         let mut lora_in_flight = false;
+        let mut cassette_in_flight = false;
 
         let mut pf_prof = PrefillProfileState::new(&self.ctx, false, 0)?;
         let do_prefill_hot_promote = span_len >= 64
@@ -6172,7 +6440,211 @@ impl Dsv41Runtime {
         let ml = scratch.meta_layout;
         let il_lay = scratch.idx_layout;
 
+        let yoco_known_end = self
+            .active_prompt_end_pos
+            .or(if return_logits { Some(start_pos + span_len) } else { None });
+        let yoco_plan = if yoco_known_end.is_some()
+            && self.extract_last_tok_residuals.is_none()
+            && (self.cfg.cand_src < 0 || self.cfg.cand_src as usize >= DSV41_YOCO_SPLIT_LAYER)
+            && self.cfg.kv_src.get(DSV41_YOCO_SPLIT_LAYER).copied() == Some(DSV41_YOCO_SPLIT_LAYER as i32)
+            && self.cfg.topk_src.get(DSV41_YOCO_SPLIT_LAYER).copied() == Some(DSV41_YOCO_SPLIT_LAYER as i32)
+            && self.cfg.engram_index(DSV41_YOCO_SPLIT_LAYER).is_none()
+        {
+            let prompt_end = yoco_known_end.unwrap_or(start_pos + span_len);
+            let prompt_len = prompt_end.saturating_sub(start_pos);
+            let plan = plan_dsv41_yoco_prefill(
+                start_pos,
+                prompt_len,
+                n_layers,
+                self.cfg.sliding_window,
+                self.runtime_cfg.ced_exact_tail_shed,
+                self.runtime_cfg.yoco_prefill_keep,
+                false,
+                false,
+                if dspark_active { DSPARK_CAPTURE_MAX_M } else { 0 },
+            )?;
+            if plan.is_active() && prompt_end >= start_pos + span_len {
+                Some(plan)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut active_span_len = span_len;
+        let mut active_start_pos = start_pos;
+        self.active_prefill_raw_valid_start = 0;
+        self.active_prefill_skip_l20_comp = false;
+
+        let layer_loop_res: Result<(), String> = (|| {
         for il in 0..n_layers {
+            if let Some(plan) = yoco_plan {
+                if il == DSV41_YOCO_SPLIT_LAYER {
+                    let req_start = plan.layer_required_start(il, n_layers);
+                    self.active_prefill_raw_valid_start = req_start;
+                    if req_start > active_start_pos {
+                        for &(c_off, c_len) in &chunk_ranges {
+                            let c_pos = active_start_pos + c_off;
+                            let src_sl = &scratch.span_inp[c_off * hc * d..(c_off + c_len) * hc * d];
+                            self.upload_f32_to_inp_via_pin_emb(
+                                0,
+                                src_sl,
+                                false,
+                                &ev_pin_emb_done,
+                                &mut pin_emb_busy,
+                            )?;
+                            if let Some(ref mut pm) = scratch.pin_meta_h2d {
+                                // SAFETY: pin_meta_h2d[0] holds >= c_len * hc f32s and prior layer streams synchronized.
+                                let dst_pre = unsafe { pin_mut_slice::<f32>(&mut pm[0], c_len * hc) };
+                                dst_pre.copy_from_slice(
+                                    &scratch.span_pre_prev[c_off * hc..(c_off + c_len) * hc],
+                                );
+                                self.pre_prev.upload_at_async(0, dst_pre, &self.stream)?;
+                            } else {
+                                self.pre_prev.upload_at_async(
+                                    0,
+                                    &scratch.span_pre_prev[c_off * hc..(c_off + c_len) * hc],
+                                    &self.stream,
+                                )?;
+                            }
+                            self.run_layer20_comp_only_chunk(kv_slot_idx, c_len, c_pos, 0)?;
+                        }
+                        if pin_emb_busy {
+                            ev_pin_emb_done.synchronize()?;
+                            pin_emb_busy = false;
+                        }
+                        self.stream.synchronize()?;
+                        match plan.layer_active_slice(il, n_layers, active_start_pos, active_span_len) {
+                            None => {
+                                self.ced_yoco_skipped_layers = self
+                                    .ced_yoco_skipped_layers
+                                    .saturating_add((n_layers - il) as u64);
+                                if plan.is_yoco_compact() {
+                                    let kv_mut = self.kv_slot_mut(kv_slot_idx);
+                                    kv_mut.consumer_raw_valid_start = kv_mut
+                                        .consumer_raw_valid_start
+                                        .max(active_start_pos + active_span_len);
+                                }
+                                active_span_len = 0;
+                                break;
+                            }
+                            Some((drop_off, keep_m)) => {
+                                if drop_off > 0 {
+                                    scratch
+                                        .span_inp
+                                        .copy_within(drop_off * hc * d..active_span_len * hc * d, 0);
+                                    scratch
+                                        .span_pre_prev
+                                        .copy_within(drop_off * hc..active_span_len * hc, 0);
+                                    if span_lora_scales.len() == active_span_len {
+                                        span_lora_scales.copy_within(drop_off..active_span_len, 0);
+                                        span_lora_scales.truncate(keep_m);
+                                    }
+                                    if span_proj_scales.len() == active_span_len {
+                                        span_proj_scales.copy_within(drop_off..active_span_len, 0);
+                                        span_proj_scales.truncate(keep_m);
+                                    }
+                                    if span_cassette_betas.len() == active_span_len {
+                                        span_cassette_betas.copy_within(drop_off..active_span_len, 0);
+                                        span_cassette_betas.truncate(keep_m);
+                                    }
+                                    active_start_pos += drop_off;
+                                    active_span_len = keep_m;
+                                    span_cap_n = active_span_len.min(DSPARK_CAPTURE_MAX_M);
+                                    span_cap_start = active_span_len - span_cap_n;
+                                    chunk_ranges.clear();
+                                    let mut off = 0usize;
+                                    while off < active_span_len {
+                                        let len = (active_span_len - off).min(chunk_cap);
+                                        chunk_ranges.push((off, len));
+                                        off += len;
+                                    }
+                                    n_chunks = chunk_ranges.len();
+                                    span_cand_sub_max = chunk_ranges
+                                        .iter()
+                                        .map(|&(_, len)| vec![0usize; len.div_ceil(ATTN_SUBCHUNK)])
+                                        .collect();
+                                    out_slabs = self.build_gpu_out_slabs(active_span_len)?;
+                                    self.active_prefill_skip_l20_comp = true;
+                                    if plan.is_yoco_compact() {
+                                        let kv_mut = self.kv_slot_mut(kv_slot_idx);
+                                        kv_mut.consumer_raw_valid_start = kv_mut
+                                            .consumer_raw_valid_start
+                                            .max(plan.consumer_valid_start);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if il > DSV41_YOCO_SPLIT_LAYER {
+                    self.active_prefill_skip_l20_comp = false;
+                    let req_start = plan.layer_required_start(il, n_layers);
+                    self.active_prefill_raw_valid_start = req_start;
+                    match plan.layer_active_slice(il, n_layers, active_start_pos, active_span_len) {
+                        None => {
+                            self.ced_yoco_skipped_layers = self
+                                .ced_yoco_skipped_layers
+                                .saturating_add((n_layers - il) as u64);
+                            active_span_len = 0;
+                            break;
+                        }
+                        Some((drop_off, _keep_m)) => {
+                            let mut drop_chunks = 0usize;
+                            while drop_chunks + 1 < chunk_ranges.len()
+                                && chunk_ranges[drop_chunks].0 + chunk_ranges[drop_chunks].1 <= drop_off
+                            {
+                                drop_chunks += 1;
+                            }
+                            if drop_chunks > 0 {
+                                let drop_rows = chunk_ranges[drop_chunks].0;
+                                let keep_aligned = active_span_len - drop_rows;
+                                scratch
+                                    .span_inp
+                                    .copy_within(drop_rows * hc * d..active_span_len * hc * d, 0);
+                                scratch
+                                    .span_pre_prev
+                                    .copy_within(drop_rows * hc..active_span_len * hc, 0);
+                                if !scratch.span_topk_idx.is_empty() {
+                                    scratch.span_topk_idx.copy_within(
+                                        drop_rows * idx_top_k..active_span_len * idx_top_k,
+                                        0,
+                                    );
+                                }
+                                if !scratch.span_cand_blocks.is_empty() {
+                                    scratch.span_cand_blocks.copy_within(
+                                        drop_rows * cand_top_k..active_span_len * cand_top_k,
+                                        0,
+                                    );
+                                }
+                                if span_lora_scales.len() == active_span_len {
+                                    span_lora_scales.copy_within(drop_rows..active_span_len, 0);
+                                    span_lora_scales.truncate(keep_aligned);
+                                }
+                                if span_proj_scales.len() == active_span_len {
+                                    span_proj_scales.copy_within(drop_rows..active_span_len, 0);
+                                    span_proj_scales.truncate(keep_aligned);
+                                }
+                                if span_cassette_betas.len() == active_span_len {
+                                    span_cassette_betas.copy_within(drop_rows..active_span_len, 0);
+                                    span_cassette_betas.truncate(keep_aligned);
+                                }
+                                span_cand_sub_max.drain(0..drop_chunks);
+                                chunk_ranges.drain(0..drop_chunks);
+                                for cr in &mut chunk_ranges {
+                                    cr.0 -= drop_rows;
+                                }
+                                n_chunks = chunk_ranges.len();
+                                active_start_pos += drop_rows;
+                                active_span_len = keep_aligned;
+                                span_cap_n = active_span_len.min(DSPARK_CAPTURE_MAX_M);
+                                span_cap_start = active_span_len - span_cap_n;
+                                out_slabs = self.build_gpu_out_slabs(active_span_len)?;
+                            }
+                        }
+                    }
+                }
+            }
             let ratio = self.cfg.compress_ratios[il] as usize;
             let has_topk_src = ratio != 0 && self.cfg.topk_src[il] as usize == il;
             let reuses_prev_topk = ratio != 0 && self.cfg.topk_src[il] as usize != il;
@@ -6223,7 +6695,7 @@ impl Dsv41Runtime {
 
             for c in 0..n_chunks {
                 let (c_off, c_len) = chunk_ranges[c];
-                let c_pos = start_pos + c_off;
+                let c_pos = active_start_pos + c_off;
                 let use_hoisted = !self.debug_stats && self.can_hoist_prefill_layer(il, c_len);
                 let is_pp = can_true_pp && !is_engram_layer && use_hoisted;
 
@@ -6260,7 +6732,7 @@ impl Dsv41Runtime {
                             ev_lora_done.synchronize()?;
                             lora_in_flight = false;
                         }
-                        if span_lora_scales.len() == span_len {
+                        if span_lora_scales.len() == active_span_len {
                             self.pending_row_lora_scales.clear();
                             self.pending_row_lora_scales
                                 .extend_from_slice(&span_lora_scales[c_off..c_off + c_len]);
@@ -6268,6 +6740,21 @@ impl Dsv41Runtime {
                         if self.prepare_lora_scales_for_batch(c_len)? {
                             ev_lora_done.record(&self.stream)?;
                             lora_in_flight = true;
+                        }
+                    }
+                    if self.cassette_active_layers > 0 {
+                        if cassette_in_flight {
+                            ev_cassette_done.synchronize()?;
+                            cassette_in_flight = false;
+                        }
+                        if span_cassette_betas.len() == active_span_len {
+                            self.pending_row_cassette_betas.clear();
+                            self.pending_row_cassette_betas
+                                .extend_from_slice(&span_cassette_betas[c_off..c_off + c_len]);
+                        }
+                        if self.prepare_cassette_betas_for_batch(c_len)? {
+                            ev_cassette_done.record(&self.stream)?;
+                            cassette_in_flight = true;
                         }
                     }
                     {
@@ -6360,7 +6847,7 @@ impl Dsv41Runtime {
                     }
                     if dspark_active && (37..=39).contains(&il) {
                         let ov_lo = c_off.max(span_cap_start);
-                        let ov_hi = (c_off + c_len).min(span_len);
+                        let ov_hi = (c_off + c_len).min(active_span_len);
                         if ov_lo < ov_hi {
                             let local_src_off = ov_lo - c_off;
                             let dst_tok_off = ov_lo - span_cap_start;
@@ -6586,7 +7073,7 @@ impl Dsv41Runtime {
                             ev_lora_done.synchronize()?;
                             lora_in_flight = false;
                         }
-                        if span_lora_scales.len() == span_len {
+                        if span_lora_scales.len() == active_span_len {
                             self.pending_row_lora_scales.clear();
                             self.pending_row_lora_scales
                                 .extend_from_slice(&span_lora_scales[c_off..c_off + c_len]);
@@ -6594,6 +7081,21 @@ impl Dsv41Runtime {
                         if self.prepare_lora_scales_for_batch(c_len)? {
                             ev_lora_done.record(&self.stream)?;
                             lora_in_flight = true;
+                        }
+                    }
+                    if self.cassette_active_layers > 0 {
+                        if cassette_in_flight {
+                            ev_cassette_done.synchronize()?;
+                            cassette_in_flight = false;
+                        }
+                        if span_cassette_betas.len() == active_span_len {
+                            self.pending_row_cassette_betas.clear();
+                            self.pending_row_cassette_betas
+                                .extend_from_slice(&span_cassette_betas[c_off..c_off + c_len]);
+                        }
+                        if self.prepare_cassette_betas_for_batch(c_len)? {
+                            ev_cassette_done.record(&self.stream)?;
+                            cassette_in_flight = true;
                         }
                     }
                     {
@@ -6683,7 +7185,7 @@ impl Dsv41Runtime {
                     }
                     if dspark_active && (37..=39).contains(&il) {
                         let ov_lo = c_off.max(span_cap_start);
-                        let ov_hi = (c_off + c_len).min(span_len);
+                        let ov_hi = (c_off + c_len).min(active_span_len);
                         if ov_lo < ov_hi {
                             let local_src_off = ov_lo - c_off;
                             let dst_tok_off = ov_lo - span_cap_start;
@@ -6957,6 +7459,10 @@ impl Dsv41Runtime {
                 ev_lora_done.synchronize()?;
                 lora_in_flight = false;
             }
+            if cassette_in_flight {
+                ev_cassette_done.synchronize()?;
+                cassette_in_flight = false;
+            }
             self.stream.synchronize()?;
 
             let t_moe = Instant::now();
@@ -7049,13 +7555,13 @@ impl Dsv41Runtime {
             let cpu_waves = split_cpu_moe_waves(&cpu_pair_lens, CPU_MOE_WAVE_PAIR_CAP);
             let run_cpu_bg = !cpu_waves.is_empty() && total_gpu_toks > 0;
             let r4_before = self.moe.r4_stats_snapshot();
-            if n_cpu > 0 && scratch.span_cpu_moe_out.len() < span_len * d {
-                scratch.span_cpu_moe_out.resize(span_len * d, 0.0);
+            if n_cpu > 0 && scratch.span_cpu_moe_out.len() < active_span_len * d {
+                scratch.span_cpu_moe_out.resize(active_span_len * d, 0.0);
             }
 
             if total_gpu_toks > 0 {
                 let t_cur_up = Instant::now();
-                self.upload_span_cur_burst(span_len * d, scratch, &ev_pin_cur_done)?;
+                self.upload_span_cur_burst(active_span_len * d, scratch, &ev_pin_cur_done)?;
                 let row_bytes = d * 4;
                 for slab in &out_slabs {
                     // SAFETY: slab.dev_ptr covers slab.n_rows * row_bytes inside a live CudaBuffer idle during Phase 2.
@@ -7080,11 +7586,11 @@ impl Dsv41Runtime {
                 unsafe {
                     self.moe.eval_cpu_jobs_bg(
                         il,
-                        &scratch.span_cur[..span_len * d],
-                        span_len,
+                        &scratch.span_cur[..active_span_len * d],
+                        active_span_len,
                         &self.cpu_misses[w0..w1],
                         clamp,
-                        &mut scratch.span_cpu_moe_out[..span_len * d],
+                        &mut scratch.span_cpu_moe_out[..active_span_len * d],
                         self.pool,
                     );
                 }
@@ -7314,23 +7820,23 @@ impl Dsv41Runtime {
                 let cpu_us = if run_cpu_bg {
                     self.moe.wait_cpu_jobs_bg(self.pool);
                     if cpu_waves.len() > 1 {
-                        if scratch.span_cpu_wave_tmp.len() < span_len * d {
-                            scratch.span_cpu_wave_tmp.resize(span_len * d, 0.0);
+                        if scratch.span_cpu_wave_tmp.len() < active_span_len * d {
+                            scratch.span_cpu_wave_tmp.resize(active_span_len * d, 0.0);
                         }
                         for &(w0, w1) in &cpu_waves[1..] {
                             self.moe.eval_cpu_jobs(
                                 il,
-                                &scratch.span_cur[..span_len * d],
-                                span_len,
+                                &scratch.span_cur[..active_span_len * d],
+                                active_span_len,
                                 &self.cpu_misses[w0..w1],
                                 clamp,
-                                &mut scratch.span_cpu_wave_tmp[..span_len * d],
+                                &mut scratch.span_cpu_wave_tmp[..active_span_len * d],
                                 self.pool,
                             );
                             parallel_add_assign_f32(
                                 self.pool,
-                                &mut scratch.span_cpu_moe_out[..span_len * d],
-                                &scratch.span_cpu_wave_tmp[..span_len * d],
+                                &mut scratch.span_cpu_moe_out[..active_span_len * d],
+                                &scratch.span_cpu_wave_tmp[..active_span_len * d],
                             );
                         }
                     }
@@ -7340,31 +7846,31 @@ impl Dsv41Runtime {
                     let (w0, w1) = cpu_waves[0];
                     self.moe.eval_cpu_jobs(
                         il,
-                        &scratch.span_cur[..span_len * d],
-                        span_len,
+                        &scratch.span_cur[..active_span_len * d],
+                        active_span_len,
                         &self.cpu_misses[w0..w1],
                         clamp,
-                        &mut scratch.span_cpu_moe_out[..span_len * d],
+                        &mut scratch.span_cpu_moe_out[..active_span_len * d],
                         self.pool,
                     );
                     if cpu_waves.len() > 1 {
-                        if scratch.span_cpu_wave_tmp.len() < span_len * d {
-                            scratch.span_cpu_wave_tmp.resize(span_len * d, 0.0);
+                        if scratch.span_cpu_wave_tmp.len() < active_span_len * d {
+                            scratch.span_cpu_wave_tmp.resize(active_span_len * d, 0.0);
                         }
                         for &(w0, w1) in &cpu_waves[1..] {
                             self.moe.eval_cpu_jobs(
                                 il,
-                                &scratch.span_cur[..span_len * d],
-                                span_len,
+                                &scratch.span_cur[..active_span_len * d],
+                                active_span_len,
                                 &self.cpu_misses[w0..w1],
                                 clamp,
-                                &mut scratch.span_cpu_wave_tmp[..span_len * d],
+                                &mut scratch.span_cpu_wave_tmp[..active_span_len * d],
                                 self.pool,
                             );
                             parallel_add_assign_f32(
                                 self.pool,
-                                &mut scratch.span_cpu_moe_out[..span_len * d],
-                                &scratch.span_cpu_wave_tmp[..span_len * d],
+                                &mut scratch.span_cpu_moe_out[..active_span_len * d],
+                                &scratch.span_cpu_wave_tmp[..active_span_len * d],
                             );
                         }
                     }
@@ -7387,7 +7893,7 @@ impl Dsv41Runtime {
                     .as_ref()
                     .map_or(self.pin_moe_out.bytes(), |b| b.bytes());
                 let pin_rows_cap = (self.pin_moe_out.bytes().min(s1_bytes) / row_bytes).max(1);
-                let n_stripes = span_len.div_ceil(pin_rows_cap);
+                let n_stripes = active_span_len.div_ceil(pin_rows_cap);
 
                 ev_moe_done.record(&self.stream)?;
                 self.stream_d2h.wait_event(&ev_moe_done)?;
@@ -7398,16 +7904,16 @@ impl Dsv41Runtime {
                     .as_mut()
                     .map_or(buf0_ptr, |b| b.as_mut_ptr() as *mut f32);
 
-                let first_take = span_len.min(pin_rows_cap);
+                let first_take = active_span_len.min(pin_rows_cap);
                 self.enqueue_ffn_stripe_d2h(&out_slabs, 0, first_take, buf0_ptr, &ev_ffn_d2h[0])?;
 
                 for si in 0..n_stripes {
                     let r0 = si * pin_rows_cap;
-                    let take = (span_len - r0).min(pin_rows_cap);
+                    let take = (active_span_len - r0).min(pin_rows_cap);
                     let slot = if has_s1 { si & 1 } else { 0 };
                     if has_s1 && si + 1 < n_stripes {
                         let next_r0 = (si + 1) * pin_rows_cap;
-                        let next_take = (span_len - next_r0).min(pin_rows_cap);
+                        let next_take = (active_span_len - next_r0).min(pin_rows_cap);
                         let next_slot = slot ^ 1;
                         let next_ptr = if next_slot == 0 { buf0_ptr } else { buf1_ptr };
                         self.enqueue_ffn_stripe_d2h(
@@ -7447,7 +7953,7 @@ impl Dsv41Runtime {
                         let mode = self.ortho_proj_mode;
                         for tok_off in 0..take {
                             let global_r = r0 + tok_off;
-                            let ps = if span_proj_scales.len() == span_len {
+                            let ps = if span_proj_scales.len() == active_span_len {
                                 span_proj_scales[global_r]
                             } else {
                                 self.default_proj_scale
@@ -7466,7 +7972,7 @@ impl Dsv41Runtime {
                     }
                     if !has_s1 && si + 1 < n_stripes {
                         let next_r0 = (si + 1) * pin_rows_cap;
-                        let next_take = (span_len - next_r0).min(pin_rows_cap);
+                        let next_take = (active_span_len - next_r0).min(pin_rows_cap);
                         self.enqueue_ffn_stripe_d2h(
                             &out_slabs,
                             next_r0,
@@ -7478,26 +7984,26 @@ impl Dsv41Runtime {
                 }
             } else {
                 let cpu_sl = if n_cpu > 0 {
-                    Some(&scratch.span_cpu_moe_out[..span_len * d])
+                    Some(&scratch.span_cpu_moe_out[..active_span_len * d])
                 } else {
                     None
                 };
                 cpu_combine_and_hc_post_inplace(
-                    &scratch.span_shexp[..span_len * d],
+                    &scratch.span_shexp[..active_span_len * d],
                     None,
                     cpu_sl,
-                    &mut scratch.span_inp[..span_len * hc * d],
-                    &scratch.span_ffn_post[..span_len * hc],
-                    &scratch.span_ffn_comb[..span_len * hc * hc],
-                    span_len,
+                    &mut scratch.span_inp[..active_span_len * hc * d],
+                    &scratch.span_ffn_post[..active_span_len * hc],
+                    &scratch.span_ffn_comb[..active_span_len * hc * hc],
+                    active_span_len,
                     hc,
                     d,
                     Some(self.pool),
                 );
                 if let Some(ref lb) = self.layers[il].ortho_proj_host {
                     let mode = self.ortho_proj_mode;
-                    for r in 0..span_len {
-                        let ps = if span_proj_scales.len() == span_len {
+                    for r in 0..active_span_len {
+                        let ps = if span_proj_scales.len() == active_span_len {
                             span_proj_scales[r]
                         } else {
                             self.default_proj_scale
@@ -7541,6 +8047,14 @@ impl Dsv41Runtime {
                 self.stats.moe_us += t_moe.elapsed().as_micros() as u64;
             }
         }
+        Ok(())
+        })();
+        self.active_prefill_raw_valid_start = 0;
+        self.active_prefill_skip_l20_comp = false;
+        layer_loop_res?;
+        if dspark_active && active_span_len > 0 {
+            self.dspark_captured_tokens = span_cap_n;
+        }
 
         if do_prefill_hot_promote
             && !should_protect_warm_decode_from_prefill_scan(
@@ -7572,8 +8086,11 @@ impl Dsv41Runtime {
         }
 
         let t_head = Instant::now();
-        let last_inp = &scratch.span_inp[(span_len - 1) * hc * d..span_len * hc * d];
-        let last_pre = &scratch.span_pre_prev[(span_len - 1) * hc..span_len * hc];
+        if active_span_len == 0 {
+            return Err("forward_single_span_layer_major: return_logits requested on shed span".to_string());
+        }
+        let last_inp = &scratch.span_inp[(active_span_len - 1) * hc * d..active_span_len * hc * d];
+        let last_pre = &scratch.span_pre_prev[(active_span_len - 1) * hc..active_span_len * hc];
         self.upload_f32_to_inp_via_pin_emb(0, last_inp, false, &ev_pin_emb_done, &mut pin_emb_busy)?;
         if let Some(ref mut pm) = scratch.pin_meta_h2d {
             // SAFETY: pin_meta_h2d[0] holds >= hc f32s and prior layer streams synchronized.
@@ -7635,6 +8152,13 @@ impl Dsv41Runtime {
         } else {
             Vec::new()
         };
+        let all_cassette_betas = if self.cassette_active_layers > 0
+            && self.pending_row_cassette_betas.len() == tokens.len()
+        {
+            core::mem::take(&mut self.pending_row_cassette_betas)
+        } else {
+            Vec::new()
+        };
         let max_lm_span = spans
             .iter()
             .filter(|sp| sp.len > self.max_chunk)
@@ -7646,6 +8170,10 @@ impl Dsv41Runtime {
         } else {
             None
         };
+        let prev_prompt_end = self.active_prompt_end_pos;
+        if return_logits {
+            self.active_prompt_end_pos = Some(start_pos + tokens.len());
+        }
         let res = (|| -> Result<Option<Dsv41HeadOutput>, String> {
             let mut out = None;
             for (si, sp) in spans.iter().enumerate() {
@@ -7662,6 +8190,11 @@ impl Dsv41Runtime {
                     self.pending_row_proj_scales.clear();
                     self.pending_row_proj_scales
                         .extend_from_slice(&all_proj_scales[sp.offset..sp.offset + sp.len]);
+                }
+                if all_cassette_betas.len() == tokens.len() {
+                    self.pending_row_cassette_betas.clear();
+                    self.pending_row_cassette_betas
+                        .extend_from_slice(&all_cassette_betas[sp.offset..sp.offset + sp.len]);
                 }
                 out = if sp.len <= self.max_chunk {
                     self.forward_chunk_impl_slot_readout(
@@ -7691,6 +8224,7 @@ impl Dsv41Runtime {
             }
             Ok(out)
         })();
+        self.active_prompt_end_pos = prev_prompt_end;
         if scratch_opt.is_some() {
             let _ = self.stream.synchronize();
             let _ = self.stream_pcie.synchronize();
@@ -7736,20 +8270,26 @@ impl Dsv41Runtime {
                 .forward_span_layer_major(tokens, full_history, pos0, true)?
                 .ok_or_else(|| "empty token slice".to_string());
         }
-        let mut off = 0usize;
-        let mut out_logits = None;
-        while off < tokens.len() {
-            let take = (tokens.len() - off).min(self.max_chunk);
-            let is_last = off + take == tokens.len();
-            let pos0 = self.kv.seq_len;
-            out_logits = self.forward_chunk(
-                &tokens[off..off + take],
-                full_history,
-                pos0,
-                is_last,
-            )?;
-            off += take;
-        }
-        out_logits.ok_or_else(|| "empty token slice".to_string())
+        let prev_prompt_end = self.active_prompt_end_pos;
+        self.active_prompt_end_pos = Some(self.kv.seq_len + tokens.len());
+        let res = (|| -> Result<Vec<f32>, String> {
+            let mut off = 0usize;
+            let mut out_logits = None;
+            while off < tokens.len() {
+                let take = (tokens.len() - off).min(self.max_chunk);
+                let is_last = off + take == tokens.len();
+                let pos0 = self.kv.seq_len;
+                out_logits = self.forward_chunk(
+                    &tokens[off..off + take],
+                    full_history,
+                    pos0,
+                    is_last,
+                )?;
+                off += take;
+            }
+            out_logits.ok_or_else(|| "empty token slice".to_string())
+        })();
+        self.active_prompt_end_pos = prev_prompt_end;
+        res
     }
 }

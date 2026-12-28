@@ -873,6 +873,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
             h_finals: Vec::new(),
             logits: Vec::new(),
             compact_wires: Vec::new(),
+            argmax_ids: Vec::new(),
             checkpoints: BTreeMap::new(),
             timings: GpuStepTimings::default(),
         });
@@ -2107,6 +2108,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
         h_finals,
         logits: logits_out,
         compact_wires: Vec::new(),
+        argmax_ids: Vec::new(),
         checkpoints: BTreeMap::new(),
         timings,
     })

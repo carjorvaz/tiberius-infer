@@ -24,9 +24,10 @@ use ti_sched::{DraftCandidate, LogitRow, SamplingParams, SuffixDrafter};
 use crate::attn::AttnPrecision;
 use crate::dfly2::{DflyAdaptiveController, DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
 use crate::gguf::config::{
-    DFly21QuantMode, Hy4GgufConfig, Hy4GgufRuntimeConfig, Hy4GgufTensorMap,
+    DFly21QuantMode, Hy4GgufConfig, Hy4GgufDecodeGraphKey, Hy4GgufRuntimeConfig, Hy4GgufTensorMap,
 };
 use crate::gguf::dfly21::DFly21Config;
+use crate::gguf::engram_cache::{EngramCacheStats, EngramNode1Cache};
 use crate::gguf::ptx::{Hy4gMoeFmt, Hy4gMoeGroupDesc};
 use crate::gpu_runtime::{BatchTokenStep, Hy4PhaseTelemetry, ATTN_SUBCHUNK, DEFAULT_PREFILL_CHUNK};
 use crate::profile::{save_expert_profile, StepProfile};
@@ -75,6 +76,8 @@ pub struct Hy4GgufRuntimeOptions {
     pub deterministic: bool,
     pub strict_node0: bool,
     pub prec: AttnPrecision,
+    pub engram_node1_cache_mb: usize,
+    pub gpu_greedy_argmax: bool,
 }
 
 impl Default for Hy4GgufRuntimeOptions {
@@ -114,8 +117,17 @@ impl Default for Hy4GgufRuntimeOptions {
                 kv_q8: true,
                 fp16_act: false,
             },
+            engram_node1_cache_mb: env_cfg.engram_node1_cache_mb,
+            gpu_greedy_argmax: env_cfg.gpu_greedy_argmax,
         }
     }
+}
+
+pub(super) struct Hy4GgufDecodeGraphSet {
+    pub(super) attn_or_dense: Vec<Option<CudaGraphExec>>,
+    pub(super) moe_part_a: Vec<Option<CudaGraphExec>>,
+    pub(super) moe_part_b: Vec<Option<CudaGraphExec>>,
+    pub(super) moe_part_c: Vec<Option<CudaGraphExec>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -306,10 +318,12 @@ pub struct Hy4GgufRuntime {
     pub(super) tensors: Hy4GgufTensorMap,
     pub(super) gguf: GgufModel,
     pub(super) engram: Option<GgufEngramReader>,
+    pub(super) engram_cache: Option<EngramNode1Cache>,
     pub(super) pool: PinnedWorkerPool,
     pub(super) kv_pool: PagedKvPool,
     pub(super) prec: AttnPrecision,
     pub(super) use_cuda_graphs: bool,
+    pub(super) gpu_greedy_argmax: bool,
     pub(super) max_chunk: usize,
     pub(super) max_kv_tokens: usize,
     pub(super) hist1024_sampling: bool,
@@ -451,6 +465,10 @@ pub struct Hy4GgufRuntime {
     pub(super) h_gpu_tok_idx: CudaPinnedBuffer,
     pub(super) h_gpu_tok_w: CudaPinnedBuffer,
     pub(super) h_compact_wire: CudaPinnedBuffer,
+    pub(super) h_argmax: CudaPinnedBuffer,
+    pub(super) decode_graphs: LruGraphCache<Hy4GgufDecodeGraphKey, Hy4GgufDecodeGraphSet>,
+    pub(super) decode_graph_hits: u64,
+    pub(super) decode_graph_captures: u64,
 
     pub(super) ortho_layers: Vec<Option<DeviceOrthoProjLayer>>,
     pub(super) ortho_half_space: bool,
@@ -510,6 +528,7 @@ impl Drop for Hy4GgufRuntime {
         let _ = self.stream.synchronize();
         let _ = self.stream_d2h.synchronize();
         let _ = self.stream_vprom.synchronize();
+        let _ = self.decode_graphs.clear_synced(&self.stream);
         if let Some(ref mut dfly) = self.dfly {
             let _ = dfly.body_graphs.clear_synced(&self.stream);
         }
@@ -590,6 +609,46 @@ impl Hy4GgufRuntime {
     #[inline]
     pub fn set_hist1024_sampling(&mut self, enable: bool) {
         self.hist1024_sampling = enable;
+    }
+
+    #[inline]
+    pub fn gpu_greedy_argmax(&self) -> bool {
+        self.gpu_greedy_argmax
+    }
+
+    #[inline]
+    pub fn set_gpu_greedy_argmax(&mut self, enable: bool) {
+        self.gpu_greedy_argmax = enable;
+    }
+
+    #[inline]
+    pub fn use_cuda_graphs(&self) -> bool {
+        self.use_cuda_graphs
+    }
+
+    #[inline]
+    pub fn set_use_cuda_graphs(&mut self, enable: bool) {
+        self.use_cuda_graphs = enable;
+    }
+
+    #[inline]
+    pub fn decode_graph_cache_len(&self) -> usize {
+        self.decode_graphs.len()
+    }
+
+    #[inline]
+    pub fn decode_graph_hits(&self) -> u64 {
+        self.decode_graph_hits
+    }
+
+    #[inline]
+    pub fn decode_graph_captures(&self) -> u64 {
+        self.decode_graph_captures
+    }
+
+    #[inline]
+    pub fn engram_cache_stats(&self) -> Option<EngramCacheStats> {
+        self.engram_cache.as_ref().map(EngramNode1Cache::stats)
     }
 
     #[inline]

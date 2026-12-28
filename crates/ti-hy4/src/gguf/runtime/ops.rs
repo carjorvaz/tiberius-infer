@@ -12,7 +12,7 @@ use ti_engram::engram_hash;
 use ti_format::gguf::GgmlType;
 use ti_kv::{KvDtype, KV_BLOCK_SIZE};
 
-use crate::gguf::config::Hy4GgufFfnTensors;
+use crate::gguf::config::{hy4g_group_cpu_moe_pairs, Hy4GgufFfnTensors};
 use crate::gguf::ptx::{Hy4gMoeFmt, Hy4gMoeGroupDesc};
 
 use super::init::{align_up, read_gguf_slice_at};
@@ -517,6 +517,7 @@ impl Hy4GgufRuntime {
         m: usize,
         max_pos: i32,
         theta: f32,
+        max_g_override: Option<usize>,
     ) -> Result<bool, String> {
         let max_blocks = self.kv_pool.max_dsa_blocks;
         self.launch_linear_f32(
@@ -635,10 +636,13 @@ impl Hy4GgufRuntime {
             )?;
         }
 
-        let max_g_active = ((max_pos as usize) + 1)
-            .div_ceil(self.cfg.idx_kpool)
-            .min(self.idx_max_g)
-            .max(1);
+        let max_g_active = match max_g_override {
+            Some(mg) => mg.min(self.idx_max_g).max(1),
+            None => ((max_pos as usize) + 1)
+                .div_ceil(self.cfg.idx_kpool)
+                .min(self.idx_max_g)
+                .max(1),
+        };
         let n_top = (self.cfg.idx_topk / self.cfg.idx_kpool)
             .saturating_sub(1)
             .max(1);
@@ -909,11 +913,20 @@ impl Hy4GgufRuntime {
                     core::slice::from_raw_parts_mut(self.h_eng_valid.as_mut_ptr(), need_cols),
                 )
             };
-            reader.fetch_dequant_f32(
-                &self.scratch_eng_row_ids[..need_cols],
-                &self.scratch_eng_valid_u8[..need_cols],
-                raw_f32,
-            )?;
+            if let Some(ref mut cache) = self.engram_cache {
+                cache.fetch_dequant_f32(
+                    reader,
+                    &self.scratch_eng_row_ids[..need_cols],
+                    &self.scratch_eng_valid_u8[..need_cols],
+                    raw_f32,
+                )?;
+            } else {
+                reader.fetch_dequant_f32(
+                    &self.scratch_eng_row_ids[..need_cols],
+                    &self.scratch_eng_valid_u8[..need_cols],
+                    raw_f32,
+                )?;
+            }
             valid_u8.copy_from_slice(&self.scratch_eng_valid_u8[..need_cols]);
             self.d_eng_raw.upload_at_async(0, raw_f32, &self.stream)?;
             self.d_eng_valid
@@ -982,7 +995,7 @@ impl Hy4GgufRuntime {
     }
 
     pub(super) fn launch_layer_dense_ffn(
-        &mut self,
+        &self,
         il: usize,
         x_dev: CUdeviceptr,
         m: usize,
@@ -1061,267 +1074,218 @@ impl Hy4GgufRuntime {
         )
     }
 
-    pub(super) fn launch_layer_moe_ffn(
-        &mut self,
+    pub(super) fn launch_layer_moe_part_a_gpu(
+        &self,
+        il: usize,
+        x_dev: CUdeviceptr,
+        m: usize,
+        steer_bias_ptr: CUdeviceptr,
+        steer_strength: f32,
+    ) -> Result<(), String> {
+        let layer = self.layers[il];
+        let (Some(rg), Some(rd), Some(sg), Some(su)) = (
+            layer.router_gate,
+            layer.routed_down,
+            layer.sh_gate,
+            layer.sh_up,
+        ) else {
+            return Err(format!("missing LatentMoE Part-A handles at layer {il}"));
+        };
+        let top_k = self.cfg.top_k;
+        let ne = self.cfg.n_experts;
+        self.launch_hc_pre(
+            &layer.mlp_hc,
+            x_dev,
+            2 * self.cfg.hc_mult,
+            self.d_cur.as_device_ptr(),
+            self.d_post.as_device_ptr(),
+            m,
+        )?;
+        let cur_q8_opt = if (m < HY4G_CUBLAS_MIN_M || self.cublas.is_none())
+            && (needs_q8_1_linear(rg.ty)
+                || needs_q8_1_linear(rd.ty)
+                || needs_q8_1_linear(sg.ty)
+                || needs_q8_1_linear(su.ty))
+        {
+            self.kernels.gguf.quantize_q8_1(
+                self.d_cur.as_device_ptr(),
+                self.d_q8_act.as_device_ptr(),
+                m,
+                self.cfg.hidden,
+                &self.stream,
+            )?;
+            Some(self.d_q8_act.as_device_ptr())
+        } else {
+            None
+        };
+        self.launch_linear_f32(
+            &rg,
+            self.d_cur.as_device_ptr(),
+            cur_q8_opt,
+            false,
+            self.d_router_logits.as_device_ptr(),
+            m,
+            &self.stream,
+        )?;
+        let cur_f16_ready = m >= HY4G_CUBLAS_MIN_M
+            && self.cublas.is_some()
+            && rg.rows.saturating_mul(rg.cols) <= self.max_w_f16_elems;
+        self.kernels.gguf.router_topk_warp(
+            self.d_router_logits.as_device_ptr(),
+            layer.router_bias_ptr,
+            steer_bias_ptr,
+            steer_strength,
+            self.d_eids.as_device_ptr(),
+            self.d_ew.as_device_ptr(),
+            ne,
+            top_k,
+            self.cfg.routed_scale,
+            m,
+            &self.stream,
+        )?;
+        self.launch_linear_f32(
+            &rd,
+            self.d_cur.as_device_ptr(),
+            cur_q8_opt,
+            cur_f16_ready,
+            self.d_z_in.as_device_ptr(),
+            m,
+            &self.stream,
+        )
+    }
+
+    pub(super) fn launch_layer_moe_d2h_async(&mut self, m: usize) -> Result<(), String> {
+        let n_pairs = m * self.cfg.top_k;
+        let lat = self.cfg.latent_dim;
+        self.ev_router_ready.record(&self.stream)?;
+        self.stream_d2h.wait_event(&self.ev_router_ready)?;
+        // SAFETY: disjoint pinned staging buffers hold >= max_chunk * top_k and max_chunk * latent_dim elements.
+        let (eids_h, ew_h, zin_h) = unsafe {
+            (
+                core::slice::from_raw_parts_mut(
+                    self.h_eids.as_mut_ptr() as *mut i32,
+                    n_pairs,
+                ),
+                core::slice::from_raw_parts_mut(self.h_ew.as_mut_ptr() as *mut f32, n_pairs),
+                core::slice::from_raw_parts_mut(
+                    self.h_z_in.as_mut_ptr() as *mut f32,
+                    m * lat,
+                ),
+            )
+        };
+        self.d_eids
+            .download_at_async(0, eids_h, &self.stream_d2h)?;
+        self.d_ew.download_at_async(0, ew_h, &self.stream_d2h)?;
+        self.d_z_in
+            .download_at_async(0, zin_h, &self.stream_d2h)?;
+        self.ev_d2h_done.record(&self.stream_d2h)
+    }
+
+    pub(super) fn launch_layer_moe_part_b_shared_gpu(
+        &self,
+        il: usize,
+        m: usize,
+    ) -> Result<(), String> {
+        let layer = self.layers[il];
+        let (Some(rg), Some(rd), Some(sg), Some(su), Some(sd)) = (
+            layer.router_gate,
+            layer.routed_down,
+            layer.sh_gate,
+            layer.sh_up,
+            layer.sh_down,
+        ) else {
+            return Err(format!("missing LatentMoE Part-B handles at layer {il}"));
+        };
+        let lat = self.cfg.latent_dim;
+        let cur_q8_opt = if (m < HY4G_CUBLAS_MIN_M || self.cublas.is_none())
+            && (needs_q8_1_linear(rg.ty)
+                || needs_q8_1_linear(rd.ty)
+                || needs_q8_1_linear(sg.ty)
+                || needs_q8_1_linear(su.ty))
+        {
+            Some(self.d_q8_act.as_device_ptr())
+        } else {
+            None
+        };
+        let cur_f16_ready = m >= HY4G_CUBLAS_MIN_M
+            && self.cublas.is_some()
+            && rg.rows.saturating_mul(rg.cols) <= self.max_w_f16_elems;
+        self.launch_linear_f32(
+            &sg,
+            self.d_cur.as_device_ptr(),
+            cur_q8_opt,
+            cur_f16_ready,
+            self.d_mlp_g.as_device_ptr(),
+            m,
+            &self.stream,
+        )?;
+        self.launch_linear_f32(
+            &su,
+            self.d_cur.as_device_ptr(),
+            cur_q8_opt,
+            cur_f16_ready,
+            self.d_mlp_u.as_device_ptr(),
+            m,
+            &self.stream,
+        )?;
+        self.kernels.gguf.swiglu_unclamped(
+            self.d_mlp_g.as_device_ptr(),
+            self.d_mlp_u.as_device_ptr(),
+            self.d_mlp_g.as_device_ptr(),
+            m * lat,
+            &self.stream,
+        )?;
+        self.launch_linear_f32(
+            &sd,
+            self.d_mlp_g.as_device_ptr(),
+            None,
+            false,
+            self.d_mlp_h.as_device_ptr(),
+            m,
+            &self.stream,
+        )
+    }
+
+    pub(super) fn launch_layer_moe_part_c_gpu(
+        &self,
         il: usize,
         x_dev: CUdeviceptr,
         m: usize,
     ) -> Result<(), String> {
         let layer = self.layers[il];
-        let (Some(ml), Some(rg), Some(rd), Some(ru), Some(sg), Some(su), Some(sd)) = (
-            layer.moe_layer_idx,
-            layer.router_gate,
-            layer.routed_down,
-            layer.routed_up,
-            layer.sh_gate,
-            layer.sh_up,
-            layer.sh_down,
-        ) else {
-            return Err(format!("missing LatentMoE handles at layer {il}"));
+        let Some(ru) = layer.routed_up else {
+            return Err(format!("missing LatentMoE Part-C routed_up at layer {il}"));
         };
+        self.launch_linear_f32(
+            &ru,
+            self.d_z_out.as_device_ptr(),
+            None,
+            false,
+            self.d_cur.as_device_ptr(),
+            m,
+            &self.stream,
+        )?;
+        self.launch_hc_post(
+            self.d_cur.as_device_ptr(),
+            self.d_mlp_h.as_device_ptr(),
+            layer.post_ffw_norm_ptr,
+            x_dev,
+            self.d_post.as_device_ptr(),
+            m,
+        )
+    }
 
-        let hc_d = self.cfg.hc_mult * self.cfg.hidden;
-        let sub_cap = HY4G_MAX_BATCH.min(self.max_chunk);
+    pub(super) fn finish_layer_moe_routed_host(
+        &mut self,
+        il: usize,
+        ml: usize,
+        m: usize,
+    ) -> Result<(), String> {
         let top_k = self.cfg.top_k;
         let lat = self.cfg.latent_dim;
         let ffe = self.cfg.ff_exp;
         let ne = self.cfg.n_experts;
         let n_pairs = m * top_k;
-
-        let (steer_bias_ptr, steer_strength) = if self.batch_has_nonzero_steer {
-            if let Some(ref sb) = self.d_steer_bias {
-                let off = (ml * ne * 4) as u64;
-                let s = self
-                    .batch_steer_strengths
-                    .first()
-                    .copied()
-                    .unwrap_or(self.default_steer_strength);
-                (sb.as_device_ptr() + off, s)
-            } else {
-                (0u64, 0.0f32)
-            }
-        } else {
-            (0u64, 0.0f32)
-        };
-
-        let shared_done_pre = m <= sub_cap;
-        if shared_done_pre {
-            self.launch_hc_pre(
-                &layer.mlp_hc,
-                x_dev,
-                2 * self.cfg.hc_mult,
-                self.d_cur.as_device_ptr(),
-                self.d_post.as_device_ptr(),
-                m,
-            )?;
-            let cur_q8_opt = if (m < HY4G_CUBLAS_MIN_M || self.cublas.is_none())
-                && (needs_q8_1_linear(rg.ty)
-                    || needs_q8_1_linear(rd.ty)
-                    || needs_q8_1_linear(sg.ty)
-                    || needs_q8_1_linear(su.ty))
-            {
-                self.kernels.gguf.quantize_q8_1(
-                    self.d_cur.as_device_ptr(),
-                    self.d_q8_act.as_device_ptr(),
-                    m,
-                    self.cfg.hidden,
-                    &self.stream,
-                )?;
-                Some(self.d_q8_act.as_device_ptr())
-            } else {
-                None
-            };
-            self.launch_linear_f32(
-                &rg,
-                self.d_cur.as_device_ptr(),
-                cur_q8_opt,
-                false,
-                self.d_router_logits.as_device_ptr(),
-                m,
-                &self.stream,
-            )?;
-            let cur_f16_ready = m >= HY4G_CUBLAS_MIN_M
-                && self.cublas.is_some()
-                && rg.rows.saturating_mul(rg.cols) <= self.max_w_f16_elems;
-            self.kernels.gguf.router_topk_warp(
-                self.d_router_logits.as_device_ptr(),
-                layer.router_bias_ptr,
-                steer_bias_ptr,
-                steer_strength,
-                self.d_eids.as_device_ptr(),
-                self.d_ew.as_device_ptr(),
-                ne,
-                top_k,
-                self.cfg.routed_scale,
-                m,
-                &self.stream,
-            )?;
-            self.launch_linear_f32(
-                &rd,
-                self.d_cur.as_device_ptr(),
-                cur_q8_opt,
-                cur_f16_ready,
-                self.d_z_in.as_device_ptr(),
-                m,
-                &self.stream,
-            )?;
-            self.ev_router_ready.record(&self.stream)?;
-            self.stream_d2h.wait_event(&self.ev_router_ready)?;
-            {
-                // SAFETY: disjoint pinned staging buffers hold >= max_chunk * top_k and max_chunk * latent_dim elements.
-                let (eids_h, ew_h, zin_h) = unsafe {
-                    (
-                        core::slice::from_raw_parts_mut(
-                            self.h_eids.as_mut_ptr() as *mut i32,
-                            n_pairs,
-                        ),
-                        core::slice::from_raw_parts_mut(
-                            self.h_ew.as_mut_ptr() as *mut f32,
-                            n_pairs,
-                        ),
-                        core::slice::from_raw_parts_mut(
-                            self.h_z_in.as_mut_ptr() as *mut f32,
-                            m * lat,
-                        ),
-                    )
-                };
-                self.d_eids
-                    .download_at_async(0, eids_h, &self.stream_d2h)?;
-                self.d_ew.download_at_async(0, ew_h, &self.stream_d2h)?;
-                self.d_z_in
-                    .download_at_async(0, zin_h, &self.stream_d2h)?;
-            }
-            self.ev_d2h_done.record(&self.stream_d2h)?;
-
-            self.launch_linear_f32(
-                &sg,
-                self.d_cur.as_device_ptr(),
-                cur_q8_opt,
-                cur_f16_ready,
-                self.d_mlp_g.as_device_ptr(),
-                m,
-                &self.stream,
-            )?;
-            self.launch_linear_f32(
-                &su,
-                self.d_cur.as_device_ptr(),
-                cur_q8_opt,
-                cur_f16_ready,
-                self.d_mlp_u.as_device_ptr(),
-                m,
-                &self.stream,
-            )?;
-            self.kernels.gguf.swiglu_unclamped(
-                self.d_mlp_g.as_device_ptr(),
-                self.d_mlp_u.as_device_ptr(),
-                self.d_mlp_g.as_device_ptr(),
-                m * lat,
-                &self.stream,
-            )?;
-            self.launch_linear_f32(
-                &sd,
-                self.d_mlp_g.as_device_ptr(),
-                None,
-                false,
-                self.d_mlp_h.as_device_ptr(),
-                m,
-                &self.stream,
-            )?;
-        } else {
-            let mut sub0 = 0usize;
-            while sub0 < m {
-                let sub1 = (sub0 + sub_cap).min(m);
-                let sm = sub1 - sub0;
-                let x_sub = x_dev + (sub0 * hc_d * 4) as u64;
-                self.launch_hc_pre(
-                    &layer.mlp_hc,
-                    x_sub,
-                    2 * self.cfg.hc_mult,
-                    self.d_cur.as_device_ptr(),
-                    self.d_post.as_device_ptr(),
-                    sm,
-                )?;
-                let cur_q8_opt = if (sm < HY4G_CUBLAS_MIN_M || self.cublas.is_none())
-                    && (needs_q8_1_linear(rg.ty) || needs_q8_1_linear(rd.ty))
-                {
-                    self.kernels.gguf.quantize_q8_1(
-                        self.d_cur.as_device_ptr(),
-                        self.d_q8_act.as_device_ptr(),
-                        sm,
-                        self.cfg.hidden,
-                        &self.stream,
-                    )?;
-                    Some(self.d_q8_act.as_device_ptr())
-                } else {
-                    None
-                };
-                self.launch_linear_f32(
-                    &rg,
-                    self.d_cur.as_device_ptr(),
-                    cur_q8_opt,
-                    false,
-                    self.d_router_logits.as_device_ptr(),
-                    sm,
-                    &self.stream,
-                )?;
-                let cur_f16_ready = sm >= HY4G_CUBLAS_MIN_M
-                    && self.cublas.is_some()
-                    && rg.rows.saturating_mul(rg.cols) <= self.max_w_f16_elems;
-                let eids_byte_off = sub0 * top_k * 4;
-                let zin_byte_off = sub0 * lat * 4;
-                self.kernels.gguf.router_topk_warp(
-                    self.d_router_logits.as_device_ptr(),
-                    layer.router_bias_ptr,
-                    steer_bias_ptr,
-                    steer_strength,
-                    self.d_eids.as_device_ptr() + eids_byte_off as u64,
-                    self.d_ew.as_device_ptr() + eids_byte_off as u64,
-                    ne,
-                    top_k,
-                    self.cfg.routed_scale,
-                    sm,
-                    &self.stream,
-                )?;
-                self.launch_linear_f32(
-                    &rd,
-                    self.d_cur.as_device_ptr(),
-                    cur_q8_opt,
-                    cur_f16_ready,
-                    self.d_z_in.as_device_ptr() + zin_byte_off as u64,
-                    sm,
-                    &self.stream,
-                )?;
-                self.ev_router_ready.record(&self.stream)?;
-                self.stream_d2h.wait_event(&self.ev_router_ready)?;
-                {
-                    // SAFETY: disjoint pinned slices for sub0..sub1 stay within max_chunk allocations.
-                    let (eids_h, ew_h, zin_h) = unsafe {
-                        (
-                            core::slice::from_raw_parts_mut(
-                                (self.h_eids.as_mut_ptr() as *mut i32).add(sub0 * top_k),
-                                sm * top_k,
-                            ),
-                            core::slice::from_raw_parts_mut(
-                                (self.h_ew.as_mut_ptr() as *mut f32).add(sub0 * top_k),
-                                sm * top_k,
-                            ),
-                            core::slice::from_raw_parts_mut(
-                                (self.h_z_in.as_mut_ptr() as *mut f32).add(sub0 * lat),
-                                sm * lat,
-                            ),
-                        )
-                    };
-                    self.d_eids
-                        .download_at_async(eids_byte_off, eids_h, &self.stream_d2h)?;
-                    self.d_ew
-                        .download_at_async(eids_byte_off, ew_h, &self.stream_d2h)?;
-                    self.d_z_in
-                        .download_at_async(zin_byte_off, zin_h, &self.stream_d2h)?;
-                }
-                sub0 = sub1;
-            }
-            self.ev_d2h_done.record(&self.stream_d2h)?;
-        }
 
         self.ev_d2h_done.synchronize()?;
 
@@ -1565,25 +1529,170 @@ impl Hy4GgufRuntime {
             self.telemetry.cpu_moe_us = self.telemetry.cpu_moe_us.saturating_add(cpu_us);
             self.telemetry.gpu_trunk_us = self.telemetry.gpu_trunk_us.saturating_add(gpu_us);
         }
+        Ok(())
+    }
+
+    pub(super) fn promote_missed_experts_if_enabled(
+        &mut self,
+        il: usize,
+        ml: usize,
+    ) -> Result<(), String> {
+        if !self.deterministic
+            && self.vcache.dynamic_count > 0
+            && !self.scratch_miss_eids.is_empty()
+        {
+            let eids = self.scratch_miss_eids.clone();
+            self.try_promote_missed_experts(il, ml, &eids)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn launch_layer_moe_ffn(
+        &mut self,
+        il: usize,
+        x_dev: CUdeviceptr,
+        m: usize,
+    ) -> Result<(), String> {
+        let layer = self.layers[il];
+        let (Some(ml), Some(rg), Some(rd), Some(ru), Some(sg), Some(su), Some(sd)) = (
+            layer.moe_layer_idx,
+            layer.router_gate,
+            layer.routed_down,
+            layer.routed_up,
+            layer.sh_gate,
+            layer.sh_up,
+            layer.sh_down,
+        ) else {
+            return Err(format!("missing LatentMoE handles at layer {il}"));
+        };
+
+        let hc_d = self.cfg.hc_mult * self.cfg.hidden;
+        let sub_cap = HY4G_MAX_BATCH.min(self.max_chunk);
+        let top_k = self.cfg.top_k;
+        let lat = self.cfg.latent_dim;
+        let ne = self.cfg.n_experts;
+
+        let (steer_bias_ptr, steer_strength) = if self.batch_has_nonzero_steer {
+            if let Some(ref sb) = self.d_steer_bias {
+                let off = (ml * ne * 4) as u64;
+                let s = self
+                    .batch_steer_strengths
+                    .first()
+                    .copied()
+                    .unwrap_or(self.default_steer_strength);
+                (sb.as_device_ptr() + off, s)
+            } else {
+                (0u64, 0.0f32)
+            }
+        } else {
+            (0u64, 0.0f32)
+        };
+
+        let shared_done_pre = m <= sub_cap;
+        if shared_done_pre {
+            self.launch_layer_moe_part_a_gpu(il, x_dev, m, steer_bias_ptr, steer_strength)?;
+            self.launch_layer_moe_d2h_async(m)?;
+            self.launch_layer_moe_part_b_shared_gpu(il, m)?;
+        } else {
+            let mut sub0 = 0usize;
+            while sub0 < m {
+                let sub1 = (sub0 + sub_cap).min(m);
+                let sm = sub1 - sub0;
+                let x_sub = x_dev + (sub0 * hc_d * 4) as u64;
+                self.launch_hc_pre(
+                    &layer.mlp_hc,
+                    x_sub,
+                    2 * self.cfg.hc_mult,
+                    self.d_cur.as_device_ptr(),
+                    self.d_post.as_device_ptr(),
+                    sm,
+                )?;
+                let cur_q8_opt = if (sm < HY4G_CUBLAS_MIN_M || self.cublas.is_none())
+                    && (needs_q8_1_linear(rg.ty) || needs_q8_1_linear(rd.ty))
+                {
+                    self.kernels.gguf.quantize_q8_1(
+                        self.d_cur.as_device_ptr(),
+                        self.d_q8_act.as_device_ptr(),
+                        sm,
+                        self.cfg.hidden,
+                        &self.stream,
+                    )?;
+                    Some(self.d_q8_act.as_device_ptr())
+                } else {
+                    None
+                };
+                self.launch_linear_f32(
+                    &rg,
+                    self.d_cur.as_device_ptr(),
+                    cur_q8_opt,
+                    false,
+                    self.d_router_logits.as_device_ptr(),
+                    sm,
+                    &self.stream,
+                )?;
+                let cur_f16_ready = sm >= HY4G_CUBLAS_MIN_M
+                    && self.cublas.is_some()
+                    && rg.rows.saturating_mul(rg.cols) <= self.max_w_f16_elems;
+                let eids_byte_off = sub0 * top_k * 4;
+                let zin_byte_off = sub0 * lat * 4;
+                self.kernels.gguf.router_topk_warp(
+                    self.d_router_logits.as_device_ptr(),
+                    layer.router_bias_ptr,
+                    steer_bias_ptr,
+                    steer_strength,
+                    self.d_eids.as_device_ptr() + eids_byte_off as u64,
+                    self.d_ew.as_device_ptr() + eids_byte_off as u64,
+                    ne,
+                    top_k,
+                    self.cfg.routed_scale,
+                    sm,
+                    &self.stream,
+                )?;
+                self.launch_linear_f32(
+                    &rd,
+                    self.d_cur.as_device_ptr(),
+                    cur_q8_opt,
+                    cur_f16_ready,
+                    self.d_z_in.as_device_ptr() + zin_byte_off as u64,
+                    sm,
+                    &self.stream,
+                )?;
+                self.ev_router_ready.record(&self.stream)?;
+                self.stream_d2h.wait_event(&self.ev_router_ready)?;
+                {
+                    // SAFETY: disjoint pinned slices for sub0..sub1 stay within max_chunk allocations.
+                    let (eids_h, ew_h, zin_h) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                (self.h_eids.as_mut_ptr() as *mut i32).add(sub0 * top_k),
+                                sm * top_k,
+                            ),
+                            core::slice::from_raw_parts_mut(
+                                (self.h_ew.as_mut_ptr() as *mut f32).add(sub0 * top_k),
+                                sm * top_k,
+                            ),
+                            core::slice::from_raw_parts_mut(
+                                (self.h_z_in.as_mut_ptr() as *mut f32).add(sub0 * lat),
+                                sm * lat,
+                            ),
+                        )
+                    };
+                    self.d_eids
+                        .download_at_async(eids_byte_off, eids_h, &self.stream_d2h)?;
+                    self.d_ew
+                        .download_at_async(eids_byte_off, ew_h, &self.stream_d2h)?;
+                    self.d_z_in
+                        .download_at_async(zin_byte_off, zin_h, &self.stream_d2h)?;
+                }
+                sub0 = sub1;
+            }
+            self.ev_d2h_done.record(&self.stream_d2h)?;
+        }
+
+        self.finish_layer_moe_routed_host(il, ml, m)?;
 
         if shared_done_pre {
-            self.launch_linear_f32(
-                &ru,
-                self.d_z_out.as_device_ptr(),
-                None,
-                false,
-                self.d_cur.as_device_ptr(),
-                m,
-                &self.stream,
-            )?;
-            self.launch_hc_post(
-                self.d_cur.as_device_ptr(),
-                self.d_mlp_h.as_device_ptr(),
-                layer.post_ffw_norm_ptr,
-                x_dev,
-                self.d_post.as_device_ptr(),
-                m,
-            )?;
+            self.launch_layer_moe_part_c_gpu(il, x_dev, m)?;
         } else {
             let mut sub0 = 0usize;
             while sub0 < m {
@@ -1670,14 +1779,7 @@ impl Hy4GgufRuntime {
             }
         }
 
-        if !self.deterministic
-            && self.vcache.dynamic_count > 0
-            && !self.scratch_miss_eids.is_empty()
-        {
-            let eids = self.scratch_miss_eids.clone();
-            self.try_promote_missed_experts(il, ml, &eids)?;
-        }
-        Ok(())
+        self.promote_missed_experts_if_enabled(il, ml)
     }
 
     fn upload_and_add_z_cpu(&self, m: usize) -> Result<(), String> {
@@ -2432,13 +2534,22 @@ impl Hy4GgufRuntime {
         else {
             return Err(format!("expected LatentMoe at layer {il}"));
         };
-        let mut g_buf = vec![0.0f32; ffe];
-        let mut u_buf = vec![0.0f32; ffe];
-        let mut y_buf = vec![0.0f32; lat];
+        let grouped = hy4g_group_cpu_moe_pairs(pairs);
+        const ME_TILE: usize = 4;
+        let mut x_chunk = vec![0.0f32; ME_TILE * lat];
+        let mut g_buf = vec![0.0f32; ME_TILE * ffe];
+        let mut u_buf = vec![0.0f32; ME_TILE * ffe];
+        let mut y_buf = vec![0.0f32; ME_TILE * lat];
         let mut raw_g = Vec::new();
         let mut raw_u = Vec::new();
         let mut raw_d = Vec::new();
-        for &(tok, eid, w) in pairs {
+        let mut g0 = 0usize;
+        while g0 < grouped.len() {
+            let eid = grouped[g0].1;
+            let mut g1 = g0 + 1;
+            while g1 < grouped.len() && grouped[g1].1 == eid {
+                g1 += 1;
+            }
             let Some(eref) = self.raw_experts[ml * ne + eid] else {
                 return Err(format!("missing raw expert (ml={ml}, eid={eid})"));
             };
@@ -2448,15 +2559,35 @@ impl Hy4GgufRuntime {
             read_gguf_slice_at(&self.gguf, &exps_gate.name, eref.gate_off, eref.gate_len, &mut raw_g)?;
             read_gguf_slice_at(&self.gguf, &exps_up.name, eref.up_off, eref.up_len, &mut raw_u)?;
             read_gguf_slice_at(&self.gguf, &exps_down.name, eref.down_off, eref.down_len, &mut raw_d)?;
-            let xin = &z_in[tok * lat..(tok + 1) * lat];
-            matmul_row_major_f32(eref.gate_ty, &raw_g, ffe, lat, xin, 1, &mut g_buf)?;
-            matmul_row_major_f32(eref.up_ty, &raw_u, ffe, lat, xin, 1, &mut u_buf)?;
-            swiglu_limit_inplace(&mut g_buf, &u_buf, self.cfg.swiglu_limit);
-            matmul_row_major_f32(eref.down_ty, &raw_d, lat, ffe, &g_buf, 1, &mut y_buf)?;
-            let dst = &mut z_out[tok * lat..(tok + 1) * lat];
-            for d in 0..lat {
-                dst[d] += w * y_buf[d];
+
+            let mut c0 = g0;
+            while c0 < g1 {
+                let c1 = (c0 + ME_TILE).min(g1);
+                let cm = c1 - c0;
+                for i in 0..cm {
+                    let tok = grouped[c0 + i].0;
+                    x_chunk[i * lat..(i + 1) * lat]
+                        .copy_from_slice(&z_in[tok * lat..(tok + 1) * lat]);
+                }
+                let x_sl = &x_chunk[..cm * lat];
+                let g_sl = &mut g_buf[..cm * ffe];
+                let u_sl = &mut u_buf[..cm * ffe];
+                let y_sl = &mut y_buf[..cm * lat];
+                matmul_row_major_f32(eref.gate_ty, &raw_g, ffe, lat, x_sl, cm, g_sl)?;
+                matmul_row_major_f32(eref.up_ty, &raw_u, ffe, lat, x_sl, cm, u_sl)?;
+                swiglu_limit_inplace(g_sl, u_sl, self.cfg.swiglu_limit);
+                matmul_row_major_f32(eref.down_ty, &raw_d, lat, ffe, g_sl, cm, y_sl)?;
+                for i in 0..cm {
+                    let (tok, _, w) = grouped[c0 + i];
+                    let dst = &mut z_out[tok * lat..(tok + 1) * lat];
+                    let src = &y_sl[i * lat..(i + 1) * lat];
+                    for d in 0..lat {
+                        dst[d] += w * src[d];
+                    }
+                }
+                c0 = c1;
             }
+            g0 = g1;
         }
         Ok(())
     }

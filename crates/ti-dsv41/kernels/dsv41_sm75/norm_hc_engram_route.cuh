@@ -1414,4 +1414,27 @@ __global__ void k_moe_route_fast_steer(
     }
 }
 
+__global__ void k_dsv41_add_cassette_bias_f32(
+    float* __restrict__ logits,
+    const float* __restrict__ unit_bias,
+    const float* __restrict__ row_betas,
+    int nt, int n_exp
+) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    const int total = nt * n_exp;
+    if (idx >= total) return;
+    const int row = idx / n_exp;
+    const int e = idx - row * n_exp;
+    const float beta = __ldg(row_betas + row);
+    if (beta != 0.0f) {
+        const float ub = __ldg(unit_bias + e);
+        if (ub != 0.0f) {
+            float delta = ub * beta;
+            if (delta < -10000.0f) delta = -10000.0f;
+            if (delta > 10000.0f) delta = 10000.0f;
+            logits[idx] += delta;
+        }
+    }
+}
+
 }

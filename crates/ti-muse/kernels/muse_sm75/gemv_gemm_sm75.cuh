@@ -458,6 +458,15 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt2(
                 b1_hi = (sub == 0) ? -(dd1.y * (float)m1_hi) : 0.0f;
             }
 
+            const int w0_lo0 = (int)(qv0.x & 0x0f0f0f0fu);
+            const int w0_lo1 = (int)(qv0.y & 0x0f0f0f0fu);
+            const int w0_hi0 = (int)((qv0.x >> 4) & 0x0f0f0f0fu);
+            const int w0_hi1 = (int)((qv0.y >> 4) & 0x0f0f0f0fu);
+            const int w1_lo0 = (int)(qv1.x & 0x0f0f0f0fu);
+            const int w1_lo1 = (int)(qv1.y & 0x0f0f0f0fu);
+            const int w1_hi0 = (int)((qv1.x >> 4) & 0x0f0f0f0fu);
+            const int w1_hi1 = (int)((qv1.y >> 4) & 0x0f0f0f0fu);
+
             {
                 const muse_block_q8_1* ym_lo = yb0;
                 const muse_block_q8_1* ym_hi = ym_lo + 1;
@@ -465,11 +474,11 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt2(
                 const float2 ds_lo = __ldg(&ym_lo->ds);
                 const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
                 const float2 ds_hi = __ldg(&ym_hi->ds);
-                a00 = fmaf(b0_lo, ds_lo.y, fmaf(d0_lo * ds_lo.x, (float)__dp4a((int)(qv0.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv0.y & 0x0f0f0f0fu), q8_lo.y, 0)), a00));
-                a00 = fmaf(b0_hi, ds_hi.y, fmaf(d0_hi * ds_hi.x, (float)__dp4a((int)((qv0.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv0.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), a00));
+                a00 = fmaf(b0_lo, ds_lo.y, fmaf(d0_lo * ds_lo.x, (float)__dp4a(w0_lo0, q8_lo.x, __dp4a(w0_lo1, q8_lo.y, 0)), a00));
+                a00 = fmaf(b0_hi, ds_hi.y, fmaf(d0_hi * ds_hi.x, (float)__dp4a(w0_hi0, q8_hi.x, __dp4a(w0_hi1, q8_hi.y, 0)), a00));
                 if (v1) {
-                    a10 = fmaf(b1_lo, ds_lo.y, fmaf(d1_lo * ds_lo.x, (float)__dp4a((int)(qv1.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv1.y & 0x0f0f0f0fu), q8_lo.y, 0)), a10));
-                    a10 = fmaf(b1_hi, ds_hi.y, fmaf(d1_hi * ds_hi.x, (float)__dp4a((int)((qv1.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv1.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), a10));
+                    a10 = fmaf(b1_lo, ds_lo.y, fmaf(d1_lo * ds_lo.x, (float)__dp4a(w1_lo0, q8_lo.x, __dp4a(w1_lo1, q8_lo.y, 0)), a10));
+                    a10 = fmaf(b1_hi, ds_hi.y, fmaf(d1_hi * ds_hi.x, (float)__dp4a(w1_hi0, q8_hi.x, __dp4a(w1_hi1, q8_hi.y, 0)), a10));
                 }
             }
             {
@@ -479,11 +488,11 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt2(
                 const float2 ds_lo = __ldg(&ym_lo->ds);
                 const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
                 const float2 ds_hi = __ldg(&ym_hi->ds);
-                a01 = fmaf(b0_lo, ds_lo.y, fmaf(d0_lo * ds_lo.x, (float)__dp4a((int)(qv0.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv0.y & 0x0f0f0f0fu), q8_lo.y, 0)), a01));
-                a01 = fmaf(b0_hi, ds_hi.y, fmaf(d0_hi * ds_hi.x, (float)__dp4a((int)((qv0.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv0.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), a01));
+                a01 = fmaf(b0_lo, ds_lo.y, fmaf(d0_lo * ds_lo.x, (float)__dp4a(w0_lo0, q8_lo.x, __dp4a(w0_lo1, q8_lo.y, 0)), a01));
+                a01 = fmaf(b0_hi, ds_hi.y, fmaf(d0_hi * ds_hi.x, (float)__dp4a(w0_hi0, q8_hi.x, __dp4a(w0_hi1, q8_hi.y, 0)), a01));
                 if (v1) {
-                    a11 = fmaf(b1_lo, ds_lo.y, fmaf(d1_lo * ds_lo.x, (float)__dp4a((int)(qv1.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv1.y & 0x0f0f0f0fu), q8_lo.y, 0)), a11));
-                    a11 = fmaf(b1_hi, ds_hi.y, fmaf(d1_hi * ds_hi.x, (float)__dp4a((int)((qv1.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv1.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), a11));
+                    a11 = fmaf(b1_lo, ds_lo.y, fmaf(d1_lo * ds_lo.x, (float)__dp4a(w1_lo0, q8_lo.x, __dp4a(w1_lo1, q8_lo.y, 0)), a11));
+                    a11 = fmaf(b1_hi, ds_hi.y, fmaf(d1_hi * ds_hi.x, (float)__dp4a(w1_hi0, q8_hi.x, __dp4a(w1_hi1, q8_hi.y, 0)), a11));
                 }
             }
         }
@@ -575,21 +584,31 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt4(
                 b1_hi = (sub == 0) ? -(dd1.y * (float)m1_hi) : 0.0f;
             }
 
+            const int w0_lo0 = (int)(qv0.x & 0x0f0f0f0fu);
+            const int w0_lo1 = (int)(qv0.y & 0x0f0f0f0fu);
+            const int w0_hi0 = (int)((qv0.x >> 4) & 0x0f0f0f0fu);
+            const int w0_hi1 = (int)((qv0.y >> 4) & 0x0f0f0f0fu);
+            const int w1_lo0 = (int)(qv1.x & 0x0f0f0f0fu);
+            const int w1_lo1 = (int)(qv1.y & 0x0f0f0f0fu);
+            const int w1_hi0 = (int)((qv1.x >> 4) & 0x0f0f0f0fu);
+            const int w1_hi1 = (int)((qv1.y >> 4) & 0x0f0f0f0fu);
+
             const muse_block_q8_1* ym_lo = yb0;
             #pragma unroll
             for (int m = 0; m < 4; ++m) {
-                if (m < M) {
-                    const muse_block_q8_1* ym_hi = ym_lo + 1;
-                    const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(ym_lo->qs) + sub);
-                    const float2 ds_lo = __ldg(&ym_lo->ds);
-                    const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
-                    const float2 ds_hi = __ldg(&ym_hi->ds);
-                    acc0[m] = fmaf(b0_lo, ds_lo.y, fmaf(d0_lo * ds_lo.x, (float)__dp4a((int)(qv0.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv0.y & 0x0f0f0f0fu), q8_lo.y, 0)), acc0[m]));
-                    acc0[m] = fmaf(b0_hi, ds_hi.y, fmaf(d0_hi * ds_hi.x, (float)__dp4a((int)((qv0.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv0.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), acc0[m]));
-                    if (v1) {
-                        acc1[m] = fmaf(b1_lo, ds_lo.y, fmaf(d1_lo * ds_lo.x, (float)__dp4a((int)(qv1.x & 0x0f0f0f0fu), q8_lo.x, __dp4a((int)(qv1.y & 0x0f0f0f0fu), q8_lo.y, 0)), acc1[m]));
-                        acc1[m] = fmaf(b1_hi, ds_hi.y, fmaf(d1_hi * ds_hi.x, (float)__dp4a((int)((qv1.x >> 4) & 0x0f0f0f0fu), q8_hi.x, __dp4a((int)((qv1.y >> 4) & 0x0f0f0f0fu), q8_hi.y, 0)), acc1[m]));
-                    }
+                if (m >= M) {
+                    break;
+                }
+                const muse_block_q8_1* ym_hi = ym_lo + 1;
+                const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(ym_lo->qs) + sub);
+                const float2 ds_lo = __ldg(&ym_lo->ds);
+                const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
+                const float2 ds_hi = __ldg(&ym_hi->ds);
+                acc0[m] = fmaf(b0_lo, ds_lo.y, fmaf(d0_lo * ds_lo.x, (float)__dp4a(w0_lo0, q8_lo.x, __dp4a(w0_lo1, q8_lo.y, 0)), acc0[m]));
+                acc0[m] = fmaf(b0_hi, ds_hi.y, fmaf(d0_hi * ds_hi.x, (float)__dp4a(w0_hi0, q8_hi.x, __dp4a(w0_hi1, q8_hi.y, 0)), acc0[m]));
+                if (v1) {
+                    acc1[m] = fmaf(b1_lo, ds_lo.y, fmaf(d1_lo * ds_lo.x, (float)__dp4a(w1_lo0, q8_lo.x, __dp4a(w1_lo1, q8_lo.y, 0)), acc1[m]));
+                    acc1[m] = fmaf(b1_hi, ds_hi.y, fmaf(d1_hi * ds_hi.x, (float)__dp4a(w1_hi0, q8_hi.x, __dp4a(w1_hi1, q8_hi.y, 0)), acc1[m]));
                 }
                 ym_lo += nb32;
             }
@@ -652,55 +671,42 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt8(
 
     #pragma unroll 1
     for (int b = 0; b < nb; ++b) {
-        float d0, bm0, d1 = 0.0f, bm1 = 0.0f;
-        int w00, w01, w10 = 0, w11 = 0;
-        {
-            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
-            if (lane == 0) {
-                hdr = __ldg(reinterpret_cast<const uint4*>(blk0));
-            }
-            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
-            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
-            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
-            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
-            uint8_t sc, mn;
-            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
-            d0 = dd.x * (float)sc;
-            bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
-            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + grp64 * 32 + sub * 8));
-            w00 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
-            w01 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
-        }
+        const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
+        const uint2 qv0 = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + grp64 * 32 + sub * 8));
+        const uint4 hdr1 = v1 ? __ldg(reinterpret_cast<const uint4*>(blk1)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint2 qv1 = v1 ? __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + grp64 * 32 + sub * 8)) : make_uint2(0u, 0u);
+
+        const float2 dd0 = __half22float2(*reinterpret_cast<const __half2*>(&hdr0.x));
+        uint8_t sc0, mn0;
+        muse_get_scale_min_k4_u32(ib, hdr0.y, hdr0.z, hdr0.w, sc0, mn0);
+        const float d0 = dd0.x * (float)sc0;
+        const float bm0 = (sub == 0) ? -(dd0.y * (float)mn0) : 0.0f;
+        const int w00 = (int)((is_hi ? (qv0.x >> 4) : qv0.x) & 0x0f0f0f0fu);
+        const int w01 = (int)((is_hi ? (qv0.y >> 4) : qv0.y) & 0x0f0f0f0fu);
+
+        float d1 = 0.0f, bm1 = 0.0f;
+        int w10 = 0, w11 = 0;
         if (v1) {
-            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
-            if (lane == 0) {
-                hdr = __ldg(reinterpret_cast<const uint4*>(blk1));
-            }
-            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
-            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
-            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
-            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
-            uint8_t sc, mn;
-            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
-            d1 = dd.x * (float)sc;
-            bm1 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
-            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + grp64 * 32 + sub * 8));
-            w10 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
-            w11 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+            const float2 dd1 = __half22float2(*reinterpret_cast<const __half2*>(&hdr1.x));
+            uint8_t sc1, mn1;
+            muse_get_scale_min_k4_u32(ib, hdr1.y, hdr1.z, hdr1.w, sc1, mn1);
+            d1 = dd1.x * (float)sc1;
+            bm1 = (sub == 0) ? -(dd1.y * (float)mn1) : 0.0f;
+            w10 = (int)((is_hi ? (qv1.x >> 4) : qv1.x) & 0x0f0f0f0fu);
+            w11 = (int)((is_hi ? (qv1.y >> 4) : qv1.y) & 0x0f0f0f0fu);
         }
 
         const muse_block_q8_1* ym = yb0;
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            if (m < M) {
-                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
-                const float2 ds = __ldg(&ym->ds);
-                a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
-                if (v1) {
-                    a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
-                }
+            if (m >= M) {
+                break;
+            }
+            const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+            const float2 ds = __ldg(&ym->ds);
+            a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
+            if (v1) {
+                a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
             }
             ym += nb32;
         }
@@ -724,7 +730,7 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt8(
     }
 }
 
-__global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt16(
+__global__ void __launch_bounds__(128, 4) k_muse_gemv_q4_k_q8_1_mt16(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -762,55 +768,42 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1_mt16(
 
     #pragma unroll 1
     for (int b = 0; b < nb; ++b) {
-        float d0, bm0, d1 = 0.0f, bm1 = 0.0f;
-        int w00, w01, w10 = 0, w11 = 0;
-        {
-            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
-            if (lane == 0) {
-                hdr = __ldg(reinterpret_cast<const uint4*>(blk0));
-            }
-            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
-            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
-            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
-            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
-            uint8_t sc, mn;
-            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
-            d0 = dd.x * (float)sc;
-            bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
-            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + grp64 * 32 + sub * 8));
-            w00 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
-            w01 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
-        }
+        const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
+        const uint2 qv0 = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + grp64 * 32 + sub * 8));
+        const uint4 hdr1 = v1 ? __ldg(reinterpret_cast<const uint4*>(blk1)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint2 qv1 = v1 ? __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + grp64 * 32 + sub * 8)) : make_uint2(0u, 0u);
+
+        const float2 dd0 = __half22float2(*reinterpret_cast<const __half2*>(&hdr0.x));
+        uint8_t sc0, mn0;
+        muse_get_scale_min_k4_u32(ib, hdr0.y, hdr0.z, hdr0.w, sc0, mn0);
+        const float d0 = dd0.x * (float)sc0;
+        const float bm0 = (sub == 0) ? -(dd0.y * (float)mn0) : 0.0f;
+        const int w00 = (int)((is_hi ? (qv0.x >> 4) : qv0.x) & 0x0f0f0f0fu);
+        const int w01 = (int)((is_hi ? (qv0.y >> 4) : qv0.y) & 0x0f0f0f0fu);
+
+        float d1 = 0.0f, bm1 = 0.0f;
+        int w10 = 0, w11 = 0;
         if (v1) {
-            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
-            if (lane == 0) {
-                hdr = __ldg(reinterpret_cast<const uint4*>(blk1));
-            }
-            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
-            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
-            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
-            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
-            uint8_t sc, mn;
-            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
-            d1 = dd.x * (float)sc;
-            bm1 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
-            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + grp64 * 32 + sub * 8));
-            w10 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
-            w11 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+            const float2 dd1 = __half22float2(*reinterpret_cast<const __half2*>(&hdr1.x));
+            uint8_t sc1, mn1;
+            muse_get_scale_min_k4_u32(ib, hdr1.y, hdr1.z, hdr1.w, sc1, mn1);
+            d1 = dd1.x * (float)sc1;
+            bm1 = (sub == 0) ? -(dd1.y * (float)mn1) : 0.0f;
+            w10 = (int)((is_hi ? (qv1.x >> 4) : qv1.x) & 0x0f0f0f0fu);
+            w11 = (int)((is_hi ? (qv1.y >> 4) : qv1.y) & 0x0f0f0f0fu);
         }
 
         const muse_block_q8_1* ym = yb0;
         #pragma unroll
         for (int m = 0; m < 16; ++m) {
-            if (m < M) {
-                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
-                const float2 ds = __ldg(&ym->ds);
-                a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
-                if (v1) {
-                    a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
-                }
+            if (m >= M) {
+                break;
+            }
+            const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+            const float2 ds = __ldg(&ym->ds);
+            a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
+            if (v1) {
+                a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
             }
             ym += nb32;
         }
@@ -1008,25 +1001,23 @@ __device__ __forceinline__ void muse_gemv_q4_k_swiglu_q8_1_mt_impl(
 
     const int wid = (int)threadIdx.x >> 5;
     const int lane = (int)threadIdx.x & 31;
-    const int half = lane >> 4;
-    const int h_lane = lane & 15;
-    const int grp64 = h_lane >> 2;
-    const int sub = h_lane & 3;
-    const int ib_lo = grp64 * 2;
-    const int ib_hi = ib_lo + 1;
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int grp64 = ib >> 1;
+    const int is_hi = ib & 1;
 
     const int nb = K >> 8;
     const size_t nb32 = (size_t)(K >> 5);
     const size_t row_bytes = (size_t)nb * 144u;
-    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8);
+    const muse_block_q8_1* xb = reinterpret_cast<const muse_block_q8_1*>(X_q8) + ib;
 
     #pragma unroll 1
     for (int r = 0; r < 4; ++r) {
         const int ch = r * 8 + wid;
         const int gn = n0 + ch;
-        const uint8_t* bg = W_gate + (size_t)gn * row_bytes + (size_t)half * 144u;
-        const uint8_t* bu = W_up + (size_t)gn * row_bytes + (size_t)half * 144u;
-        const muse_block_q8_1* yb0 = xb + (size_t)half * 8u + ib_lo;
+        const uint8_t* bg = W_gate + (size_t)gn * row_bytes;
+        const uint8_t* bu = W_up + (size_t)gn * row_bytes;
+        const muse_block_q8_1* yb0 = xb;
 
         float acc_g[MT_CAP];
         float acc_u[MT_CAP];
@@ -1037,94 +1028,54 @@ __device__ __forceinline__ void muse_gemv_q4_k_swiglu_q8_1_mt_impl(
         }
 
         #pragma unroll 1
-        for (int b0 = 0; b0 < nb; b0 += 2) {
-            if (b0 + half < nb) {
-                {
-                    const uint4 hg = __ldg(reinterpret_cast<const uint4*>(bg));
-                    const uint2 qg = __ldg(reinterpret_cast<const uint2*>(bg + 16 + h_lane * 8));
-                    const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hg.x));
-                    uint8_t sc_lo, mn_lo, sc_hi, mn_hi;
-                    muse_get_scale_min_k4_u32(ib_lo, hg.y, hg.z, hg.w, sc_lo, mn_lo);
-                    muse_get_scale_min_k4_u32(ib_hi, hg.y, hg.z, hg.w, sc_hi, mn_hi);
-                    const float d_sc_lo = dd.x * (float)sc_lo;
-                    const float dm_mn_lo = dd.y * (float)mn_lo;
-                    const float d_sc_hi = dd.x * (float)sc_hi;
-                    const float dm_mn_hi = dd.y * (float)mn_hi;
-                    const int w_lo0 = (int)(qg.x & 0x0f0f0f0fu);
-                    const int w_lo1 = (int)(qg.y & 0x0f0f0f0fu);
-                    const int w_hi0 = (int)((qg.x >> 4) & 0x0f0f0f0fu);
-                    const int w_hi1 = (int)((qg.y >> 4) & 0x0f0f0f0fu);
+        for (int b = 0; b < nb; ++b) {
+            const uint4 hg = __ldg(reinterpret_cast<const uint4*>(bg));
+            const uint2 qg = __ldg(reinterpret_cast<const uint2*>(bg + 16 + grp64 * 32 + sub * 8));
+            const uint4 hu = __ldg(reinterpret_cast<const uint4*>(bu));
+            const uint2 qu = __ldg(reinterpret_cast<const uint2*>(bu + 16 + grp64 * 32 + sub * 8));
 
-                    #pragma unroll
-                    for (int m = 0; m < MT_CAP; ++m) {
-                        if (m < M) {
-                            const muse_block_q8_1* ym_lo = yb0 + (size_t)m * nb32;
-                            const muse_block_q8_1* ym_hi = ym_lo + 1;
-                            const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(ym_lo->qs) + sub);
-                            const float2 ds_lo = __ldg(&ym_lo->ds);
-                            const int dp_lo = __dp4a(w_lo0, q8_lo.x, __dp4a(w_lo1, q8_lo.y, 0));
-                            acc_g[m] = fmaf(d_sc_lo * ds_lo.x, (float)dp_lo, acc_g[m]);
-                            const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
-                            const float2 ds_hi = __ldg(&ym_hi->ds);
-                            const int dp_hi = __dp4a(w_hi0, q8_hi.x, __dp4a(w_hi1, q8_hi.y, 0));
-                            acc_g[m] = fmaf(d_sc_hi * ds_hi.x, (float)dp_hi, acc_g[m]);
-                            if (sub == 0) {
-                                acc_g[m] = fmaf(-dm_mn_lo, ds_lo.y, acc_g[m]);
-                                acc_g[m] = fmaf(-dm_mn_hi, ds_hi.y, acc_g[m]);
-                            }
-                        }
-                    }
-                }
-                {
-                    const uint4 hu = __ldg(reinterpret_cast<const uint4*>(bu));
-                    const uint2 qu = __ldg(reinterpret_cast<const uint2*>(bu + 16 + h_lane * 8));
-                    const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hu.x));
-                    uint8_t sc_lo, mn_lo, sc_hi, mn_hi;
-                    muse_get_scale_min_k4_u32(ib_lo, hu.y, hu.z, hu.w, sc_lo, mn_lo);
-                    muse_get_scale_min_k4_u32(ib_hi, hu.y, hu.z, hu.w, sc_hi, mn_hi);
-                    const float d_sc_lo = dd.x * (float)sc_lo;
-                    const float dm_mn_lo = dd.y * (float)mn_lo;
-                    const float d_sc_hi = dd.x * (float)sc_hi;
-                    const float dm_mn_hi = dd.y * (float)mn_hi;
-                    const int w_lo0 = (int)(qu.x & 0x0f0f0f0fu);
-                    const int w_lo1 = (int)(qu.y & 0x0f0f0f0fu);
-                    const int w_hi0 = (int)((qu.x >> 4) & 0x0f0f0f0fu);
-                    const int w_hi1 = (int)((qu.y >> 4) & 0x0f0f0f0fu);
+            const float2 ddg = __half22float2(*reinterpret_cast<const __half2*>(&hg.x));
+            uint8_t scg, mng;
+            muse_get_scale_min_k4_u32(ib, hg.y, hg.z, hg.w, scg, mng);
+            const float dg = ddg.x * (float)scg;
+            const float bmg = (sub == 0) ? -(ddg.y * (float)mng) : 0.0f;
+            const int wg0 = (int)((is_hi ? (qg.x >> 4) : qg.x) & 0x0f0f0f0fu);
+            const int wg1 = (int)((is_hi ? (qg.y >> 4) : qg.y) & 0x0f0f0f0fu);
 
-                    #pragma unroll
-                    for (int m = 0; m < MT_CAP; ++m) {
-                        if (m < M) {
-                            const muse_block_q8_1* ym_lo = yb0 + (size_t)m * nb32;
-                            const muse_block_q8_1* ym_hi = ym_lo + 1;
-                            const int2 q8_lo = __ldg(reinterpret_cast<const int2*>(ym_lo->qs) + sub);
-                            const float2 ds_lo = __ldg(&ym_lo->ds);
-                            const int dp_lo = __dp4a(w_lo0, q8_lo.x, __dp4a(w_lo1, q8_lo.y, 0));
-                            acc_u[m] = fmaf(d_sc_lo * ds_lo.x, (float)dp_lo, acc_u[m]);
-                            const int2 q8_hi = __ldg(reinterpret_cast<const int2*>(ym_hi->qs) + sub);
-                            const float2 ds_hi = __ldg(&ym_hi->ds);
-                            const int dp_hi = __dp4a(w_hi0, q8_hi.x, __dp4a(w_hi1, q8_hi.y, 0));
-                            acc_u[m] = fmaf(d_sc_hi * ds_hi.x, (float)dp_hi, acc_u[m]);
-                            if (sub == 0) {
-                                acc_u[m] = fmaf(-dm_mn_lo, ds_lo.y, acc_u[m]);
-                                acc_u[m] = fmaf(-dm_mn_hi, ds_hi.y, acc_u[m]);
-                            }
-                        }
-                    }
+            const float2 ddu = __half22float2(*reinterpret_cast<const __half2*>(&hu.x));
+            uint8_t scu, mnu;
+            muse_get_scale_min_k4_u32(ib, hu.y, hu.z, hu.w, scu, mnu);
+            const float du = ddu.x * (float)scu;
+            const float bmu = (sub == 0) ? -(ddu.y * (float)mnu) : 0.0f;
+            const int wu0 = (int)((is_hi ? (qu.x >> 4) : qu.x) & 0x0f0f0f0fu);
+            const int wu1 = (int)((is_hi ? (qu.y >> 4) : qu.y) & 0x0f0f0f0fu);
+
+            const muse_block_q8_1* ym = yb0;
+            #pragma unroll
+            for (int m = 0; m < MT_CAP; ++m) {
+                if (m >= M) {
+                    break;
                 }
+                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+                const float2 ds = __ldg(&ym->ds);
+                acc_g[m] = fmaf(bmg, ds.y, fmaf(dg * ds.x, (float)__dp4a(wg0, q8.x, __dp4a(wg1, q8.y, 0)), acc_g[m]));
+                acc_u[m] = fmaf(bmu, ds.y, fmaf(du * ds.x, (float)__dp4a(wu0, q8.x, __dp4a(wu1, q8.y, 0)), acc_u[m]));
+                ym += nb32;
             }
-            bg += 288u;
-            bu += 288u;
-            yb0 += 16;
+            bg += 144u;
+            bu += 144u;
+            yb0 += 8;
         }
 
         #pragma unroll
         for (int m = 0; m < MT_CAP; ++m) {
-            if (m < M) {
-                const float rg = muse_warp_reduce_sum(acc_g[m]);
-                const float ru = muse_warp_reduce_sum(acc_u[m]);
-                if (lane == 0) {
-                    s_mid[m][ch] = muse_siluf(rg) * ru;
-                }
+            if (m >= M) {
+                break;
+            }
+            const float rg = muse_warp_reduce_sum(acc_g[m]);
+            const float ru = muse_warp_reduce_sum(acc_u[m]);
+            if (lane == 0) {
+                s_mid[m][ch] = muse_siluf(rg) * ru;
             }
         }
     }
@@ -1234,54 +1185,41 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q4_k_q8_1(
     }
     #pragma unroll 1
     for (int b = 0; b < nb; ++b) {
-        float d0, bm0, d1 = 0.0f, bm1 = 0.0f;
-        int w00, w01, w10 = 0, w11 = 0;
-        {
-            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
-            if (lane == 0) {
-                hdr = __ldg(reinterpret_cast<const uint4*>(blk0));
-            }
-            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
-            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
-            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
-            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
-            uint8_t sc, mn;
-            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
-            d0 = dd.x * (float)sc;
-            bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
-            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + grp64 * 32 + sub * 8));
-            w00 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
-            w01 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
-        }
+        const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
+        const uint2 qv0 = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + grp64 * 32 + sub * 8));
+        const uint4 hdr1 = v1 ? __ldg(reinterpret_cast<const uint4*>(blk1)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint2 qv1 = v1 ? __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + grp64 * 32 + sub * 8)) : make_uint2(0u, 0u);
+
+        const float2 dd0 = __half22float2(*reinterpret_cast<const __half2*>(&hdr0.x));
+        uint8_t sc0, mn0;
+        muse_get_scale_min_k4_u32(ib, hdr0.y, hdr0.z, hdr0.w, sc0, mn0);
+        const float d0 = dd0.x * (float)sc0;
+        const float bm0 = (sub == 0) ? -(dd0.y * (float)mn0) : 0.0f;
+        const int w00 = (int)((is_hi ? (qv0.x >> 4) : qv0.x) & 0x0f0f0f0fu);
+        const int w01 = (int)((is_hi ? (qv0.y >> 4) : qv0.y) & 0x0f0f0f0fu);
+
+        float d1 = 0.0f, bm1 = 0.0f;
+        int w10 = 0, w11 = 0;
         if (v1) {
-            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
-            if (lane == 0) {
-                hdr = __ldg(reinterpret_cast<const uint4*>(blk1));
-            }
-            const uint32_t hx = __shfl_sync(0xffffffffu, hdr.x, 0);
-            const uint32_t hy = __shfl_sync(0xffffffffu, hdr.y, 0);
-            const uint32_t hz = __shfl_sync(0xffffffffu, hdr.z, 0);
-            const uint32_t hw = __shfl_sync(0xffffffffu, hdr.w, 0);
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&hx));
-            uint8_t sc, mn;
-            muse_get_scale_min_k4_u32(ib, hy, hz, hw, sc, mn);
-            d1 = dd.x * (float)sc;
-            bm1 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
-            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + grp64 * 32 + sub * 8));
-            w10 = (int)((is_hi ? (qv.x >> 4) : qv.x) & 0x0f0f0f0fu);
-            w11 = (int)((is_hi ? (qv.y >> 4) : qv.y) & 0x0f0f0f0fu);
+            const float2 dd1 = __half22float2(*reinterpret_cast<const __half2*>(&hdr1.x));
+            uint8_t sc1, mn1;
+            muse_get_scale_min_k4_u32(ib, hdr1.y, hdr1.z, hdr1.w, sc1, mn1);
+            d1 = dd1.x * (float)sc1;
+            bm1 = (sub == 0) ? -(dd1.y * (float)mn1) : 0.0f;
+            w10 = (int)((is_hi ? (qv1.x >> 4) : qv1.x) & 0x0f0f0f0fu);
+            w11 = (int)((is_hi ? (qv1.y >> 4) : qv1.y) & 0x0f0f0f0fu);
         }
         const muse_block_q8_1* ym = yb0;
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            if (m < mc) {
-                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
-                const float2 ds = __ldg(&ym->ds);
-                a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
-                if (v1) {
-                    a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
-                }
+            if (m >= mc) {
+                break;
+            }
+            const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+            const float2 ds = __ldg(&ym->ds);
+            a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
+            if (v1) {
+                a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
             }
             ym += nb32;
         }
@@ -1564,27 +1502,24 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q8_0_q8_1(
     #pragma unroll 1
     for (int b = grp; b < nb; b += 4) {
         const uint8_t* b0 = wr0 + (size_t)b * 34u;
+        const uint8_t* b1 = wr1 + (size_t)b * 34u;
         const uint16_t dh0 = __ldcs(reinterpret_cast<const uint16_t*>(b0));
-        const float dw0 = __half2float(*reinterpret_cast<const __half*>(&dh0));
         const int w0 = (int)muse_load_u32_ldcs_aligned2(b0 + 2 + sub * 4);
-        float dw1 = 0.0f;
-        int w1 = 0;
-        if (has1) {
-            const uint8_t* b1 = wr1 + (size_t)b * 34u;
-            const uint16_t dh1 = __ldcs(reinterpret_cast<const uint16_t*>(b1));
-            dw1 = __half2float(*reinterpret_cast<const __half*>(&dh1));
-            w1 = (int)muse_load_u32_ldcs_aligned2(b1 + 2 + sub * 4);
-        }
+        const uint16_t dh1 = has1 ? __ldcs(reinterpret_cast<const uint16_t*>(b1)) : 0u;
+        const int w1 = has1 ? (int)muse_load_u32_ldcs_aligned2(b1 + 2 + sub * 4) : 0;
+        const float dw0 = __half2float(*reinterpret_cast<const __half*>(&dh0));
+        const float dw1 = has1 ? __half2float(*reinterpret_cast<const __half*>(&dh1)) : 0.0f;
         const muse_block_q8_1* ym = xb + b;
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            if (m < mc) {
-                const int q4 = __ldg(reinterpret_cast<const int*>(ym->qs) + sub);
-                const float dx = __ldg(&ym->ds.x);
-                a0[m] = fmaf(dw0 * dx, (float)__dp4a(w0, q4, 0), a0[m]);
-                if (has1) {
-                    a1[m] = fmaf(dw1 * dx, (float)__dp4a(w1, q4, 0), a1[m]);
-                }
+            if (m >= mc) {
+                break;
+            }
+            const int q4 = __ldg(reinterpret_cast<const int*>(ym->qs) + sub);
+            const float dx = __ldg(&ym->ds.x);
+            a0[m] = fmaf(dw0 * dx, (float)__dp4a(w0, q4, 0), a0[m]);
+            if (has1) {
+                a1[m] = fmaf(dw1 * dx, (float)__dp4a(w1, q4, 0), a1[m]);
             }
             ym += nb;
         }
@@ -1663,56 +1598,43 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q5_k_q8_1(
     }
     #pragma unroll 1
     for (int b = 0; b < nb; ++b) {
-        float d0, bm0, d1 = 0.0f, bm1 = 0.0f;
-        int w00, w01, w10 = 0, w11 = 0;
-        {
-            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
-            if (lane == 0) {
-                hdr = __ldcs(reinterpret_cast<const uint4*>(blk0));
-            }
-            const uint32_t dd_bits = __shfl_sync(0xffffffffu, hdr.x, 0);
-            const uint32_t sc0 = __shfl_sync(0xffffffffu, hdr.y, 0);
-            const uint32_t sc1 = __shfl_sync(0xffffffffu, hdr.z, 0);
-            const uint32_t sc2 = __shfl_sync(0xffffffffu, hdr.w, 0);
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&dd_bits));
-            uint8_t sc, mn;
-            muse_get_scale_min_k4_u32(ib, sc0, sc1, sc2, sc, mn);
-            d0 = dd.x * (float)sc;
-            bm0 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
-            const uint2 qh_v = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + sub * 8));
-            const uint2 qs_v = __ldg(reinterpret_cast<const uint2*>(blk0 + 48 + grp64 * 32 + sub * 8));
-            w00 = (int)(((is_hi ? (qs_v.x >> 4) : qs_v.x) & 0x0f0f0f0fu) | (((qh_v.x >> ib) & 0x01010101u) << 4));
-            w01 = (int)(((is_hi ? (qs_v.y >> 4) : qs_v.y) & 0x0f0f0f0fu) | (((qh_v.y >> ib) & 0x01010101u) << 4));
-        }
+        const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
+        const uint2 qh0 = __ldg(reinterpret_cast<const uint2*>(blk0 + 16 + sub * 8));
+        const uint2 qs0 = __ldg(reinterpret_cast<const uint2*>(blk0 + 48 + grp64 * 32 + sub * 8));
+        const uint4 hdr1 = has1 ? __ldg(reinterpret_cast<const uint4*>(blk1)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint2 qh1 = has1 ? __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + sub * 8)) : make_uint2(0u, 0u);
+        const uint2 qs1 = has1 ? __ldg(reinterpret_cast<const uint2*>(blk1 + 48 + grp64 * 32 + sub * 8)) : make_uint2(0u, 0u);
+
+        const float2 dd0 = __half22float2(*reinterpret_cast<const __half2*>(&hdr0.x));
+        uint8_t sc0, mn0;
+        muse_get_scale_min_k4_u32(ib, hdr0.y, hdr0.z, hdr0.w, sc0, mn0);
+        const float d0 = dd0.x * (float)sc0;
+        const float bm0 = (sub == 0) ? -(dd0.y * (float)mn0) : 0.0f;
+        const int w00 = (int)(((is_hi ? (qs0.x >> 4) : qs0.x) & 0x0f0f0f0fu) | (((qh0.x >> ib) & 0x01010101u) << 4));
+        const int w01 = (int)(((is_hi ? (qs0.y >> 4) : qs0.y) & 0x0f0f0f0fu) | (((qh0.y >> ib) & 0x01010101u) << 4));
+
+        float d1 = 0.0f, bm1 = 0.0f;
+        int w10 = 0, w11 = 0;
         if (has1) {
-            uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
-            if (lane == 0) {
-                hdr = __ldcs(reinterpret_cast<const uint4*>(blk1));
-            }
-            const uint32_t dd_bits = __shfl_sync(0xffffffffu, hdr.x, 0);
-            const uint32_t sc0 = __shfl_sync(0xffffffffu, hdr.y, 0);
-            const uint32_t sc1 = __shfl_sync(0xffffffffu, hdr.z, 0);
-            const uint32_t sc2 = __shfl_sync(0xffffffffu, hdr.w, 0);
-            const float2 dd = __half22float2(*reinterpret_cast<const __half2*>(&dd_bits));
-            uint8_t sc, mn;
-            muse_get_scale_min_k4_u32(ib, sc0, sc1, sc2, sc, mn);
-            d1 = dd.x * (float)sc;
-            bm1 = (sub == 0) ? -(dd.y * (float)mn) : 0.0f;
-            const uint2 qh_v = __ldg(reinterpret_cast<const uint2*>(blk1 + 16 + sub * 8));
-            const uint2 qs_v = __ldg(reinterpret_cast<const uint2*>(blk1 + 48 + grp64 * 32 + sub * 8));
-            w10 = (int)(((is_hi ? (qs_v.x >> 4) : qs_v.x) & 0x0f0f0f0fu) | (((qh_v.x >> ib) & 0x01010101u) << 4));
-            w11 = (int)(((is_hi ? (qs_v.y >> 4) : qs_v.y) & 0x0f0f0f0fu) | (((qh_v.y >> ib) & 0x01010101u) << 4));
+            const float2 dd1 = __half22float2(*reinterpret_cast<const __half2*>(&hdr1.x));
+            uint8_t sc1, mn1;
+            muse_get_scale_min_k4_u32(ib, hdr1.y, hdr1.z, hdr1.w, sc1, mn1);
+            d1 = dd1.x * (float)sc1;
+            bm1 = (sub == 0) ? -(dd1.y * (float)mn1) : 0.0f;
+            w10 = (int)(((is_hi ? (qs1.x >> 4) : qs1.x) & 0x0f0f0f0fu) | (((qh1.x >> ib) & 0x01010101u) << 4));
+            w11 = (int)(((is_hi ? (qs1.y >> 4) : qs1.y) & 0x0f0f0f0fu) | (((qh1.y >> ib) & 0x01010101u) << 4));
         }
         const muse_block_q8_1* ym = yb0;
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            if (m < mc) {
-                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
-                const float2 ds = __ldg(&ym->ds);
-                a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
-                if (has1) {
-                    a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
-                }
+            if (m >= mc) {
+                break;
+            }
+            const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+            const float2 ds = __ldg(&ym->ds);
+            a0[m] = fmaf(bm0, ds.y, fmaf(d0 * ds.x, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]));
+            if (has1) {
+                a1[m] = fmaf(bm1, ds.y, fmaf(d1 * ds.x, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]));
             }
             ym += nb32;
         }
@@ -1776,42 +1698,46 @@ __global__ void __launch_bounds__(128, 8) k_muse_gemv_q6_k_q8_1(
     }
     #pragma unroll 1
     for (int b = 0; b < nb; ++b) {
-        int w00, w01, w10 = 0, w11 = 0;
-        float ds0, ds1 = 0.0f;
-        {
-            const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk0 + 208));
-            ds0 = __half2float(*reinterpret_cast<const __half*>(&dh)) * (float)(int8_t)__ldg(blk0 + sc_off);
-            const uint32_t ql0 = muse_load_u32_ldg_aligned2(blk0 + ql_off);
-            const uint32_t ql1 = muse_load_u32_ldg_aligned2(blk0 + ql_off + 4);
-            const uint32_t qh0 = muse_load_u32_ldg_aligned2(blk0 + qh_off);
-            const uint32_t qh1 = muse_load_u32_ldg_aligned2(blk0 + qh_off + 4);
-            const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu) | (((qh0 >> qh_sh) & 0x03030303u) << 4);
-            const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu) | (((qh1 >> qh_sh) & 0x03030303u) << 4);
-            w00 = (int)((u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u));
-            w01 = (int)((u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u));
-        }
+        const uint16_t dh0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + 208));
+        const int8_t sc0 = (int8_t)__ldg(blk0 + sc_off);
+        const uint32_t ql00 = muse_load_u32_ldg_aligned2(blk0 + ql_off);
+        const uint32_t ql01 = muse_load_u32_ldg_aligned2(blk0 + ql_off + 4);
+        const uint32_t qh00 = muse_load_u32_ldg_aligned2(blk0 + qh_off);
+        const uint32_t qh01 = muse_load_u32_ldg_aligned2(blk0 + qh_off + 4);
+
+        const uint16_t dh1 = has1 ? __ldg(reinterpret_cast<const uint16_t*>(blk1 + 208)) : 0u;
+        const int8_t sc1 = has1 ? (int8_t)__ldg(blk1 + sc_off) : (int8_t)0;
+        const uint32_t ql10 = has1 ? muse_load_u32_ldg_aligned2(blk1 + ql_off) : 0u;
+        const uint32_t ql11 = has1 ? muse_load_u32_ldg_aligned2(blk1 + ql_off + 4) : 0u;
+        const uint32_t qh10 = has1 ? muse_load_u32_ldg_aligned2(blk1 + qh_off) : 0u;
+        const uint32_t qh11 = has1 ? muse_load_u32_ldg_aligned2(blk1 + qh_off + 4) : 0u;
+
+        const float ds0 = __half2float(*reinterpret_cast<const __half*>(&dh0)) * (float)sc0;
+        const uint32_t u00 = ((is_hi_nib ? (ql00 >> 4) : ql00) & 0x0f0f0f0fu) | (((qh00 >> qh_sh) & 0x03030303u) << 4);
+        const uint32_t u01 = ((is_hi_nib ? (ql01 >> 4) : ql01) & 0x0f0f0f0fu) | (((qh01 >> qh_sh) & 0x03030303u) << 4);
+        const int w00 = (int)((u00 & 0x1f1f1f1fu) | (((~u00 & 0x20202020u) >> 5) * 0xe0u));
+        const int w01 = (int)((u01 & 0x1f1f1f1fu) | (((~u01 & 0x20202020u) >> 5) * 0xe0u));
+
+        float ds1 = 0.0f;
+        int w10 = 0, w11 = 0;
         if (has1) {
-            const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk1 + 208));
-            ds1 = __half2float(*reinterpret_cast<const __half*>(&dh)) * (float)(int8_t)__ldg(blk1 + sc_off);
-            const uint32_t ql0 = muse_load_u32_ldg_aligned2(blk1 + ql_off);
-            const uint32_t ql1 = muse_load_u32_ldg_aligned2(blk1 + ql_off + 4);
-            const uint32_t qh0 = muse_load_u32_ldg_aligned2(blk1 + qh_off);
-            const uint32_t qh1 = muse_load_u32_ldg_aligned2(blk1 + qh_off + 4);
-            const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu) | (((qh0 >> qh_sh) & 0x03030303u) << 4);
-            const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu) | (((qh1 >> qh_sh) & 0x03030303u) << 4);
-            w10 = (int)((u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u));
-            w11 = (int)((u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u));
+            ds1 = __half2float(*reinterpret_cast<const __half*>(&dh1)) * (float)sc1;
+            const uint32_t u10 = ((is_hi_nib ? (ql10 >> 4) : ql10) & 0x0f0f0f0fu) | (((qh10 >> qh_sh) & 0x03030303u) << 4);
+            const uint32_t u11 = ((is_hi_nib ? (ql11 >> 4) : ql11) & 0x0f0f0f0fu) | (((qh11 >> qh_sh) & 0x03030303u) << 4);
+            w10 = (int)((u10 & 0x1f1f1f1fu) | (((~u10 & 0x20202020u) >> 5) * 0xe0u));
+            w11 = (int)((u11 & 0x1f1f1f1fu) | (((~u11 & 0x20202020u) >> 5) * 0xe0u));
         }
         const muse_block_q8_1* ym = yb0;
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            if (m < mc) {
-                const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
-                const float dx = __ldg(&ym->ds.x);
-                a0[m] = fmaf(ds0 * dx, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]);
-                if (has1) {
-                    a1[m] = fmaf(ds1 * dx, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]);
-                }
+            if (m >= mc) {
+                break;
+            }
+            const int2 q8 = __ldg(reinterpret_cast<const int2*>(ym->qs) + sub);
+            const float dx = __ldg(&ym->ds.x);
+            a0[m] = fmaf(ds0 * dx, (float)__dp4a(w00, q8.x, __dp4a(w01, q8.y, 0)), a0[m]);
+            if (has1) {
+                a1[m] = fmaf(ds1 * dx, (float)__dp4a(w10, q8.x, __dp4a(w11, q8.y, 0)), a1[m]);
             }
             ym += nb32;
         }

@@ -20,6 +20,7 @@ use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{Qwen4Config, Qwen4RuntimeConfig, Qwen4Variant, Qwen4VramPlan};
 use crate::cpu_iq::Qwen4CpuPool;
+use crate::draft_head_1bit::DraftHead1BitMeta;
 use crate::moe::CpuMoeDispatch;
 use crate::mtp::Qwen4MtpHeadDev;
 use crate::ple::{PleHashConfig, PleTable};
@@ -143,6 +144,7 @@ impl SlotPtrTablesDev {
         let n_gdn = cfg.n_gdn_trunk();
         let n_ple = cfg.ple_layers.len();
         let n_qsa = cfg.n_qsa_total();
+        let n_qsa_idx = if cfg.has_indexer() { n_qsa } else { 0 };
         let alloc_vec = |n: usize| -> Result<Vec<CudaBuffer>, String> {
             let mut v = Vec::with_capacity(n);
             for _ in 0..n {
@@ -162,9 +164,9 @@ impl SlotPtrTablesDev {
             qsa_vram_kv: alloc_vec(n_qsa)?,
             qsa_host_kv: alloc_vec(n_qsa)?,
             qsa_page_table: alloc_vec(n_qsa)?,
-            qsa_idx_raw: alloc_vec(n_qsa)?,
-            qsa_idx_pool: alloc_vec(n_qsa)?,
-            qsa_replay_k_idx: alloc_vec(n_qsa)?,
+            qsa_idx_raw: alloc_vec(n_qsa_idx)?,
+            qsa_idx_pool: alloc_vec(n_qsa_idx)?,
+            qsa_replay_k_idx: alloc_vec(n_qsa_idx)?,
             res_hc_after: ctx.alloc_bytes(row_bytes)?,
         })
     }
@@ -296,6 +298,22 @@ impl GdnLayerDev {
     }
 }
 
+pub struct QsaIndexerDev {
+    pub idx_q_proj: DevWeight,
+    pub idx_k_proj: DevWeight,
+    pub idx_q_norm: CudaBuffer,
+    pub idx_k_norm: CudaBuffer,
+}
+
+impl QsaIndexerDev {
+    pub fn bytes(&self) -> usize {
+        self.idx_q_proj.bytes()
+            + self.idx_k_proj.bytes()
+            + self.idx_q_norm.bytes()
+            + self.idx_k_norm.bytes()
+    }
+}
+
 pub struct QsaLayerDev {
     pub qsa_slot: usize,
     pub attn_q: DevWeight,
@@ -304,10 +322,7 @@ pub struct QsaLayerDev {
     pub attn_output: DevWeight,
     pub attn_q_norm: CudaBuffer,
     pub attn_k_norm: CudaBuffer,
-    pub idx_q_proj: DevWeight,
-    pub idx_k_proj: DevWeight,
-    pub idx_q_norm: CudaBuffer,
-    pub idx_k_norm: CudaBuffer,
+    pub indexer: Option<QsaIndexerDev>,
 }
 
 impl QsaLayerDev {
@@ -318,10 +333,7 @@ impl QsaLayerDev {
             + self.attn_output.bytes()
             + self.attn_q_norm.bytes()
             + self.attn_k_norm.bytes()
-            + self.idx_q_proj.bytes()
-            + self.idx_k_proj.bytes()
-            + self.idx_q_norm.bytes()
-            + self.idx_k_norm.bytes()
+            + self.indexer.as_ref().map_or(0, QsaIndexerDev::bytes)
     }
 }
 
@@ -360,14 +372,143 @@ impl PleLayerDev {
     }
 }
 
+pub enum LayerResDev {
+    Hc {
+        hc_attn_norm: CudaBuffer,
+        hc_attn_di: HcDownInjectDev,
+        hc_attn_up: DevWeight,
+        hc_ffn_norm: CudaBuffer,
+        hc_ffn_di: HcDownInjectDev,
+        hc_ffn_up: DevWeight,
+    },
+    Standard {
+        attn_norm: CudaBuffer,
+        post_attention_norm: CudaBuffer,
+    },
+}
+
+impl LayerResDev {
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Hc {
+                hc_attn_norm,
+                hc_attn_di,
+                hc_attn_up,
+                hc_ffn_norm,
+                hc_ffn_di,
+                hc_ffn_up,
+            } => {
+                hc_attn_norm.bytes()
+                    + hc_attn_di.bytes()
+                    + hc_attn_up.bytes()
+                    + hc_ffn_norm.bytes()
+                    + hc_ffn_di.bytes()
+                    + hc_ffn_up.bytes()
+            }
+            Self::Standard {
+                attn_norm,
+                post_attention_norm,
+            } => attn_norm.bytes() + post_attention_norm.bytes(),
+        }
+    }
+}
+
+pub enum OutputNormDev {
+    Hc {
+        norm: CudaBuffer,
+        down: DevWeight,
+        up: DevWeight,
+    },
+    Standard {
+        output_norm: CudaBuffer,
+    },
+}
+
+impl OutputNormDev {
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Hc { norm, down, up } => norm.bytes() + down.bytes() + up.bytes(),
+            Self::Standard { output_norm } => output_norm.bytes(),
+        }
+    }
+}
+
+pub struct DraftHead1BitDev {
+    pub sign_bits: CudaBuffer,
+    pub row_mu: CudaBuffer,
+    pub row_scale: CudaBuffer,
+    pub row_err_w: CudaBuffer,
+    pub x_sum: CudaBuffer,
+    pub x_norm: CudaBuffer,
+    pub row_lb: CudaBuffer,
+    pub row_ub: CudaBuffer,
+    pub blk_max_ub: CudaBuffer,
+    pub cand_ids: CudaBuffer,
+    pub cand_count_mapped: CudaMappedPinnedBuffer,
+    pub vocab_size: usize,
+    pub hidden_dim: usize,
+    pub n_blocks: usize,
+    pub cand_cap: usize,
+}
+
+impl DraftHead1BitDev {
+    pub fn upload(
+        ctx: &CudaContext,
+        meta: &DraftHead1BitMeta,
+        stream: &CudaStream,
+    ) -> Result<Self, String> {
+        let v = meta.vocab_size;
+        let d = meta.hidden_dim;
+        let n_blocks = meta.n_blocks;
+        let cand_cap = v.min(16_384).max(1);
+        let sign_bits = ctx.alloc_bytes((meta.sign_bits.len() * 4).max(4))?;
+        if !meta.sign_bits.is_empty() {
+            sign_bits.upload_async(&meta.sign_bits, stream)?;
+        }
+        let row_mu = ctx.alloc_bytes((v * 4).max(4))?;
+        let row_scale = ctx.alloc_bytes((v * 4).max(4))?;
+        let row_err_w = ctx.alloc_bytes((v * 4).max(4))?;
+        if v > 0 {
+            row_mu.upload_async(&meta.row_mu, stream)?;
+            row_scale.upload_async(&meta.row_scale, stream)?;
+            row_err_w.upload_async(&meta.row_err_w, stream)?;
+        }
+        Ok(Self {
+            sign_bits,
+            row_mu,
+            row_scale,
+            row_err_w,
+            x_sum: ctx.alloc_bytes(DECODE_BATCH_MAX * 4)?,
+            x_norm: ctx.alloc_bytes(DECODE_BATCH_MAX * 4)?,
+            row_lb: ctx.alloc_bytes((DECODE_BATCH_MAX * v * 4).max(4))?,
+            row_ub: ctx.alloc_bytes((DECODE_BATCH_MAX * v * 4).max(4))?,
+            blk_max_ub: ctx.alloc_bytes((DECODE_BATCH_MAX * n_blocks * 4).max(4))?,
+            cand_ids: ctx.alloc_bytes(cand_cap * 4)?,
+            cand_count_mapped: ctx.alloc_mapped_pinned_bytes(64)?,
+            vocab_size: v,
+            hidden_dim: d,
+            n_blocks,
+            cand_cap,
+        })
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.sign_bits.bytes()
+            + self.row_mu.bytes()
+            + self.row_scale.bytes()
+            + self.row_err_w.bytes()
+            + self.x_sum.bytes()
+            + self.x_norm.bytes()
+            + self.row_lb.bytes()
+            + self.row_ub.bytes()
+            + self.blk_max_ub.bytes()
+            + self.cand_ids.bytes()
+    }
+}
+
 pub struct Qwen4LayerDev {
     pub layer: usize,
-    pub hc_attn_norm: CudaBuffer,
-    pub hc_attn_di: HcDownInjectDev,
-    pub hc_attn_up: DevWeight,
-    pub hc_ffn_norm: CudaBuffer,
-    pub hc_ffn_di: HcDownInjectDev,
-    pub hc_ffn_up: DevWeight,
+    pub res: LayerResDev,
     pub mixer: MixerLayerDev,
     pub ple: Option<PleLayerDev>,
     pub ffn_gate_inp: DevWeight,
@@ -379,12 +520,7 @@ pub struct Qwen4LayerDev {
 
 impl Qwen4LayerDev {
     pub fn bytes(&self) -> usize {
-        self.hc_attn_norm.bytes()
-            + self.hc_attn_di.bytes()
-            + self.hc_attn_up.bytes()
-            + self.hc_ffn_norm.bytes()
-            + self.hc_ffn_di.bytes()
-            + self.hc_ffn_up.bytes()
+        self.res.bytes()
             + self.mixer.bytes()
             + self.ple.as_ref().map_or(0, PleLayerDev::bytes)
             + self.ffn_gate_inp.bytes()
@@ -476,14 +612,23 @@ impl L2PrefetchTable {
                     lens.push(take as u64);
                     budget -= take;
                 };
-                match &l.hc_attn_di {
-                    HcDownInjectDev::Fused { down_inject } => push_w(down_inject),
-                    HcDownInjectDev::Split { down, inject } => {
-                        push_w(down);
-                        push_w(inject);
+                match &l.res {
+                    LayerResDev::Hc {
+                        hc_attn_di,
+                        hc_attn_up,
+                        ..
+                    } => {
+                        match hc_attn_di {
+                            HcDownInjectDev::Fused { down_inject } => push_w(down_inject),
+                            HcDownInjectDev::Split { down, inject } => {
+                                push_w(down);
+                                push_w(inject);
+                            }
+                        }
+                        push_w(hc_attn_up);
                     }
+                    LayerResDev::Standard { .. } => {}
                 }
-                push_w(&l.hc_attn_up);
                 match &l.mixer {
                     MixerLayerDev::Gdn(g) => {
                         match &g.qkv_gate {
@@ -658,7 +803,10 @@ impl Qwen4Scratch {
         let ff_sh = cfg.n_ff_shexp;
         let max_blocks = ((max_ctx + 3) / 4).max(1024);
         let n_wy32_chunks = (m_sub + GDN_WY32_CHUNK_SIZE - 1) / GDN_WY32_CHUNK_SIZE;
-        let ple_host_bytes = if cfg.ple_layers.is_empty() {
+        let has_hc = cfg.has_hc();
+        let has_idx = cfg.has_indexer();
+        let has_ple = !cfg.ple_layers.is_empty();
+        let ple_host_bytes = if !has_ple {
             4096
         } else {
             m_macro * d * 4
@@ -671,11 +819,15 @@ impl Qwen4Scratch {
             xn_f32: ctx.alloc_bytes(m_sub * hc_dim * 4)?,
             xn_q8: ctx.alloc_bytes(m_sub * (hc_dim / 32) * Q8_1_BLOCK_BYTES)?,
             x_f16: ctx.alloc_bytes(m_sub * max_f16_k * 2)?,
-            hc_lo_inj: ctx.alloc_bytes(m_sub * (hc_lr + hc) * 4)?,
-            hc_lo_f32: ctx.alloc_bytes(m_sub * hc_lr * 4)?,
-            hc_lo_q8: ctx.alloc_bytes(m_sub * ((hc_lr + 31) / 32) * Q8_1_BLOCK_BYTES)?,
-            hc_inj: ctx.alloc_bytes(PREFILL_CHUNK_MAX * hc * 4)?,
-            hc_gate: ctx.alloc_bytes(m_sub * hc_dim * 4)?,
+            hc_lo_inj: ctx.alloc_bytes(if has_hc { m_sub * (hc_lr + hc) * 4 } else { 256 })?,
+            hc_lo_f32: ctx.alloc_bytes(if has_hc { m_sub * hc_lr * 4 } else { 256 })?,
+            hc_lo_q8: ctx.alloc_bytes(if has_hc {
+                m_sub * ((hc_lr + 31) / 32) * Q8_1_BLOCK_BYTES
+            } else {
+                256
+            })?,
+            hc_inj: ctx.alloc_bytes(if has_hc { PREFILL_CHUNK_MAX * hc * 4 } else { 256 })?,
+            hc_gate: ctx.alloc_bytes(m_sub * hc_dim.max(conv_ch) * 4)?,
             mixed_f32: ctx.alloc_bytes(m_macro * d * 4)?,
             mixed_q8: ctx.alloc_bytes(m_sub * (d / 32) * Q8_1_BLOCK_BYTES)?,
             block_out: ctx.alloc_bytes(m_macro * d * 4)?,
@@ -697,21 +849,43 @@ impl Qwen4Scratch {
             qsa_v: ctx.alloc_bytes(m_sub * h_kv * head_d * 4)?,
             qsa_q_rot: ctx.alloc_bytes(m_sub * q_rot_dim * 4)?,
             qsa_gate: ctx.alloc_bytes(m_sub * q_rot_dim * 4)?,
-            qsa_q_idx_raw: ctx.alloc_bytes(m_sub * cfg.indexer_head_count * cfg.indexer_key_length * 4)?,
-            qsa_k_idx_raw: ctx.alloc_bytes(m_sub * cfg.indexer_key_length * 4)?,
-            qsa_q_idx: ctx.alloc_bytes(m_sub * cfg.indexer_head_count * cfg.indexer_key_length * 4)?,
-            qsa_idx_scores_a: ctx.alloc_bytes(
+            qsa_q_idx_raw: ctx.alloc_bytes(if has_idx {
+                m_sub * cfg.indexer_head_count * cfg.indexer_key_length * 4
+            } else {
+                256
+            })?,
+            qsa_k_idx_raw: ctx.alloc_bytes(if has_idx {
+                m_sub * cfg.indexer_key_length * 4
+            } else {
+                256
+            })?,
+            qsa_q_idx: ctx.alloc_bytes(if has_idx {
+                m_sub * cfg.indexer_head_count * cfg.indexer_key_length * 4
+            } else {
+                256
+            })?,
+            qsa_idx_scores_a: ctx.alloc_bytes(if has_idx {
                 (128usize.saturating_mul(max_blocks).saturating_mul(4))
                     .min(32 * 1024 * 1024)
-                    .max(QSA_IDX_BATCH * max_blocks * 4),
-            )?,
-            qsa_group_blks: ctx.alloc_bytes(m_sub * 512 * 4)?,
-            qsa_cell_ids: ctx.alloc_bytes(DECODE_BATCH_MAX * QSA_TOPK_MAX_CELLS * 4)?,
+                    .max(QSA_IDX_BATCH * max_blocks * 4)
+            } else {
+                256
+            })?,
+            qsa_group_blks: ctx.alloc_bytes(if has_idx { m_sub * 512 * 4 } else { 256 })?,
+            qsa_cell_ids: ctx.alloc_bytes(if has_idx {
+                DECODE_BATCH_MAX * QSA_TOPK_MAX_CELLS * 4
+            } else {
+                256
+            })?,
             qsa_part_o: ctx.alloc_bytes(h_q * QSA_DECODE_MAX_SPLITS * head_d * 4)?,
             qsa_part_ml: ctx.alloc_bytes(h_q * QSA_DECODE_MAX_SPLITS * 2 * 4)?,
-            ple_emb: ctx.alloc_bytes(m_sub * d * 4)?,
-            ple_emb_q8: ctx.alloc_bytes(m_sub * (d / 32) * Q8_1_BLOCK_BYTES)?,
-            ple_val: ctx.alloc_bytes(m_sub * d * 4)?,
+            ple_emb: ctx.alloc_bytes(if has_ple { m_sub * d * 4 } else { 256 })?,
+            ple_emb_q8: ctx.alloc_bytes(if has_ple {
+                m_sub * (d / 32) * Q8_1_BLOCK_BYTES
+            } else {
+                256
+            })?,
+            ple_val: ctx.alloc_bytes(if has_ple { m_sub * d * 4 } else { 256 })?,
             router_logits: ctx.alloc_bytes(m_sub * cfg.n_expert * 4)?,
             topk_ids: ctx.alloc_bytes(PREFILL_CHUNK_MAX * cfg.n_expert_used * 4)?,
             topk_wts: ctx.alloc_bytes(PREFILL_CHUNK_MAX * cfg.n_expert_used * 4)?,
@@ -935,9 +1109,8 @@ pub struct Qwen4Runtime {
     pub dflash2_tap_layers: Vec<usize>,
     pub layers: Vec<Qwen4LayerDev>,
     pub output_weight: DevWeight,
-    pub output_hc_up: DevWeight,
-    pub output_hc_down: DevWeight,
-    pub output_hc_norm: CudaBuffer,
+    pub draft_head_1bit: Option<DraftHead1BitDev>,
+    pub output_norm: OutputNormDev,
     pub token_embd: DevWeight,
     pub grids: GridTablesDev,
     pub ev_compute_done: CudaEvent,
@@ -1004,12 +1177,15 @@ pub fn ty_to_embed_code(ty: GgmlType) -> Option<i32> {
         GgmlType::F32 => Some(0),
         GgmlType::F16 => Some(1),
         GgmlType::Q8_0 => Some(8),
+        GgmlType::Q2_K => Some(10),
+        GgmlType::Q3_K => Some(11),
         GgmlType::Q4_K => Some(12),
         GgmlType::Q5_K => Some(13),
         GgmlType::Q6_K => Some(14),
         GgmlType::IQ4_NL => Some(20),
         GgmlType::IQ4_XS => Some(23),
         GgmlType::BF16 => Some(30),
+        GgmlType::MXFP4 => Some(39),
         GgmlType::Q2_0 => Some(42),
         _ => None,
     }

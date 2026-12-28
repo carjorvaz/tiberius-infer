@@ -18,8 +18,8 @@ use crate::dflash2::{
 use crate::mtp::MtpDraftResult;
 use crate::runtime::cuda_graphs::{DecodeGraphKey, PHASE_DFLASH2_DRAFT};
 use crate::runtime::{
-    ty_to_embed_code, ty_uses_f32_act, DevWeight, Kernels, Qwen4Runtime, ARGMAX_PARTS,
-    DECODE_BATCH_MAX, DFLASH2_TAP_LAYERS, PREFILL_GPU_STATIC_MAX, Q8_1_BLOCK_BYTES,
+    ty_to_embed_code, ty_uses_f32_act, DevWeight, DraftHead1BitDev, Kernels, Qwen4Runtime,
+    ARGMAX_PARTS, DECODE_BATCH_MAX, DFLASH2_TAP_LAYERS, PREFILL_GPU_STATIC_MAX, Q8_1_BLOCK_BYTES,
 };
 
 pub const DFLASH2_INGEST_BATCH: usize = 256;
@@ -1477,6 +1477,22 @@ pub fn launch_dflash2_head_subset(
     unsafe { func.launch((gx, 1, 1), (block_x, 1, 1), 0, stream, &mut p) }
 }
 
+#[inline]
+fn dflash2_head_subset_supports(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::BF16
+            | GgmlType::Q8_0
+            | GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::IQ4_NL
+            | GgmlType::IQ4_XS
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn launch_dflash2_draft_graph_body(
     df: &Dflash2GpuState,
@@ -1485,6 +1501,29 @@ pub fn launch_dflash2_draft_graph_body(
     output_weight: &DevWeight,
     block_size: usize,
     fallback_logits_ptr: u64,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    launch_dflash2_draft_body_with_screen(
+        df,
+        k,
+        token_embd,
+        output_weight,
+        block_size,
+        fallback_logits_ptr,
+        None,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_draft_body_with_screen(
+    df: &Dflash2GpuState,
+    k: &Kernels,
+    token_embd: &DevWeight,
+    output_weight: &DevWeight,
+    block_size: usize,
+    fallback_logits_ptr: u64,
+    draft_head_1bit: Option<&DraftHead1BitDev>,
     stream: &CudaStream,
 ) -> Result<(), String> {
     let b = block_size;
@@ -1881,6 +1920,149 @@ pub fn launch_dflash2_draft_graph_body(
             ids_buf.as_device_ptr(),
             df.draft_vocab_len,
         )
+    } else if let Some(dh) = draft_head_1bit.filter(|dh| {
+        dh.vocab_size == output_weight.n_rows
+            && dh.hidden_dim == output_weight.n_cols
+            && dflash2_head_subset_supports(output_weight.ty)
+    }) {
+        let mut x_p = out_h_f32;
+        let mut xs_p = dh.x_sum.as_device_ptr();
+        let mut xn_p = dh.x_norm.as_device_ptr();
+        let mut mi = draft_rows as i32;
+        let mut di = dh.hidden_dim as i32;
+        let mut p_stats = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut xs_p as *mut u64 as *mut c_void,
+            &mut xn_p as *mut u64 as *mut c_void,
+            &mut mi as *mut i32 as *mut c_void,
+            &mut di as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Argument types match k_dflash2_1bit_row_stats ABI.
+        unsafe {
+            k.dflash2_1bit_row_stats.launch(
+                (draft_rows as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut p_stats,
+            )?;
+        }
+        let mut sb_p = dh.sign_bits.as_device_ptr();
+        let mut mu_p = dh.row_mu.as_device_ptr();
+        let mut sc_p = dh.row_scale.as_device_ptr();
+        let mut ew_p = dh.row_err_w.as_device_ptr();
+        let mut lb_p = dh.row_lb.as_device_ptr();
+        let mut ub_p = dh.row_ub.as_device_ptr();
+        let mut bm_p = dh.blk_max_ub.as_device_ptr();
+        let mut vi = dh.vocab_size as i32;
+        let mut p_scr = [
+            &mut sb_p as *mut u64 as *mut c_void,
+            &mut mu_p as *mut u64 as *mut c_void,
+            &mut sc_p as *mut u64 as *mut c_void,
+            &mut ew_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut xs_p as *mut u64 as *mut c_void,
+            &mut xn_p as *mut u64 as *mut c_void,
+            &mut lb_p as *mut u64 as *mut c_void,
+            &mut ub_p as *mut u64 as *mut c_void,
+            &mut bm_p as *mut u64 as *mut c_void,
+            &mut mi as *mut i32 as *mut c_void,
+            &mut vi as *mut i32 as *mut c_void,
+            &mut di as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Argument types match k_dflash2_1bit_screen_blocks ABI.
+        unsafe {
+            k.dflash2_1bit_screen_blocks.launch(
+                (dh.n_blocks as u32, draft_rows as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut p_scr,
+            )?;
+        }
+        let mut cid_p = dh.cand_ids.as_device_ptr();
+        let mut ccnt_p = dh.cand_count_mapped.as_device_ptr();
+        let mut nb_i = dh.n_blocks as i32;
+        let mut ks_i = df.cfg.top_k.min(dh.vocab_size) as i32;
+        let mut cap_i = dh.cand_cap as i32;
+        let mut p_col = [
+            &mut lb_p as *mut u64 as *mut c_void,
+            &mut ub_p as *mut u64 as *mut c_void,
+            &mut bm_p as *mut u64 as *mut c_void,
+            &mut cid_p as *mut u64 as *mut c_void,
+            &mut ccnt_p as *mut u64 as *mut c_void,
+            &mut mi as *mut i32 as *mut c_void,
+            &mut vi as *mut i32 as *mut c_void,
+            &mut nb_i as *mut i32 as *mut c_void,
+            &mut ks_i as *mut i32 as *mut c_void,
+            &mut cap_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Argument types match k_dflash2_1bit_collect_cands ABI.
+        unsafe {
+            k.dflash2_1bit_collect_cands
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut p_col)?;
+        }
+        stream.synchronize()?;
+        // SAFETY: stream synchronized after k_dflash2_1bit_collect_cands wrote cand_count_mapped[0].
+        let raw_cnt = unsafe { core::ptr::read_volatile(dh.cand_count_mapped.as_ptr() as *const i32) };
+        let cand_cnt = if raw_cnt > 0 { raw_cnt as usize } else { 0 };
+        if cand_cnt > 0 && cand_cnt <= dh.cand_cap {
+            launch_dflash2_head_subset(
+                k,
+                output_weight,
+                cid_p,
+                cand_cnt,
+                out_h_f32,
+                out_h_q8,
+                fallback_logits_ptr,
+                draft_rows,
+                stream,
+            )?;
+            (fallback_logits_ptr, cid_p, cand_cnt)
+        } else {
+            let mut w = output_weight.dptr();
+            let mut x = if ty_uses_f32_act(output_weight.ty) {
+                out_h_f32
+            } else {
+                out_h_q8
+            };
+            let mut y = fallback_logits_ptr;
+            let mut mi_f = draft_rows as i32;
+            let mut ni = output_weight.n_rows as i32;
+            let mut ki = output_weight.n_cols as i32;
+            let (func, block_x, rows_per_cta) = match output_weight.ty {
+                GgmlType::F32 => (&k.gemv_f32, 256u32, 8usize),
+                GgmlType::F16 => (&k.gemv_f16, 256u32, 8usize),
+                GgmlType::BF16 => (&k.gemv_bf16, 128u32, 4usize),
+                GgmlType::Q8_0 if output_weight.is_q8_soa => (&k.gemv_q8_0_soa, 256u32, 8usize),
+                GgmlType::Q8_0 => (&k.gemv_q8_0, 256u32, 8usize),
+                GgmlType::Q4_K => (&k.gemv_q4_k, 256u32, 8usize),
+                GgmlType::Q5_K => (&k.gemv_q5_k, 256u32, 8usize),
+                GgmlType::Q6_K => (&k.gemv_q6_k, 256u32, 8usize),
+                GgmlType::IQ4_NL => (&k.gemv_iq4_nl, 256u32, 8usize),
+                GgmlType::IQ4_XS => (&k.gemv_iq4_xs, 256u32, 8usize),
+                GgmlType::MXFP4 => (&k.gemv_mxfp4, 256u32, 8usize),
+                GgmlType::Q3_K => (&k.gemv_q3_k, 256u32, 8usize),
+                GgmlType::Q2_K => (&k.gemv_q2_k, 256u32, 8usize),
+                other => {
+                    return Err(format!(
+                        "dflash2: unsupported output_weight quant {other:?} for full head"
+                    ))
+                }
+            };
+            let gx = ((output_weight.n_rows + rows_per_cta - 1) / rows_per_cta) as u32;
+            let mut p = [
+                &mut w as *mut u64 as *mut c_void,
+                &mut x as *mut u64 as *mut c_void,
+                &mut y as *mut u64 as *mut c_void,
+                &mut mi_f as *mut i32 as *mut c_void,
+                &mut ni as *mut i32 as *mut c_void,
+                &mut ki as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_gemv_* ABI.
+            unsafe { func.launch((gx, 1, 1), (block_x, 1, 1), 0, stream, &mut p)? };
+            (fallback_logits_ptr, 0u64, df.cfg.vocab)
+        }
     } else {
         let mut w = output_weight.dptr();
         let mut x = if ty_uses_f32_act(output_weight.ty) {
@@ -1903,6 +2085,9 @@ pub fn launch_dflash2_draft_graph_body(
             GgmlType::Q6_K => (&k.gemv_q6_k, 256u32, 8usize),
             GgmlType::IQ4_NL => (&k.gemv_iq4_nl, 256u32, 8usize),
             GgmlType::IQ4_XS => (&k.gemv_iq4_xs, 256u32, 8usize),
+            GgmlType::MXFP4 => (&k.gemv_mxfp4, 256u32, 8usize),
+            GgmlType::Q3_K => (&k.gemv_q3_k, 256u32, 8usize),
+            GgmlType::Q2_K => (&k.gemv_q2_k, 256u32, 8usize),
             other => {
                 return Err(format!(
                     "dflash2: unsupported output_weight quant {other:?} for full head"
@@ -3002,7 +3187,10 @@ impl Qwen4Runtime {
         df.step_params.upload_async(&[step], stream)?;
 
         let fallback_logits = self.scratch.logits.as_device_ptr();
-        if self.rt_cfg.use_cuda_graphs {
+        let use_1bit_screen = df.draft_vocab_ids.is_none()
+            && self.draft_head_1bit.is_some()
+            && dflash2_head_subset_supports(self.output_weight.ty);
+        if self.rt_cfg.use_cuda_graphs && !use_1bit_screen {
             let key = DecodeGraphKey {
                 slot_id: 0,
                 layer: 0,
@@ -3033,13 +3221,18 @@ impl Qwen4Runtime {
                 self.stats.graph_launches += 1;
             }
         } else {
-            launch_dflash2_draft_graph_body(
+            launch_dflash2_draft_body_with_screen(
                 df,
                 &self.k,
                 &self.token_embd,
                 &self.output_weight,
                 block_size,
                 fallback_logits,
+                if use_1bit_screen {
+                    self.draft_head_1bit.as_ref()
+                } else {
+                    None
+                },
                 stream,
             )?;
         }

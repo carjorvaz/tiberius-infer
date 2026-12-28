@@ -376,7 +376,7 @@ __global__ void __launch_bounds__(256, 4) k_hc_combine_inplace(
     const int tc = blockIdx.x;
     if (tc >= M * hc) return;
     const int t = tc / hc;
-    const float w = 2.0f * sigmoidf_fast(__ldg(inject + tc));
+    const float w = (inject != nullptr) ? (2.0f * sigmoidf_fast(__ldg(inject + tc))) : 1.0f;
     float* rr = res_hc + (size_t)tc * D;
     const float* br = block_out + (size_t)t * D;
     if ((D & 3) == 0) {
@@ -413,7 +413,7 @@ __global__ void k_hc_combine_grouped_rmsnorm_q8_1(
     if (tc >= M * hc) return;
     const int t = tc / hc;
     const int c = tc - t * hc;
-    const float w_inj = 2.0f * sigmoidf_fast(inject[tc]);
+    const float w_inj = (inject != nullptr) ? (2.0f * sigmoidf_fast(inject[tc])) : 1.0f;
     float* rr = res_hc + (size_t)tc * D;
     const float* br = block_out + (size_t)t * D;
     const float* wr = w_norm + (size_t)c * D;
@@ -937,7 +937,7 @@ __global__ void k_gdn_gated_rmsnorm_q8_1(
     const float* __restrict__ ssm_norm,
     float* __restrict__ y_f32,
     uint8_t* __restrict__ y_q8,
-    int M, int H_v, float eps
+    int M, int H_v, float eps, int gate_silu
 ) {
     __shared__ float s_w[4];
     const int th = blockIdx.x;
@@ -957,7 +957,9 @@ __global__ void k_gdn_gated_rmsnorm_q8_1(
         if (lane == 0) s_w[0] = rsqrtf(tot * 0.0078125f + eps);
     }
     __syncthreads();
-    const float v = ov * s_w[0] * ssm_norm[tid] * sigmoidf_fast(zrow[tid]);
+    const float zv = zrow[tid];
+    const float gv = (gate_silu != 0) ? siluf_fast(zv) : sigmoidf_fast(zv);
+    const float v = ov * s_w[0] * ssm_norm[tid] * gv;
     if (y_f32 != nullptr) y_f32[(size_t)th * 128 + tid] = v;
     if (y_q8 != nullptr) {
         const float amax = warp_reduce_max(fabsf(v));

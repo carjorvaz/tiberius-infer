@@ -35,6 +35,7 @@ use ti_format::ortho_proj::{
     validate_proj_strength, OrthoProjBasis, OrthoProjLayerBasis, OrthoProjMode,
 };
 use ti_format::router_steer::{validate_steer_strength, RouterSteerBias, RouterSteerSpace};
+use ti_moe::cassette::{validate_cassette_beta, CassetteBiasTable};
 use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleState};
 use ti_moe::isa::align256;
 use ti_moe::thermal::OptaneThermalPoller;
@@ -419,6 +420,7 @@ pub struct TrunkLayer {
     pub ortho_proj: Option<DeviceOrthoProjLayer>,
     pub ortho_proj_host: Option<OrthoProjLayerBasis>,
     pub router_steer: Option<CudaBuffer>,
+    pub cassette_bias: Option<CudaBuffer>,
 }
 
 pub struct Kernels {
@@ -701,6 +703,7 @@ pub struct Dsv41Runtime {
     decode_graphs_batch: [[Option<DecodeGraphs>; 9]; 2],
     gpu_breakdown: Option<GpuBreakdown>,
     dspark_main_hidden: Option<CudaBuffer>,
+    pub(super) dspark_captured_tokens: usize,
     dspark_r4_preload: Option<crate::dspark::DsparkPreloadHandle>,
     _cublas: CublasHandle,
     pub stream: CudaStream,
@@ -858,6 +861,21 @@ pub struct Dsv41Runtime {
     router_steer_vram_bytes: usize,
     pending_row_steer_scales: Vec<f32>,
     default_steer_scale: f32,
+
+    pub(super) cassette_active: bool,
+    cassette_hash: u64,
+    cassette_active_layers: usize,
+    cassette_vram_bytes: usize,
+    pending_row_cassette_betas: Vec<f32>,
+    default_cassette_beta: f32,
+    d_cassette_betas: Option<CudaBuffer>,
+    pin_cassette_betas: Option<CudaPinnedBuffer>,
+    pub(super) short_followup_graph_steps: u64,
+    pub(super) ced_yoco_skipped_layers: u64,
+    pub(super) greedy_argmax_4b_steps: u64,
+    pub(super) active_prefill_raw_valid_start: usize,
+    pub(super) active_prefill_skip_l20_comp: bool,
+    pub(super) active_prompt_end_pos: Option<usize>,
 
     pub(super) extract_last_tok_residuals: Option<Vec<Vec<f32>>>,
 
@@ -1467,6 +1485,183 @@ impl Dsv41Runtime {
     #[inline]
     pub(super) fn steer_scales_ptr(&self, row_off: usize) -> CUdeviceptr {
         self.d_steer_scales.as_device_ptr() + (row_off * 4) as u64
+    }
+
+    #[inline]
+    pub fn has_cassette(&self) -> bool {
+        self.cassette_active_layers > 0
+    }
+
+    #[inline]
+    pub fn cassette_hash(&self) -> u64 {
+        self.cassette_hash
+    }
+
+    #[inline]
+    pub fn cassette_vram_bytes(&self) -> usize {
+        self.cassette_vram_bytes
+    }
+
+    #[inline]
+    pub fn dspark_captured_tokens(&self) -> usize {
+        self.dspark_captured_tokens
+    }
+
+    #[inline]
+    pub fn set_active_prompt_end_pos(&mut self, end_pos: Option<usize>) -> Option<usize> {
+        core::mem::replace(&mut self.active_prompt_end_pos, end_pos)
+    }
+
+    #[inline]
+    pub fn short_followup_graph_steps(&self) -> u64 {
+        self.short_followup_graph_steps
+    }
+
+    #[inline]
+    pub fn ced_yoco_skipped_layers(&self) -> u64 {
+        self.ced_yoco_skipped_layers
+    }
+
+    #[inline]
+    pub fn greedy_argmax_4b_steps(&self) -> u64 {
+        self.greedy_argmax_4b_steps
+    }
+
+    pub fn set_default_cassette_beta(&mut self, beta: f32) -> Result<(), String> {
+        let b = validate_cassette_beta(beta).map_err(|e| e.to_string())?;
+        if b != 0.0 && self.cassette_active_layers == 0 {
+            return Err(
+                "non-zero cassette_beta requested but no --cassette is loaded".to_string(),
+            );
+        }
+        self.default_cassette_beta = b;
+        self.pending_row_cassette_betas.clear();
+        Ok(())
+    }
+
+    pub fn set_batch_cassette_betas(&mut self, row_cassette_betas: &[f32]) {
+        self.pending_row_cassette_betas.clear();
+        self.pending_row_cassette_betas
+            .extend_from_slice(row_cassette_betas);
+    }
+
+    pub fn attach_cassette_bias_table(&mut self, table: &CassetteBiasTable) -> Result<(), String> {
+        if table.is_empty() {
+            self.clear_cassette_bias_table();
+            return Ok(());
+        }
+        if table.n_layers() != self.cfg.block_count || table.n_experts() != self.cfg.n_expert {
+            return Err(format!(
+                "Dsv41Runtime::attach_cassette_bias_table dimension mismatch: got ({}, {}), expected ({}, {})",
+                table.n_layers(),
+                table.n_experts(),
+                self.cfg.block_count,
+                self.cfg.n_expert
+            ));
+        }
+        let n_exp = self.cfg.n_expert;
+        let mut staged: Vec<Option<CudaBuffer>> = (0..self.cfg.block_count).map(|_| None).collect();
+        let mut active_count = 0usize;
+        let mut vram_bytes = 0usize;
+        for il in 0..self.cfg.block_count {
+            if let Some(unit_row) = table.build_layer_unit_bias_vec(il) {
+                let bytes = n_exp * 4;
+                let buf = self.ctx.alloc_bytes(bytes)?;
+                buf.upload_at_async(0, &unit_row, &self.stream)?;
+                vram_bytes = vram_bytes.saturating_add(bytes);
+                staged[il] = Some(buf);
+                active_count += 1;
+            }
+        }
+        let beta_bytes = self.max_chunk * 4;
+        let d_betas = self.ctx.alloc_bytes(beta_bytes)?;
+        let pin_betas = self.ctx.alloc_pinned_bytes(beta_bytes)?;
+        vram_bytes = vram_bytes.saturating_add(beta_bytes);
+        self.stream.synchronize()?;
+        self.invalidate_decode_graphs();
+        for (il, lyr) in self.layers.iter_mut().enumerate() {
+            lyr.cassette_bias = staged[il].take();
+        }
+        self.d_cassette_betas = Some(d_betas);
+        self.pin_cassette_betas = Some(pin_betas);
+        self.cassette_hash = table.hash64();
+        self.cassette_active_layers = active_count;
+        self.cassette_vram_bytes = vram_bytes;
+        self.cassette_active = false;
+        Ok(())
+    }
+
+    pub fn clear_cassette_bias_table(&mut self) {
+        self.invalidate_decode_graphs();
+        for lyr in self.layers.iter_mut() {
+            lyr.cassette_bias = None;
+        }
+        self.d_cassette_betas = None;
+        self.pin_cassette_betas = None;
+        self.cassette_hash = 0;
+        self.cassette_active_layers = 0;
+        self.cassette_vram_bytes = 0;
+        self.cassette_active = false;
+        self.default_cassette_beta = 0.0;
+        self.pending_row_cassette_betas.clear();
+    }
+
+    pub(super) fn prepare_cassette_betas_for_batch(&mut self, nt: usize) -> Result<bool, String> {
+        if self.cassette_active_layers == 0 || nt == 0 {
+            self.pending_row_cassette_betas.clear();
+            self.cassette_active = false;
+            return Ok(false);
+        }
+        if nt > self.max_chunk {
+            return Err(format!(
+                "prepare_cassette_betas_for_batch: nt ({nt}) exceeds max_chunk ({})",
+                self.max_chunk
+            ));
+        }
+        let (Some(ref mut pin_betas), Some(ref d_betas)) =
+            (self.pin_cassette_betas.as_mut(), self.d_cassette_betas.as_ref())
+        else {
+            self.pending_row_cassette_betas.clear();
+            self.cassette_active = false;
+            return Ok(false);
+        };
+        let mut any_nonzero = false;
+        // SAFETY: pin_cassette_betas holds max_chunk f32 elements and nt <= max_chunk.
+        let dst = unsafe { pin_mut_slice::<f32>(pin_betas, nt) };
+        if self.pending_row_cassette_betas.len() == nt {
+            for (slot, &b) in dst.iter_mut().zip(self.pending_row_cassette_betas.iter()) {
+                let v = validate_cassette_beta(b).map_err(|e| e.to_string())?;
+                *slot = v;
+                if v != 0.0 {
+                    any_nonzero = true;
+                }
+            }
+        } else {
+            let v = self.default_cassette_beta;
+            dst.fill(v);
+            any_nonzero = v != 0.0;
+        }
+        self.pending_row_cassette_betas.clear();
+        d_betas.upload_at_async(0, dst, &self.stream)?;
+        self.cassette_active = any_nonzero;
+        Ok(any_nonzero)
+    }
+
+    #[inline]
+    pub(super) fn cassette_betas_ptr(&self, row_off: usize) -> CUdeviceptr {
+        match self.d_cassette_betas {
+            Some(ref buf) => buf.as_device_ptr() + (row_off * 4) as u64,
+            None => 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn effective_raw_valid_start(&self, il: usize, kv_slot_idx: usize) -> i32 {
+        if il < crate::config::DSV41_YOCO_SPLIT_LAYER {
+            return 0;
+        }
+        let kv_vs = self.kv_slot(kv_slot_idx).consumer_raw_valid_start;
+        kv_vs.max(self.active_prefill_raw_valid_start) as i32
     }
 
     pub fn extract_layer_residuals_f32(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>, String> {

@@ -16,8 +16,11 @@ pub mod vcache;
 pub mod weights;
 
 pub use gguf::{
-    DFly21QuantMode, DFly21Weights, Hy4GgufConfig, Hy4GgufRuntime, Hy4GgufRuntimeConfig,
-    Hy4GgufRuntimeOptions,
+    hy4g_decode_graph_eligible, hy4g_decode_graph_key, hy4g_greedy_argmax_batch_eligible,
+    hy4g_greedy_argmax_row_eligible, hy4g_group_cpu_moe_pairs, DFly21QuantMode, DFly21Weights,
+    EngramCacheStats, EngramNode1Cache, Hy4GgufConfig, Hy4GgufDecodeGraphKey, Hy4GgufRuntime,
+    Hy4GgufRuntimeConfig, Hy4GgufRuntimeOptions, HY4G_DECODE_GRAPH_CACHE_CAP,
+    HY4_GGUF_MAX_ENGRAM_NODE1_CACHE_MB,
 };
 pub use gpu_runtime::{BatchTokenStep, Hy4GpuRuntime, Hy4PhaseTelemetry};
 pub use model::Hy4Runtime;

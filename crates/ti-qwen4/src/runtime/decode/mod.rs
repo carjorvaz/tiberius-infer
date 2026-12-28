@@ -6,8 +6,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{fence, Ordering};
 use std::time::Instant;
 
-use ti_format::gguf::GgmlType;
-
 use crate::mtp::{argmax_and_top1_prob, MtpDraftResult};
 use crate::runtime::async_step::{PureVramAsyncPipeline, PureVramAsyncState};
 use crate::runtime::cuda_graphs::{
@@ -18,9 +16,8 @@ use crate::runtime::cuda_graphs::{
 };
 use crate::runtime::plan::{assign_qsa_row_splits, qsa_effective_cells};
 use crate::runtime::{
-    hc_di_needs_q8, ty_to_embed_code, ty_uses_f32_act, BatchSegDesc, BatchStepDesc,
-    CompactLogitsRow, MixerLayerDev, Qwen4Runtime, COMPACT_LOGITS_TOP_K, DECODE_BATCH_MAX,
-    QSA_DECODE_MAX_SPLITS,
+    ty_to_embed_code, ty_uses_f32_act, BatchSegDesc, BatchStepDesc, CompactLogitsRow, LayerResDev,
+    MixerLayerDev, Qwen4Runtime, COMPACT_LOGITS_TOP_K, DECODE_BATCH_MAX, QSA_DECODE_MAX_SPLITS,
 };
 use crate::state::SPEC_SHADOW_MAX_M;
 
@@ -55,16 +52,17 @@ impl Qwen4Runtime {
             } else {
                 self.stream_compute.begin_capture()?;
                 let cap_res = (|| -> Result<(), String> {
-                    self.launch_hc_head_mix(
-                        res_hc,
-                        self.output_hc_norm.as_device_ptr(),
-                        &self.output_hc_down,
-                        &self.output_hc_up,
-                        mf,
-                        mq,
-                        1,
-                        &self.stream_compute,
-                    )?;
+                    self.launch_output_norm(res_hc, mf, mq, 1, &self.stream_compute)?;
+                    if !self.cfg.has_hc() {
+                        if let Some(mtp_head) = &self.mtp_head {
+                            mtp_head.h_flat_buf.copy_from_dev_async(
+                                0,
+                                mf,
+                                self.cfg.n_embd * 4,
+                                &self.stream_compute,
+                            )?;
+                        }
+                    }
                     self.launch_gemv(&self.output_weight, mf, mq, lp, 1, &self.stream_compute)
                 })();
                 if let Err(e) = cap_res {
@@ -77,16 +75,18 @@ impl Qwen4Runtime {
                 self.stats.graph_launches += 1;
             }
         } else {
-            self.launch_hc_head_mix(
-                res_hc,
-                self.output_hc_norm.as_device_ptr(),
-                &self.output_hc_down,
-                &self.output_hc_up,
-                mf,
-                mq,
-                m,
-                &self.stream_compute,
-            )?;
+            self.launch_output_norm(res_hc, mf, mq, m, &self.stream_compute)?;
+            if !self.cfg.has_hc() {
+                if let Some(mtp_head) = &self.mtp_head {
+                    let last_off = ((m - 1) * self.cfg.n_embd * 4) as u64;
+                    mtp_head.h_flat_buf.copy_from_dev_async(
+                        0,
+                        mf + last_off,
+                        self.cfg.n_embd * 4,
+                        &self.stream_compute,
+                    )?;
+                }
+            }
             self.launch_gemv(&self.output_weight, mf, mq, lp, m, &self.stream_compute)?;
         }
 
@@ -116,16 +116,18 @@ impl Qwen4Runtime {
         let mf = self.scratch.mixed_f32.as_device_ptr();
         let mq = self.scratch.mixed_q8.as_device_ptr();
         let lp = self.scratch.logits.as_device_ptr();
-        self.launch_hc_head_mix(
-            res_hc,
-            self.output_hc_norm.as_device_ptr(),
-            &self.output_hc_down,
-            &self.output_hc_up,
-            mf,
-            mq,
-            m,
-            &self.stream_compute,
-        )?;
+        self.launch_output_norm(res_hc, mf, mq, m, &self.stream_compute)?;
+        if !self.cfg.has_hc() {
+            if let Some(mtp_head) = &self.mtp_head {
+                let last_off = ((m - 1) * self.cfg.n_embd * 4) as u64;
+                mtp_head.h_flat_buf.copy_from_dev_async(
+                    0,
+                    mf + last_off,
+                    self.cfg.n_embd * 4,
+                    &self.stream_compute,
+                )?;
+            }
+        }
         self.launch_gemv(&self.output_weight, mf, mq, lp, m, &self.stream_compute)?;
         let mut desc = BatchStepDesc::default();
         desc.n_rows = m as i32;
@@ -182,16 +184,6 @@ impl Qwen4Runtime {
                 )?;
             }
 
-            let attn_q8 = if hc_di_needs_q8(&self.layers[il].hc_attn_di) {
-                xn_q8
-            } else {
-                0u64
-            };
-            let ffn_q8 = if hc_di_needs_q8(&self.layers[il].hc_ffn_di) {
-                xn_q8
-            } else {
-                0u64
-            };
             if use_layer_graphs && m == 1 && same_slot_seq {
                 let is_gdn = matches!(&self.layers[il].mixer, MixerLayerDev::Gdn(_));
                 let fuse_prev_combine = il > 0 && self.layers[il].ple.is_none();
@@ -214,44 +206,33 @@ impl Qwen4Runtime {
                         self.stream_compute.begin_capture()?;
                         let cap_res = (|| -> Result<(), String> {
                             if fuse_prev_combine {
-                                self.launch_hc_combine_grouped_rmsnorm(
+                                self.launch_layer_post_ffn_to_next_attn(
+                                    &self.layers[il].res,
                                     res_hc,
                                     block_out,
                                     hc_inj,
-                                    self.layers[il].hc_attn_norm.as_device_ptr(),
                                     xn_f32,
-                                    attn_q8,
+                                    xn_q8,
+                                    mixed_f32,
+                                    mixed_q8,
                                     1,
-                                    &self.stream_compute,
-                                )?;
-                                self.launch_hc_mean_tap_if_needed(
                                     il - 1,
-                                    res_hc,
-                                    1,
                                     &self.stream_compute,
                                 )?;
                             } else {
-                                self.launch_hc_grouped_rmsnorm(
+                                self.launch_layer_pre_attn(
+                                    &self.layers[il].res,
                                     res_hc,
-                                    self.layers[il].hc_attn_norm.as_device_ptr(),
                                     xn_f32,
-                                    attn_q8,
+                                    xn_q8,
+                                    mixed_f32,
+                                    mixed_q8,
+                                    hc_inj,
                                     1,
+                                    false,
                                     &self.stream_compute,
                                 )?;
                             }
-                            self.launch_hc_mix_after_norm(
-                                &self.layers[il].hc_attn_di,
-                                &self.layers[il].hc_attn_up,
-                                xn_f32,
-                                xn_q8,
-                                mixed_f32,
-                                mixed_q8,
-                                hc_inj,
-                                1,
-                                false,
-                                &self.stream_compute,
-                            )?;
                             if let MixerLayerDev::Gdn(gdn) = &self.layers[il].mixer {
                                 self.run_gdn_decode(
                                     gdn,
@@ -264,24 +245,15 @@ impl Qwen4Runtime {
                                     &self.stream_compute,
                                 )?;
                             }
-                            self.launch_hc_combine_grouped_rmsnorm(
+                            self.launch_layer_post_attn_pre_ffn(
+                                &self.layers[il].res,
                                 res_hc,
                                 block_out,
                                 hc_inj,
-                                self.layers[il].hc_ffn_norm.as_device_ptr(),
-                                xn_f32,
-                                ffn_q8,
-                                1,
-                                &self.stream_compute,
-                            )?;
-                            self.launch_hc_mix_after_norm(
-                                &self.layers[il].hc_ffn_di,
-                                &self.layers[il].hc_ffn_up,
                                 xn_f32,
                                 xn_q8,
                                 mixed_f32,
                                 mixed_q8,
-                                hc_inj,
                                 1,
                                 false,
                                 &self.stream_compute,
@@ -317,44 +289,33 @@ impl Qwen4Runtime {
                         self.stream_compute.begin_capture()?;
                         let cap_res = (|| -> Result<(), String> {
                             if fuse_prev_combine {
-                                self.launch_hc_combine_grouped_rmsnorm(
+                                self.launch_layer_post_ffn_to_next_attn(
+                                    &self.layers[il].res,
                                     res_hc,
                                     block_out,
                                     hc_inj,
-                                    self.layers[il].hc_attn_norm.as_device_ptr(),
                                     xn_f32,
-                                    attn_q8,
+                                    xn_q8,
+                                    mixed_f32,
+                                    mixed_q8,
                                     1,
-                                    &self.stream_compute,
-                                )?;
-                                self.launch_hc_mean_tap_if_needed(
                                     il - 1,
-                                    res_hc,
-                                    1,
                                     &self.stream_compute,
                                 )?;
                             } else {
-                                self.launch_hc_grouped_rmsnorm(
+                                self.launch_layer_pre_attn(
+                                    &self.layers[il].res,
                                     res_hc,
-                                    self.layers[il].hc_attn_norm.as_device_ptr(),
                                     xn_f32,
-                                    attn_q8,
+                                    xn_q8,
+                                    mixed_f32,
+                                    mixed_q8,
+                                    hc_inj,
                                     1,
+                                    false,
                                     &self.stream_compute,
                                 )?;
                             }
-                            self.launch_hc_mix_after_norm(
-                                &self.layers[il].hc_attn_di,
-                                &self.layers[il].hc_attn_up,
-                                xn_f32,
-                                xn_q8,
-                                mixed_f32,
-                                mixed_q8,
-                                hc_inj,
-                                1,
-                                false,
-                                &self.stream_compute,
-                            )?;
                             if let MixerLayerDev::Qsa(qsa) = &self.layers[il].mixer {
                                 self.launch_qsa_qkv_proj(
                                     qsa,
@@ -411,24 +372,15 @@ impl Qwen4Runtime {
                                     &self.stream_compute,
                                 )?;
                             }
-                            self.launch_hc_combine_grouped_rmsnorm(
+                            self.launch_layer_post_attn_pre_ffn(
+                                &self.layers[il].res,
                                 res_hc,
                                 block_out,
                                 hc_inj,
-                                self.layers[il].hc_ffn_norm.as_device_ptr(),
-                                xn_f32,
-                                ffn_q8,
-                                1,
-                                &self.stream_compute,
-                            )?;
-                            self.launch_hc_mix_after_norm(
-                                &self.layers[il].hc_ffn_di,
-                                &self.layers[il].hc_ffn_up,
                                 xn_f32,
                                 xn_q8,
                                 mixed_f32,
                                 mixed_q8,
-                                hc_inj,
                                 1,
                                 false,
                                 &self.stream_compute,
@@ -465,7 +417,7 @@ impl Qwen4Runtime {
                 )?;
 
                 if il + 1 == n_layer || self.layers[il + 1].ple.is_some() {
-                    self.launch_hc_combine_inplace(
+                    self.launch_layer_post_ffn_combine(
                         res_hc,
                         block_out,
                         hc_inj,
@@ -478,27 +430,37 @@ impl Qwen4Runtime {
             }
 
             if il == 0 || self.layers[il].ple.is_some() {
-                self.launch_hc_grouped_rmsnorm(
+                self.launch_layer_pre_attn(
+                    &self.layers[il].res,
                     res_hc,
-                    self.layers[il].hc_attn_norm.as_device_ptr(),
                     xn_f32,
-                    attn_q8,
+                    xn_q8,
+                    mixed_f32,
+                    mixed_q8,
+                    hc_inj,
                     m,
+                    false,
+                    &self.stream_compute,
+                )?;
+            } else if let LayerResDev::Hc {
+                hc_attn_di,
+                hc_attn_up,
+                ..
+            } = &self.layers[il].res
+            {
+                self.launch_hc_mix_after_norm(
+                    hc_attn_di,
+                    hc_attn_up,
+                    xn_f32,
+                    xn_q8,
+                    mixed_f32,
+                    mixed_q8,
+                    hc_inj,
+                    m,
+                    false,
                     &self.stream_compute,
                 )?;
             }
-            self.launch_hc_mix_after_norm(
-                &self.layers[il].hc_attn_di,
-                &self.layers[il].hc_attn_up,
-                xn_f32,
-                xn_q8,
-                mixed_f32,
-                mixed_q8,
-                hc_inj,
-                m,
-                false,
-                &self.stream_compute,
-            )?;
 
             match &self.layers[il].mixer {
                 MixerLayerDev::Gdn(gdn) => {
@@ -528,24 +490,15 @@ impl Qwen4Runtime {
                 }
             }
 
-            self.launch_hc_combine_grouped_rmsnorm(
+            self.launch_layer_post_attn_pre_ffn(
+                &self.layers[il].res,
                 res_hc,
                 block_out,
                 hc_inj,
-                self.layers[il].hc_ffn_norm.as_device_ptr(),
-                xn_f32,
-                ffn_q8,
-                m,
-                &self.stream_compute,
-            )?;
-            self.launch_hc_mix_after_norm(
-                &self.layers[il].hc_ffn_di,
-                &self.layers[il].hc_ffn_up,
                 xn_f32,
                 xn_q8,
                 mixed_f32,
                 mixed_q8,
-                hc_inj,
                 m,
                 false,
                 &self.stream_compute,
@@ -564,24 +517,44 @@ impl Qwen4Runtime {
             )?;
 
             if il + 1 < n_layer && self.layers[il + 1].ple.is_none() {
-                let next_attn_q8 = if hc_di_needs_q8(&self.layers[il + 1].hc_attn_di) {
-                    xn_q8
-                } else {
-                    0u64
-                };
-                self.launch_hc_combine_grouped_rmsnorm(
-                    res_hc,
-                    block_out,
-                    hc_inj,
-                    self.layers[il + 1].hc_attn_norm.as_device_ptr(),
-                    xn_f32,
-                    next_attn_q8,
-                    m,
-                    &self.stream_compute,
-                )?;
+                match &self.layers[il + 1].res {
+                    LayerResDev::Hc {
+                        hc_attn_norm,
+                        hc_attn_di,
+                        ..
+                    } => {
+                        let next_attn_q8 = if crate::runtime::hc_di_needs_q8(hc_attn_di) {
+                            xn_q8
+                        } else {
+                            0u64
+                        };
+                        self.launch_hc_combine_grouped_rmsnorm(
+                            res_hc,
+                            block_out,
+                            hc_inj,
+                            hc_attn_norm.as_device_ptr(),
+                            xn_f32,
+                            next_attn_q8,
+                            m,
+                            &self.stream_compute,
+                        )?;
+                    }
+                    LayerResDev::Standard { attn_norm, .. } => {
+                        self.launch_hc_combine_grouped_rmsnorm(
+                            res_hc,
+                            block_out,
+                            0,
+                            attn_norm.as_device_ptr(),
+                            mixed_f32,
+                            mixed_q8,
+                            m,
+                            &self.stream_compute,
+                        )?;
+                    }
+                }
                 self.launch_hc_mean_tap_if_needed(il, res_hc, m, &self.stream_compute)?;
             } else {
-                self.launch_hc_combine_inplace(
+                self.launch_layer_post_ffn_combine(
                     res_hc,
                     block_out,
                     hc_inj,
@@ -592,24 +565,26 @@ impl Qwen4Runtime {
             }
         }
 
-        if same_slot_seq && m > 1 && m <= SPEC_SHADOW_MAX_M {
-            if let Some(sh) = self.spec_shadow_ref(sid0) {
-                sh.res_hc_after.copy_from_dev_async(
+        if self.cfg.has_hc() {
+            if same_slot_seq && m > 1 && m <= SPEC_SHADOW_MAX_M {
+                if let Some(sh) = self.spec_shadow_ref(sid0) {
+                    sh.res_hc_after.copy_from_dev_async(
+                        0,
+                        res_hc,
+                        m * self.cfg.hc_dim() * 4,
+                        &self.stream_compute,
+                    )?;
+                }
+            }
+            if let Some(mtp_head) = &self.mtp_head {
+                let last_off = ((m - 1) * self.cfg.hc_dim() * 4) as u64;
+                mtp_head.h_flat_buf.copy_from_dev_async(
                     0,
-                    res_hc,
-                    m * self.cfg.hc_dim() * 4,
+                    res_hc + last_off,
+                    self.cfg.hc_dim() * 4,
                     &self.stream_compute,
                 )?;
             }
-        }
-        if let Some(mtp_head) = &self.mtp_head {
-            let last_off = ((m - 1) * self.cfg.hc_dim() * 4) as u64;
-            mtp_head.h_flat_buf.copy_from_dev_async(
-                0,
-                res_hc + last_off,
-                self.cfg.hc_dim() * 4,
-                &self.stream_compute,
-            )?;
         }
         Ok(())
     }
@@ -943,7 +918,11 @@ impl Qwen4Runtime {
         desc.top_k_req = need_k;
         let mut eff_cells = [0usize; DECODE_BATCH_MAX];
         for t in 0..m {
-            eff_cells[t] = qsa_effective_cells(positions[t]);
+            eff_cells[t] = if self.cfg.has_indexer() {
+                qsa_effective_cells(positions[t])
+            } else {
+                positions[t] + 1
+            };
         }
         let (_, row_splits, row_offs, _) =
             assign_qsa_row_splits(&eff_cells[..m], QSA_DECODE_MAX_SPLITS);
@@ -1162,7 +1141,11 @@ impl Qwen4Runtime {
             desc.row_slot[i] = slot_id as i32;
             desc.row_seg[i] = 0;
             desc.inv_temps[i] = inv_t;
-            eff_cells[i] = qsa_effective_cells(start_pos + i);
+            eff_cells[i] = if self.cfg.has_indexer() {
+                qsa_effective_cells(start_pos + i)
+            } else {
+                start_pos + i + 1
+            };
         }
         let (_, row_splits, row_offs, _) =
             assign_qsa_row_splits(&eff_cells[..m], QSA_DECODE_MAX_SPLITS);
@@ -1186,12 +1169,23 @@ impl Qwen4Runtime {
             }
             self.embed_tokens_to_hc4(tokens, res_hc, &self.stream_compute)?;
             self.run_trunk_layers_decode(&[slot_id], &positions[..m], true, m, false)?;
-            if let Some(it) = compact_inv_temp {
+            let res_out = if let Some(it) = compact_inv_temp {
                 let its = [it; DECODE_BATCH_MAX];
                 LogitsOutput::Compact(self.compute_final_logits_compact(res_hc, m, &its[..m])?)
             } else {
                 LogitsOutput::Full(self.compute_final_logits(res_hc, m)?)
+            };
+            if !self.cfg.has_hc() && m > 1 && m <= SPEC_SHADOW_MAX_M {
+                if let Some(sh) = self.spec_shadow_ref(slot_id) {
+                    sh.res_hc_after.copy_from_dev_async(
+                        0,
+                        self.scratch.mixed_f32.as_device_ptr(),
+                        m * self.cfg.hc_dim() * 4,
+                        &self.stream_compute,
+                    )?;
+                }
             }
+            res_out
         };
 
         self.slots[slot_id].seq_len += m;
@@ -1345,7 +1339,7 @@ impl Qwen4Runtime {
             if mtp_pos >= self.max_ctx {
                 break;
             }
-            let (enorm_p, hnorm_p, eh_p, eh_q8_p, eh_w_p, eh_w_ty, eh_w_soa, mtp_res_p, mtp_emb_p, head_norm_p, head_dn_p, head_dn_ty, head_dn_soa, head_up_p, head_up_ty, head_up_soa) = {
+            let (enorm_p, hnorm_p, eh_p, eh_q8_p, eh_w_p, eh_w_ty, eh_w_soa, mtp_res_p, mtp_emb_p) = {
                 let mh = self
                     .mtp_head
                     .as_ref()
@@ -1360,13 +1354,6 @@ impl Qwen4Runtime {
                     mh.eh_proj_soa,
                     mh.mtp_res_hc.as_device_ptr(),
                     mh.mtp_tok_emb.as_device_ptr(),
-                    mh.hc_head_norm.as_device_ptr(),
-                    mh.hc_head_down_buf.as_device_ptr(),
-                    mh.hc_head_down_ty,
-                    mh.hc_head_down_soa,
-                    mh.hc_head_up_buf.as_device_ptr(),
-                    mh.hc_head_up_ty,
-                    mh.hc_head_up_soa,
                 )
             };
 
@@ -1457,17 +1444,9 @@ impl Qwen4Runtime {
                     .mtp_block
                     .as_ref()
                     .ok_or_else(|| "mtp_draft_k missing mtp_block".to_string())?;
-                self.launch_hc_grouped_rmsnorm(
+                self.launch_layer_pre_attn(
+                    &blk.res,
                     mtp_res_p,
-                    blk.hc_attn_norm.as_device_ptr(),
-                    xn_f32,
-                    xn_q8,
-                    1,
-                    &self.stream_compute,
-                )?;
-                self.launch_hc_mix_after_norm(
-                    &blk.hc_attn_di,
-                    &blk.hc_attn_up,
                     xn_f32,
                     xn_q8,
                     mixed_f32,
@@ -1504,24 +1483,15 @@ impl Qwen4Runtime {
                         )?;
                     }
                 }
-                self.launch_hc_combine_grouped_rmsnorm(
+                self.launch_layer_post_attn_pre_ffn(
+                    &blk.res,
                     mtp_res_p,
                     block_out,
                     hc_inj,
-                    blk.hc_ffn_norm.as_device_ptr(),
-                    xn_f32,
-                    xn_q8,
-                    1,
-                    &self.stream_compute,
-                )?;
-                self.launch_hc_mix_after_norm(
-                    &blk.hc_ffn_di,
-                    &blk.hc_ffn_up,
                     xn_f32,
                     xn_q8,
                     mixed_f32,
                     mixed_q8,
-                    hc_inj,
                     1,
                     false,
                     &self.stream_compute,
@@ -1541,144 +1511,43 @@ impl Qwen4Runtime {
                 false,
                 slot_id,
             )?;
-            self.launch_hc_combine_inplace(mtp_res_p, block_out, hc_inj, 1, &self.stream_compute)?;
-
-            self.scratch.res_hc.copy_from_dev_async(
-                0,
+            self.launch_layer_post_ffn_combine(
                 mtp_res_p,
-                hc_dim * 4,
-                &self.stream_compute,
-            )?;
-
-            self.launch_hc_grouped_rmsnorm(
-                mtp_res_p,
-                head_norm_p,
-                xn_f32,
-                xn_q8,
+                block_out,
+                hc_inj,
                 1,
                 &self.stream_compute,
             )?;
-            let raw_lo = self.scratch.hc_lo_inj.as_device_ptr();
-            let lo_f32 = self.scratch.hc_lo_f32.as_device_ptr();
-            let lo_q8 = self.scratch.hc_lo_q8.as_device_ptr();
-            let hc_lr = self.cfg.hc_low_rank;
-            self.launch_gemv_raw(
-                head_dn_p,
-                head_dn_ty,
-                head_dn_soa,
-                xn_f32,
-                xn_q8,
-                raw_lo,
-                1,
-                hc_lr,
-                hc_dim,
-                &self.stream_compute,
-            )?;
-            {
-                let mut rp = raw_lo;
-                let mut lp = lo_f32;
-                let mut zp = 0u64;
-                let mut mi = 1i32;
-                let mut lri = hc_lr as i32;
-                let mut hci = hc as i32;
-                let mut fstride = hc_lr as i32;
-                let mut p = [
-                    &mut rp as *mut u64 as *mut c_void,
-                    &mut lp as *mut u64 as *mut c_void,
-                    &mut zp as *mut u64 as *mut c_void,
-                    &mut mi as *mut i32 as *mut c_void,
-                    &mut lri as *mut i32 as *mut c_void,
-                    &mut hci as *mut i32 as *mut c_void,
-                    &mut fstride as *mut i32 as *mut c_void,
-                ];
-                // SAFETY: Argument types match k_hc_silu_scale_split ABI.
-                unsafe {
-                    self.k.hc_silu_scale_split.launch(
-                        (((hc_lr + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream_compute,
-                        &mut p,
-                    )?;
-                }
-            }
-            if hc_lr <= 512
-                && head_up_ty == GgmlType::Q8_0
-                && head_up_soa
-                && (hc_lr & 31) == 0
-            {
-                let nb32 = (d / 32) as u32;
-                let mut wp = head_up_p;
-                let mut lp = lo_f32;
-                let mut xnp = xn_f32;
-                let mut mf = mixed_f32;
-                let mut mq = mixed_q8;
-                let mut di = d as i32;
-                let mut hci = hc as i32;
-                let mut lri = hc_lr as i32;
-                let mut p = [
-                    &mut wp as *mut u64 as *mut c_void,
-                    &mut lp as *mut u64 as *mut c_void,
-                    &mut xnp as *mut u64 as *mut c_void,
-                    &mut mf as *mut u64 as *mut c_void,
-                    &mut mq as *mut u64 as *mut c_void,
-                    &mut di as *mut i32 as *mut c_void,
-                    &mut hci as *mut i32 as *mut c_void,
-                    &mut lri as *mut i32 as *mut c_void,
-                ];
-                // SAFETY: Argument types match k_hc_up_mix_q8_0_q8_1_m1 ABI.
-                unsafe {
-                    self.k.hc_up_mix_q8_0_q8_1_m1.launch(
-                        (nb32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream_compute,
-                        &mut p,
-                    )?;
-                }
-            } else {
-                if !ty_uses_f32_act(head_up_ty) {
-                    self.launch_quantize_q8_1(lo_f32, lo_q8, 1, hc_lr, &self.stream_compute)?;
-                }
-                let gate_p = self.scratch.hc_gate.as_device_ptr();
-                self.launch_gemv_raw(
-                    head_up_p,
-                    head_up_ty,
-                    head_up_soa,
-                    lo_f32,
-                    lo_q8,
-                    gate_p,
-                    1,
-                    hc_dim,
-                    hc_lr,
+
+            if self.cfg.has_hc() {
+                self.scratch.res_hc.copy_from_dev_async(
+                    0,
+                    mtp_res_p,
+                    hc_dim * 4,
                     &self.stream_compute,
                 )?;
-                let mut xnp = xn_f32;
-                let mut gp = gate_p;
-                let mut mf = mixed_f32;
-                let mut mq = mixed_q8;
-                let mut mi = 1i32;
-                let mut di = d as i32;
-                let mut hci = hc as i32;
-                let mut p = [
-                    &mut xnp as *mut u64 as *mut c_void,
-                    &mut gp as *mut u64 as *mut c_void,
-                    &mut mf as *mut u64 as *mut c_void,
-                    &mut mq as *mut u64 as *mut c_void,
-                    &mut mi as *mut i32 as *mut c_void,
-                    &mut di as *mut i32 as *mut c_void,
-                    &mut hci as *mut i32 as *mut c_void,
-                ];
-                // SAFETY: Argument types match k_hc_mix_q8_1 ABI.
-                unsafe {
-                    self.k.hc_mix_q8_1.launch(
-                        (((d / 32 + 3) / 4) as u32, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        &self.stream_compute,
-                        &mut p,
-                    )?;
-                }
+            }
+
+            {
+                let mh = self
+                    .mtp_head
+                    .as_ref()
+                    .ok_or_else(|| "mtp_draft_k missing mtp_head".to_string())?;
+                self.launch_mtp_head_norm(
+                    mh,
+                    mtp_res_p,
+                    mixed_f32,
+                    mixed_q8,
+                    &self.stream_compute,
+                )?;
+            }
+            if !self.cfg.has_hc() {
+                self.scratch.res_hc.copy_from_dev_async(
+                    0,
+                    mixed_f32,
+                    hc_dim * 4,
+                    &self.stream_compute,
+                )?;
             }
             let lp = self.scratch.logits.as_device_ptr();
             self.launch_gemv(

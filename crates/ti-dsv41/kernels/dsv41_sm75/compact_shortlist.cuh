@@ -761,6 +761,70 @@ __global__ void __launch_bounds__(256, 4) k_dsv41_argmax_prob_s2(
     }
 }
 
+__global__ void __launch_bounds__(256, 4) k_dsv41_argmax_id_4b_s2(
+    const int32_t* __restrict__ part_ids,
+    const float* __restrict__ part_vals,
+    int32_t* __restrict__ out_ids,
+    int M, int n_parts, int vocab
+) {
+    const int row = (int)blockIdx.x;
+    if (row >= M) return;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float neg_inf = __uint_as_float(0xff800000u);
+    const size_t p0 = (size_t)row * (size_t)n_parts;
+
+    __shared__ float s_wv[8];
+    __shared__ int32_t s_wi[8];
+
+    float best_v = neg_inf;
+    int best_i = vocab;
+    for (int p = tid; p < n_parts; p += 256) {
+        const int id = __ldg(part_ids + p0 + (size_t)p);
+        if (id >= 0 && id < vocab) {
+            const float v = __ldg(part_vals + p0 + (size_t)p);
+            if (dsv41_logit_better(v, id, best_v, best_i)) {
+                best_v = v;
+                best_i = id;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        const int oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (dsv41_logit_better(ov, oi, best_v, best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        s_wv[warp] = best_v;
+        s_wi[warp] = best_i;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        best_v = (lane < 8) ? s_wv[lane] : neg_inf;
+        best_i = (lane < 8) ? s_wi[lane] : vocab;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+            const int oi = __shfl_down_sync(0xffffffffu, best_i, off);
+            if (dsv41_logit_better(ov, oi, best_v, best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            out_ids[row] = (best_i >= 0 && best_i < vocab) ? (int32_t)best_i : 0;
+            __threadfence_system();
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256, 4) k_dsv41_logits_topk64_z_s1(
     const float* __restrict__ logits,
     const float* __restrict__ inv_temps,

@@ -228,11 +228,21 @@ mod avx512 {
     ) {
         // SAFETY: Caller validated strip[0..nb], y_sub[0..NRC_Y*nb], and out_sub[0..NRC_Y*out_stride].
         unsafe {
+            let pf_mode = crate::prefetch::active_cpu_prefetch_mode().resolve_for_m(NRC_Y);
             let mut acc = [_mm512_setzero_ps(); NRC_Y];
             for ib in 0..nb {
                 let blk = &*strip.add(ib);
                 if ib + 2 < nb {
-                    _mm_prefetch(strip.add(ib + 2) as *const i8, _MM_HINT_T0);
+                    match pf_mode {
+                        crate::prefetch::CpuPrefetchMode::T0 => {
+                            _mm_prefetch(strip.add(ib + 2) as *const i8, _MM_HINT_T0);
+                        }
+                        crate::prefetch::CpuPrefetchMode::Nta => {
+                            _mm_prefetch(strip.add(ib + 2) as *const i8, _MM_HINT_NTA);
+                        }
+                        crate::prefetch::CpuPrefetchMode::Auto
+                        | crate::prefetch::CpuPrefetchMode::None => {}
+                    }
                 }
                 let mut y_ptrs = [y_sub; NRC_Y];
                 let mut sumi = [_mm512_setzero_si512(); NRC_Y];

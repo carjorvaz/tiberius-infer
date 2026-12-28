@@ -31,9 +31,14 @@ use crate::ptx::{MusePtx, MUSE_HIST1024_MAX_CANDS, MUSE_LOGITS_TOPK_MAX};
 
 use cuda_graphs::MuseDecodeGraphs;
 pub use gpu_exec::{
+    elapsed_ms_to_us, parse_profile_events_env_with, profile_events_enabled_from_env,
     MuseBatchMode, MuseCompactLogitRow, MuseDFlash2DraftGpuOutput, MuseGpuBatchOutput,
-    MuseGpuKvPool, MuseGpuScratch, MuseHeadMode, MuseStepTimings, DECODE_BATCH_MAX,
-    MAX_LOGIT_ROWS, PREFILL_CHUNK_MAX,
+    MuseGpuKvPool, MuseGpuScratch, MuseHeadMode, MuseProfileEvents, MuseStepTimings,
+    DECODE_BATCH_MAX, MAX_LOGIT_ROWS, PREFILL_CHUNK_MAX,
+};
+pub use gpu_weights::{
+    compute_upload_chunks, PinnedUploadStager, MUSE_UPLOAD_STAGE_BYTES,
+    MUSE_UPLOAD_STAGE_CHUNK_BYTES, MUSE_UPLOAD_STAGE_SLOTS,
 };
 use gpu_exec::{
     dflash2_draft_gpu, dflash2_inject_from_taps_gpu, extract_layer_residuals_gpu,
@@ -59,8 +64,11 @@ pub struct MuseTelemetry {
     pub gpu_trunk_us: u64,
     pub attn_us: u64,
     pub ffn_us: u64,
+    pub lora_us: u64,
     pub head_us: u64,
     pub dflash2_draft_us: u64,
+    pub dflash2_verify_us: u64,
+    pub profile_events_measured: bool,
     pub dflash2_rounds: u64,
     pub dflash2_drafted: u64,
     pub dflash2_accepted: u64,
@@ -1339,6 +1347,7 @@ impl MuseRuntime {
         }
 
         let t0 = Instant::now();
+        let mut gpu_draft_us = 0u64;
         let drafted: Vec<i32> = match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
                 let Some(dfw) = g.df_weights.as_ref() else {
@@ -1363,6 +1372,7 @@ impl MuseRuntime {
                     selected_k,
                     &g.stream,
                 )?;
+                gpu_draft_us = out.draft_us;
                 out.draft_tokens
             }
             RuntimeBackend::Cpu(c) => {
@@ -1387,10 +1397,16 @@ impl MuseRuntime {
             }
         };
 
+        let draft_delta_us = if gpu_draft_us > 0 {
+            self.telemetry.profile_events_measured = true;
+            gpu_draft_us
+        } else {
+            t0.elapsed().as_micros() as u64
+        };
         self.telemetry.dflash2_draft_us = self
             .telemetry
             .dflash2_draft_us
-            .saturating_add(t0.elapsed().as_micros() as u64);
+            .saturating_add(draft_delta_us);
         self.telemetry.dflash2_rounds = self.telemetry.dflash2_rounds.saturating_add(1);
         self.telemetry.dflash2_drafted = self
             .telemetry
@@ -1500,14 +1516,31 @@ impl MuseRuntime {
     fn record_gpu_timings(&mut self, t: &MuseStepTimings) {
         self.telemetry.attn_us = self.telemetry.attn_us.saturating_add(t.attn_us);
         self.telemetry.ffn_us = self.telemetry.ffn_us.saturating_add(t.ffn_us);
+        self.telemetry.lora_us = self.telemetry.lora_us.saturating_add(t.lora_us);
         self.telemetry.head_us = self.telemetry.head_us.saturating_add(t.head_us);
-        self.telemetry.gpu_trunk_us = self
+        self.telemetry.dflash2_draft_us = self
             .telemetry
-            .gpu_trunk_us
-            .saturating_add(t.ffn_us.saturating_add(t.head_us));
+            .dflash2_draft_us
+            .saturating_add(t.dflash2_draft_us);
+        self.telemetry.dflash2_verify_us = self
+            .telemetry
+            .dflash2_verify_us
+            .saturating_add(t.dflash2_verify_us);
+        if t.events_measured {
+            self.telemetry.profile_events_measured = true;
+        }
+        let trunk_delta = if t.events_measured {
+            t.attn_us
+                .saturating_add(t.ffn_us)
+                .saturating_add(t.lora_us)
+                .saturating_add(t.head_us)
+        } else {
+            t.total_us
+        };
+        self.telemetry.gpu_trunk_us = self.telemetry.gpu_trunk_us.saturating_add(trunk_delta);
         self.pending_step_metrics = RunnerStepMetrics {
             attn_router_us: t.attn_us,
-            gpu_moe_us: t.ffn_us,
+            gpu_moe_us: t.ffn_us.saturating_add(t.lora_us),
             head_us: t.head_us,
             ..RunnerStepMetrics::default()
         };
@@ -1631,22 +1664,7 @@ impl MuseRuntime {
                 self.slot_tokens[first_slot].push(tokens[prefix_len]);
                 self.telemetry.prefill_tokens =
                     self.telemetry.prefill_tokens.saturating_add(n as u64);
-                out_last.timings.attn_us = out_last
-                    .timings
-                    .attn_us
-                    .saturating_add(out_pre.timings.attn_us);
-                out_last.timings.ffn_us = out_last
-                    .timings
-                    .ffn_us
-                    .saturating_add(out_pre.timings.ffn_us);
-                out_last.timings.head_us = out_last
-                    .timings
-                    .head_us
-                    .saturating_add(out_pre.timings.head_us);
-                out_last.timings.total_us = out_last
-                    .timings
-                    .total_us
-                    .saturating_add(out_pre.timings.total_us);
+                out_last.timings.saturating_add_assign(&out_pre.timings);
                 self.record_gpu_timings(&out_last.timings);
                 return Ok(out_last);
             }
@@ -1824,16 +1842,7 @@ impl MuseRuntime {
                 .telemetry
                 .prefill_tokens
                 .saturating_add(run_len as u64);
-            combined_timings.attn_us = combined_timings
-                .attn_us
-                .saturating_add(out.timings.attn_us);
-            combined_timings.ffn_us = combined_timings.ffn_us.saturating_add(out.timings.ffn_us);
-            combined_timings.head_us = combined_timings
-                .head_us
-                .saturating_add(out.timings.head_us);
-            combined_timings.total_us = combined_timings
-                .total_us
-                .saturating_add(out.timings.total_us);
+            combined_timings.saturating_add_assign(&out.timings);
             self.record_gpu_timings(&out.timings);
             i = j;
         }

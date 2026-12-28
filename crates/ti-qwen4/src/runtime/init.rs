@@ -8,12 +8,14 @@ use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{
     plan_qwen4_vram_budget, GdnBetaAlphaLayout, GdnQkvGateLayout, HcDownInjectLayout,
-    Qwen4BudgetInput, Qwen4Config, Qwen4KvQuant, Qwen4LayerTensors, Qwen4MixerTensors,
-    Qwen4RuntimeConfig, Qwen4TensorMap, Qwen4TensorSpec, DEFAULT_CUDA_CONTEXT_OVERHEAD_MIB,
+    LayerResTensors, MtpHeadNormTensors, OutputNormTensors, Qwen4BudgetInput, Qwen4Config,
+    Qwen4KvQuant, Qwen4LayerTensors, Qwen4MixerTensors, Qwen4RuntimeConfig, Qwen4TensorMap,
+    Qwen4TensorSpec, DEFAULT_CUDA_CONTEXT_OVERHEAD_MIB,
 };
 use crate::cpu_iq::Qwen4CpuPool;
+use crate::draft_head_1bit::DraftHead1BitMeta;
 use crate::moe::CpuMoeDispatch;
-use crate::mtp::Qwen4MtpHeadDev;
+use crate::mtp::{MtpHeadNormDev, Qwen4MtpHeadDev};
 use crate::ple::{PleHashConfig, PleTable};
 use crate::ptx::load_or_compile_qwen4_ptx;
 use crate::quants::{bf16_to_f32, f16_to_f32, f32_to_f16};
@@ -22,9 +24,10 @@ use crate::runtime::cuda_graphs::DecodeGraphs;
 use crate::runtime::dflash2_gpu::{Dflash2GpuOptions, Dflash2GpuState};
 use crate::runtime::telemetry::Qwen4Stats;
 use crate::runtime::{
-    DevWeight, DoorbellDev, GdnBetaAlphaDev, GdnLayerDev, GdnQkvGateDev, GridTablesDev,
-    HcDownInjectDev, Kernels, L2PrefetchTable, MixerLayerDev, PleLayerDev, QsaLayerDev,
-    Qwen4LayerDev, Qwen4Runtime, Qwen4Scratch, SlotPtrTablesDev, DFLASH2_TAP_LAYERS,
+    DevWeight, DoorbellDev, DraftHead1BitDev, GdnBetaAlphaDev, GdnLayerDev, GdnQkvGateDev,
+    GridTablesDev, HcDownInjectDev, Kernels, L2PrefetchTable, LayerResDev, MixerLayerDev,
+    OutputNormDev, PleLayerDev, QsaIndexerDev, QsaLayerDev, Qwen4LayerDev, Qwen4Runtime,
+    Qwen4Scratch, SlotPtrTablesDev, DFLASH2_TAP_LAYERS,
 };
 use crate::state::{
     GdnCheckpointPool, MtpSpecShadow, Qwen4SlotState, DEFAULT_CHECKPOINT_POOL_BYTES,
@@ -285,14 +288,46 @@ fn upload_layer_dev(
     stream: &CudaStream,
 ) -> Result<Qwen4LayerDev, String> {
     let il = spec.layer;
-    let hc_attn_norm = upload_f32_1d(ctx, gguf, &spec.hc_attn_norm, stream)?;
-    let hc_attn_di = upload_hc_di(ctx, gguf, &spec.hc_attn_down_inject, opt_q8_soa, hc_q8, stream)?;
-    let hc_attn_up =
-        upload_hc_dev_weight(ctx, gguf, &spec.hc_attn_up, opt_q8_soa, hc_q8, true, stream)?;
-    let hc_ffn_norm = upload_f32_1d(ctx, gguf, &spec.hc_ffn_norm, stream)?;
-    let hc_ffn_di = upload_hc_di(ctx, gguf, &spec.hc_ffn_down_inject, opt_q8_soa, hc_q8, stream)?;
-    let hc_ffn_up =
-        upload_hc_dev_weight(ctx, gguf, &spec.hc_ffn_up, opt_q8_soa, hc_q8, true, stream)?;
+    let res = match &spec.res {
+        LayerResTensors::Hc {
+            hc_attn_norm,
+            hc_attn_down_inject,
+            hc_attn_up,
+            hc_ffn_norm,
+            hc_ffn_down_inject,
+            hc_ffn_up,
+        } => LayerResDev::Hc {
+            hc_attn_norm: upload_f32_1d(ctx, gguf, hc_attn_norm, stream)?,
+            hc_attn_di: upload_hc_di(ctx, gguf, hc_attn_down_inject, opt_q8_soa, hc_q8, stream)?,
+            hc_attn_up: upload_hc_dev_weight(
+                ctx,
+                gguf,
+                hc_attn_up,
+                opt_q8_soa,
+                hc_q8,
+                true,
+                stream,
+            )?,
+            hc_ffn_norm: upload_f32_1d(ctx, gguf, hc_ffn_norm, stream)?,
+            hc_ffn_di: upload_hc_di(ctx, gguf, hc_ffn_down_inject, opt_q8_soa, hc_q8, stream)?,
+            hc_ffn_up: upload_hc_dev_weight(
+                ctx,
+                gguf,
+                hc_ffn_up,
+                opt_q8_soa,
+                hc_q8,
+                true,
+                stream,
+            )?,
+        },
+        LayerResTensors::Standard {
+            attn_norm,
+            post_attention_norm,
+        } => LayerResDev::Standard {
+            attn_norm: upload_f32_1d(ctx, gguf, attn_norm, stream)?,
+            post_attention_norm: upload_f32_1d(ctx, gguf, post_attention_norm, stream)?,
+        },
+    };
 
     let mixer = match &spec.mixer {
         Qwen4MixerTensors::Gdn(g) => {
@@ -339,6 +374,16 @@ fn upload_layer_dev(
             let qsa_slot = cfg
                 .qsa_slot_index(il)
                 .ok_or_else(|| format!("layer {il} missing qsa_slot_index"))?;
+            let indexer = if let Some(idx) = &q.indexer {
+                Some(QsaIndexerDev {
+                    idx_q_proj: upload_dev_weight(ctx, gguf, &idx.idx_q_proj, opt_q8_soa, stream)?,
+                    idx_k_proj: upload_dev_weight(ctx, gguf, &idx.idx_k_proj, opt_q8_soa, stream)?,
+                    idx_q_norm: upload_f32_1d(ctx, gguf, &idx.idx_q_norm, stream)?,
+                    idx_k_norm: upload_f32_1d(ctx, gguf, &idx.idx_k_norm, stream)?,
+                })
+            } else {
+                None
+            };
             MixerLayerDev::Qsa(QsaLayerDev {
                 qsa_slot,
                 attn_q: upload_dev_weight(ctx, gguf, &q.attn_q, opt_q8_soa, stream)?,
@@ -347,10 +392,7 @@ fn upload_layer_dev(
                 attn_output: upload_dev_weight(ctx, gguf, &q.attn_output, opt_q8_soa, stream)?,
                 attn_q_norm: upload_f32_1d(ctx, gguf, &q.attn_q_norm, stream)?,
                 attn_k_norm: upload_f32_1d(ctx, gguf, &q.attn_k_norm, stream)?,
-                idx_q_proj: upload_dev_weight(ctx, gguf, &q.idx_q_proj, opt_q8_soa, stream)?,
-                idx_k_proj: upload_dev_weight(ctx, gguf, &q.idx_k_proj, opt_q8_soa, stream)?,
-                idx_q_norm: upload_f32_1d(ctx, gguf, &q.idx_q_norm, stream)?,
-                idx_k_norm: upload_f32_1d(ctx, gguf, &q.idx_k_norm, stream)?,
+                indexer,
             })
         }
     };
@@ -383,12 +425,7 @@ fn upload_layer_dev(
 
     Ok(Qwen4LayerDev {
         layer: il,
-        hc_attn_norm,
-        hc_attn_di,
-        hc_attn_up,
-        hc_ffn_norm,
-        hc_ffn_di,
-        hc_ffn_up,
+        res,
         mixer,
         ple,
         ffn_gate_inp: upload_dev_weight(ctx, gguf, &spec.ffn_gate_inp, opt_q8_soa, stream)?,
@@ -498,26 +535,49 @@ impl Qwen4Runtime {
         let opt_q8_soa = rt_cfg.opt_gpu_soa;
         let hc_q8 = rt_cfg.hc_q8;
         let token_embd = upload_dev_weight(&ctx, &gguf, &tmap.token_embd, false, &stream_compute)?;
-        let output_hc_norm = upload_f32_1d(&ctx, &gguf, &tmap.output_hc_norm, &stream_compute)?;
-        let output_hc_down = upload_hc_dev_weight(
-            &ctx,
-            &gguf,
-            &tmap.output_hc_down,
-            opt_q8_soa,
-            hc_q8,
-            true,
-            &stream_compute,
-        )?;
-        let output_hc_up = upload_hc_dev_weight(
-            &ctx,
-            &gguf,
-            &tmap.output_hc_up,
-            opt_q8_soa,
-            hc_q8,
-            true,
-            &stream_compute,
-        )?;
+        let output_norm = match &tmap.output_norm {
+            OutputNormTensors::Hc {
+                output_hc_norm,
+                output_hc_down,
+                output_hc_up,
+            } => OutputNormDev::Hc {
+                norm: upload_f32_1d(&ctx, &gguf, output_hc_norm, &stream_compute)?,
+                down: upload_hc_dev_weight(
+                    &ctx,
+                    &gguf,
+                    output_hc_down,
+                    opt_q8_soa,
+                    hc_q8,
+                    true,
+                    &stream_compute,
+                )?,
+                up: upload_hc_dev_weight(
+                    &ctx,
+                    &gguf,
+                    output_hc_up,
+                    opt_q8_soa,
+                    hc_q8,
+                    true,
+                    &stream_compute,
+                )?,
+            },
+            OutputNormTensors::Standard { output_norm } => OutputNormDev::Standard {
+                output_norm: upload_f32_1d(&ctx, &gguf, output_norm, &stream_compute)?,
+            },
+        };
         let output_weight = upload_dev_weight(&ctx, &gguf, &tmap.output, opt_q8_soa, &stream_compute)?;
+        let draft_head_1bit = if rt_cfg.draft_head_1bit {
+            let out_raw = tensor_slice(&gguf, &tmap.output.name)?;
+            let meta = DraftHead1BitMeta::from_gguf_weight(
+                tmap.output.ty,
+                out_raw,
+                cfg.vocab_size,
+                cfg.n_embd,
+            )?;
+            Some(DraftHead1BitDev::upload(&ctx, &meta, &stream_compute)?)
+        } else {
+            None
+        };
 
         let mut layers = Vec::with_capacity(tmap.layers.len());
         for lspec in &tmap.layers {
@@ -536,25 +596,45 @@ impl Qwen4Runtime {
             let enorm = upload_f32_1d(&ctx, &gguf, &mtp.enorm, &stream_compute)?;
             let hnorm = upload_f32_1d(&ctx, &gguf, &mtp.hnorm, &stream_compute)?;
             let eh_w = upload_dev_weight(&ctx, &gguf, &mtp.eh_proj, opt_q8_soa, &stream_compute)?;
-            let hc_head_norm = upload_f32_1d(&ctx, &gguf, &mtp.hc_head_norm, &stream_compute)?;
-            let hc_head_down = upload_hc_dev_weight(
-                &ctx,
-                &gguf,
-                &mtp.hc_head_down,
-                opt_q8_soa,
-                hc_q8,
-                true,
-                &stream_compute,
-            )?;
-            let hc_head_up = upload_hc_dev_weight(
-                &ctx,
-                &gguf,
-                &mtp.hc_head_up,
-                opt_q8_soa,
-                hc_q8,
-                true,
-                &stream_compute,
-            )?;
+            let head_norm = match &mtp.head_norm {
+                MtpHeadNormTensors::Hc {
+                    hc_head_norm,
+                    hc_head_down,
+                    hc_head_up,
+                } => {
+                    let norm_buf = upload_f32_1d(&ctx, &gguf, hc_head_norm, &stream_compute)?;
+                    let dn_w = upload_hc_dev_weight(
+                        &ctx,
+                        &gguf,
+                        hc_head_down,
+                        opt_q8_soa,
+                        hc_q8,
+                        true,
+                        &stream_compute,
+                    )?;
+                    let up_w = upload_hc_dev_weight(
+                        &ctx,
+                        &gguf,
+                        hc_head_up,
+                        opt_q8_soa,
+                        hc_q8,
+                        true,
+                        &stream_compute,
+                    )?;
+                    MtpHeadNormDev::Hc {
+                        hc_head_norm: norm_buf,
+                        hc_head_down_buf: dn_w.buf,
+                        hc_head_down_ty: dn_w.ty,
+                        hc_head_down_soa: dn_w.is_q8_soa,
+                        hc_head_up_buf: up_w.buf,
+                        hc_head_up_ty: up_w.ty,
+                        hc_head_up_soa: up_w.is_q8_soa,
+                    }
+                }
+                MtpHeadNormTensors::Standard { shared_head_norm } => MtpHeadNormDev::Standard {
+                    shared_head_norm: upload_f32_1d(&ctx, &gguf, shared_head_norm, &stream_compute)?,
+                },
+            };
             let head = Qwen4MtpHeadDev::alloc_scratch(
                 &ctx,
                 &cfg,
@@ -564,13 +644,7 @@ impl Qwen4Runtime {
                 eh_w.buf,
                 eh_w.ty,
                 eh_w.is_q8_soa,
-                hc_head_norm,
-                hc_head_down.buf,
-                hc_head_down.ty,
-                hc_head_down.is_q8_soa,
-                hc_head_up.buf,
-                hc_head_up.ty,
-                hc_head_up.is_q8_soa,
+                head_norm,
             )?;
             let blk = upload_layer_dev(
                 &ctx,
@@ -648,10 +722,11 @@ impl Qwen4Runtime {
         };
         let dense_vram_bytes = grids.bytes()
             + token_embd.bytes()
-            + output_hc_norm.bytes()
-            + output_hc_down.bytes()
-            + output_hc_up.bytes()
+            + output_norm.bytes()
             + output_weight.bytes()
+            + draft_head_1bit
+                .as_ref()
+                .map_or(0, DraftHead1BitDev::vram_bytes)
             + layers.iter().map(Qwen4LayerDev::bytes).sum::<usize>()
             + mtp_head.as_ref().map_or(0, Qwen4MtpHeadDev::vram_bytes)
             + mtp_block.as_ref().map_or(0, Qwen4LayerDev::bytes);
@@ -665,7 +740,7 @@ impl Qwen4Runtime {
             max_ctx
         };
         let plan_max_slots = if use_elastic_kv { 1 } else { rt_cfg.max_slots };
-        let extra_idx_pool_bytes = if rt_cfg.qsa_kv_host {
+        let extra_idx_pool_bytes = if rt_cfg.qsa_kv_host && cfg.has_indexer() {
             let full_blks = (max_ctx + 3) / 4;
             cfg.n_qsa_total()
                 .saturating_mul(rt_cfg.max_slots)
@@ -835,10 +910,9 @@ impl Qwen4Runtime {
             _gguf: gguf,
             grids,
             token_embd,
-            output_hc_norm,
-            output_hc_down,
-            output_hc_up,
+            output_norm,
             output_weight,
+            draft_head_1bit,
             layers,
             mtp_head,
             mtp_block,

@@ -145,6 +145,7 @@ pub const fn copy_dst_slot_is_better(
 pub enum Qwen4Variant {
     QfnSplit,
     Qwen4Fused,
+    Qwen35Moe,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,15 +278,17 @@ impl Qwen4Config {
         let arch = req(m, "general.architecture")?
             .as_str()
             .unwrap_or_default();
-        if arch != "qwen4exp" {
+        if arch != "qwen4exp" && arch != "qwen35moe" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("expected general.architecture=qwen4exp, got {arch}"),
+                format!("expected general.architecture=qwen4exp or qwen35moe, got {arch}"),
             ));
         }
+        let pfx = arch;
+        let is_q35 = arch == "qwen35moe";
 
-        let n_layer_all = req_usize(m, "qwen4exp.block_count")?;
-        let nextn_predict_layers = opt_usize(m, "qwen4exp.nextn_predict_layers", 0);
+        let n_layer_all = req_usize(m, &format!("{pfx}.block_count"))?;
+        let nextn_predict_layers = opt_usize(m, &format!("{pfx}.nextn_predict_layers"), 0);
         if n_layer_all == 0 || nextn_predict_layers >= n_layer_all {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -293,9 +296,9 @@ impl Qwen4Config {
             ));
         }
         let n_layer = n_layer_all - nextn_predict_layers;
-        let n_embd = req_usize(m, "qwen4exp.embedding_length")?;
-        let context_length = req_usize(m, "qwen4exp.context_length")?;
-        let rms_eps = req_f32(m, "qwen4exp.attention.layer_norm_rms_epsilon")?;
+        let n_embd = req_usize(m, &format!("{pfx}.embedding_length"))?;
+        let context_length = req_usize(m, &format!("{pfx}.context_length"))?;
+        let rms_eps = req_f32(m, &format!("{pfx}.attention.layer_norm_rms_epsilon"))?;
 
         let vocab_size = if let Some(info) = m.tensor_info("token_embd.weight") {
             if info.dims.len() >= 2 {
@@ -316,15 +319,18 @@ impl Qwen4Config {
             ));
         }
 
-        let full_attention_interval = opt_usize(m, "qwen4exp.full_attention_interval", 4);
+        let full_attention_interval = opt_usize(m, &format!("{pfx}.full_attention_interval"), 4);
         if full_attention_interval == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "qwen4exp.full_attention_interval must be > 0",
+                format!("{pfx}.full_attention_interval must be > 0"),
             ));
         }
 
-        let is_recr = if let Some(v) = m.meta("qwen4exp.attention.recurrent_layers").and_then(val_bool_vec) {
+        let is_recr = if let Some(v) = m
+            .meta(&format!("{pfx}.attention.recurrent_layers"))
+            .and_then(val_bool_vec)
+        {
             if v.len() < n_layer_all {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -338,20 +344,25 @@ impl Qwen4Config {
                 .collect()
         };
 
-        let hc_mult = req_usize(m, "qwen4exp.hyper_connection.count")?;
-        let hc_low_rank = req_usize(m, "qwen4exp.hyper_connection.low_rank")?;
-        if hc_mult <= 1 || hc_low_rank == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid hc_mult={hc_mult} hc_low_rank={hc_low_rank}"),
-            ));
-        }
+        let (hc_mult, hc_low_rank) = if is_q35 {
+            (1usize, 0usize)
+        } else {
+            let mult = req_usize(m, &format!("{pfx}.hyper_connection.count"))?;
+            let lr = req_usize(m, &format!("{pfx}.hyper_connection.low_rank"))?;
+            if mult <= 1 || lr == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid hc_mult={mult} hc_low_rank={lr}"),
+                ));
+            }
+            (mult, lr)
+        };
 
-        let ssm_state_size = req_usize(m, "qwen4exp.ssm.state_size")?;
-        let ssm_group_count = req_usize(m, "qwen4exp.ssm.group_count")?;
-        let ssm_time_step_rank = req_usize(m, "qwen4exp.ssm.time_step_rank")?;
-        let ssm_inner_size = req_usize(m, "qwen4exp.ssm.inner_size")?;
-        let ssm_conv_kernel = req_usize(m, "qwen4exp.ssm.conv_kernel")?;
+        let ssm_state_size = req_usize(m, &format!("{pfx}.ssm.state_size"))?;
+        let ssm_group_count = req_usize(m, &format!("{pfx}.ssm.group_count"))?;
+        let ssm_time_step_rank = req_usize(m, &format!("{pfx}.ssm.time_step_rank"))?;
+        let ssm_inner_size = req_usize(m, &format!("{pfx}.ssm.inner_size"))?;
+        let ssm_conv_kernel = req_usize(m, &format!("{pfx}.ssm.conv_kernel"))?;
         if ssm_state_size == 0
             || ssm_group_count == 0
             || ssm_time_step_rank == 0
@@ -367,10 +378,10 @@ impl Qwen4Config {
             ));
         }
 
-        let n_head = req_usize(m, "qwen4exp.attention.head_count")?;
-        let n_head_kv = req_usize(m, "qwen4exp.attention.head_count_kv")?;
-        let n_embd_head_k = req_usize(m, "qwen4exp.attention.key_length")?;
-        let n_embd_head_v = opt_usize(m, "qwen4exp.attention.value_length", n_embd_head_k);
+        let n_head = req_usize(m, &format!("{pfx}.attention.head_count"))?;
+        let n_head_kv = req_usize(m, &format!("{pfx}.attention.head_count_kv"))?;
+        let n_embd_head_k = req_usize(m, &format!("{pfx}.attention.key_length"))?;
+        let n_embd_head_v = opt_usize(m, &format!("{pfx}.attention.value_length"), n_embd_head_k);
         if n_head == 0 || n_head_kv == 0 || n_head % n_head_kv != 0 || n_embd_head_k != n_embd_head_v {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -380,44 +391,60 @@ impl Qwen4Config {
             ));
         }
 
-        let indexer_head_count = req_usize(m, "qwen4exp.attention.indexer.head_count")?;
-        let indexer_key_length = req_usize(m, "qwen4exp.attention.indexer.key_length")?;
-        let indexer_top_k = req_usize(m, "qwen4exp.attention.indexer.top_k")?;
-        if indexer_head_count == 0 || indexer_key_length == 0 || indexer_top_k == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "indexer head_count/key_length/top_k must be > 0",
-            ));
-        }
-
-        let compress_ratios = if let Some(v) = m.meta("qwen4exp.attention.compress_ratios").and_then(val_u32_vec) {
-            if v.len() == 1 {
-                is_recr.iter().map(|&r| if r { 0 } else { v[0] }).collect()
-            } else if v.len() >= n_layer_all {
-                v[..n_layer_all].to_vec()
-            } else {
+        let (indexer_head_count, indexer_key_length, indexer_top_k, compress_ratios) = if is_q35 {
+            (0usize, 0usize, 0usize, vec![0u32; n_layer_all])
+        } else {
+            let ihc = req_usize(m, &format!("{pfx}.attention.indexer.head_count"))?;
+            let ikl = req_usize(m, &format!("{pfx}.attention.indexer.key_length"))?;
+            let itk = req_usize(m, &format!("{pfx}.attention.indexer.top_k"))?;
+            if ihc == 0 || ikl == 0 || itk == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("compress_ratios len {} < n_layer_all {n_layer_all}", v.len()),
+                    "indexer head_count/key_length/top_k must be > 0",
                 ));
             }
-        } else {
-            is_recr.iter().map(|&r| if r { 0 } else { 4 }).collect()
+            let cr = if let Some(v) = m
+                .meta(&format!("{pfx}.attention.compress_ratios"))
+                .and_then(val_u32_vec)
+            {
+                if v.len() == 1 {
+                    is_recr.iter().map(|&r| if r { 0 } else { v[0] }).collect()
+                } else if v.len() >= n_layer_all {
+                    v[..n_layer_all].to_vec()
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("compress_ratios len {} < n_layer_all {n_layer_all}", v.len()),
+                    ));
+                }
+            } else {
+                is_recr.iter().map(|&r| if r { 0 } else { 4 }).collect()
+            };
+            (ihc, ikl, itk, cr)
         };
 
-        let n_rot = req_usize(m, "qwen4exp.rope.dimension_count")?;
-        let rope_freq_base = req_f32(m, "qwen4exp.rope.freq_base")?;
+        let n_rot = req_usize(m, &format!("{pfx}.rope.dimension_count"))?;
+        let rope_freq_base = req_f32(m, &format!("{pfx}.rope.freq_base"))?;
         let mut rope_sections = [11u32, 11, 10, 0];
-        if let Some(secs) = m.meta("qwen4exp.rope.dimension_sections").and_then(val_u32_vec) {
+        if let Some(secs) = m
+            .meta(&format!("{pfx}.rope.dimension_sections"))
+            .and_then(val_u32_vec)
+        {
             if secs.len() >= 4 {
                 rope_sections = [secs[0], secs[1], secs[2], secs[3]];
+            } else if secs.len() == 3 {
+                rope_sections = [secs[0], secs[1], secs[2], 0];
             }
         }
 
-        let n_expert = req_usize(m, "qwen4exp.expert_count")?;
-        let n_expert_used = req_usize(m, "qwen4exp.expert_used_count")?;
-        let n_ff_exp = read_first_usize(m, "qwen4exp.expert_feed_forward_length")?;
-        let n_ff_shexp = opt_usize(m, "qwen4exp.expert_shared_feed_forward_length", n_ff_exp);
+        let n_expert = req_usize(m, &format!("{pfx}.expert_count"))?;
+        let n_expert_used = req_usize(m, &format!("{pfx}.expert_used_count"))?;
+        let n_ff_exp = read_first_usize(m, &format!("{pfx}.expert_feed_forward_length"))?;
+        let n_ff_shexp = opt_usize(
+            m,
+            &format!("{pfx}.expert_shared_feed_forward_length"),
+            n_ff_exp,
+        );
         if n_embd == 0
             || n_expert == 0
             || n_expert_used == 0
@@ -433,13 +460,16 @@ impl Qwen4Config {
             ));
         }
 
-        let ple_layers: Vec<usize> = m
-            .meta("qwen4exp.ple.layers")
-            .and_then(val_u32_vec)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|x| x as usize)
-            .collect();
+        let ple_layers: Vec<usize> = if is_q35 {
+            Vec::new()
+        } else {
+            m.meta(&format!("{pfx}.ple.layers"))
+                .and_then(val_u32_vec)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|x| x as usize)
+                .collect()
+        };
 
         let (
             ple_ngram_size,
@@ -461,12 +491,12 @@ impl Qwen4Config {
                     ));
                 }
             }
-            let ng = req_usize(m, "qwen4exp.ple.ngram_size")?;
-            let hpn = req_usize(m, "qwen4exp.ple.heads_per_ngram")?;
-            let ck = req_usize(m, "qwen4exp.ple.conv_kernel")?;
-            let hdim = req_usize(m, "qwen4exp.embedding_length_per_layer_input")?;
-            let eos = req_usize(m, "qwen4exp.ple.eos_token_id")? as u32;
-            let img = opt_usize(m, "qwen4exp.ple.image_token_id", eos as usize) as u32;
+            let ng = req_usize(m, &format!("{pfx}.ple.ngram_size"))?;
+            let hpn = req_usize(m, &format!("{pfx}.ple.heads_per_ngram"))?;
+            let ck = req_usize(m, &format!("{pfx}.ple.conv_kernel"))?;
+            let hdim = req_usize(m, &format!("{pfx}.embedding_length_per_layer_input"))?;
+            let eos = req_usize(m, &format!("{pfx}.ple.eos_token_id"))? as u32;
+            let img = opt_usize(m, &format!("{pfx}.ple.image_token_id"), eos as usize) as u32;
             if ng < 2 || hpn == 0 || ck == 0 || hdim == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -474,17 +504,17 @@ impl Qwen4Config {
                 ));
             }
             let nh = (ng - 1) * hpn;
-            let mults = req(m, "qwen4exp.ple.layer_multipliers")
+            let mults = req(m, &format!("{pfx}.ple.layer_multipliers"))
                 .and_then(|v| {
                     val_u64_vec(v).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "bad ple.layer_multipliers")
                     })
                 })?;
-            let offs = req(m, "qwen4exp.ple.head_offsets").and_then(|v| {
+            let offs = req(m, &format!("{pfx}.ple.head_offsets")).and_then(|v| {
                 val_u32_vec(v)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad ple.head_offsets"))
             })?;
-            let vocs = req(m, "qwen4exp.ple.head_vocab_sizes").and_then(|v| {
+            let vocs = req(m, &format!("{pfx}.ple.head_vocab_sizes")).and_then(|v| {
                 val_u32_vec(v).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "bad ple.head_vocab_sizes")
                 })
@@ -578,6 +608,35 @@ impl Qwen4Config {
             ple_head_vocab_sizes,
             tokenizer_pre,
         })
+    }
+
+    #[inline]
+    pub fn is_qwen35moe(&self) -> bool {
+        self.hc_mult == 1 && self.hc_low_rank == 0
+    }
+
+    #[inline]
+    pub fn has_hc(&self) -> bool {
+        self.hc_mult > 1
+    }
+
+    #[inline]
+    pub fn has_indexer(&self) -> bool {
+        self.indexer_head_count > 0 && self.indexer_key_length > 0 && self.indexer_top_k > 0
+    }
+
+    #[inline]
+    pub fn gdn_gate_silu(&self) -> bool {
+        self.is_qwen35moe()
+    }
+
+    #[inline]
+    pub fn arch_name(&self) -> &'static str {
+        if self.is_qwen35moe() {
+            "qwen35moe"
+        } else {
+            "qwen4exp"
+        }
     }
 
     #[inline]
@@ -723,6 +782,14 @@ pub struct Qwen4GdnLayerTensors {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4QsaIndexerTensors {
+    pub idx_q_proj: Qwen4TensorSpec,
+    pub idx_k_proj: Qwen4TensorSpec,
+    pub idx_q_norm: Qwen4TensorSpec,
+    pub idx_k_norm: Qwen4TensorSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qwen4QsaLayerTensors {
     pub attn_q: Qwen4TensorSpec,
     pub attn_k: Qwen4TensorSpec,
@@ -730,10 +797,7 @@ pub struct Qwen4QsaLayerTensors {
     pub attn_output: Qwen4TensorSpec,
     pub attn_q_norm: Qwen4TensorSpec,
     pub attn_k_norm: Qwen4TensorSpec,
-    pub idx_q_proj: Qwen4TensorSpec,
-    pub idx_k_proj: Qwen4TensorSpec,
-    pub idx_q_norm: Qwen4TensorSpec,
-    pub idx_k_norm: Qwen4TensorSpec,
+    pub indexer: Option<Qwen4QsaIndexerTensors>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -753,14 +817,25 @@ pub struct Qwen4PleLayerTensors {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayerResTensors {
+    Hc {
+        hc_attn_norm: Qwen4TensorSpec,
+        hc_attn_down_inject: HcDownInjectLayout,
+        hc_attn_up: Qwen4TensorSpec,
+        hc_ffn_norm: Qwen4TensorSpec,
+        hc_ffn_down_inject: HcDownInjectLayout,
+        hc_ffn_up: Qwen4TensorSpec,
+    },
+    Standard {
+        attn_norm: Qwen4TensorSpec,
+        post_attention_norm: Qwen4TensorSpec,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qwen4LayerTensors {
     pub layer: usize,
-    pub hc_attn_norm: Qwen4TensorSpec,
-    pub hc_attn_down_inject: HcDownInjectLayout,
-    pub hc_attn_up: Qwen4TensorSpec,
-    pub hc_ffn_norm: Qwen4TensorSpec,
-    pub hc_ffn_down_inject: HcDownInjectLayout,
-    pub hc_ffn_up: Qwen4TensorSpec,
+    pub res: LayerResTensors,
     pub mixer: Qwen4MixerTensors,
     pub ple: Option<Qwen4PleLayerTensors>,
     pub ffn_gate_inp: Qwen4TensorSpec,
@@ -775,15 +850,37 @@ pub struct Qwen4LayerTensors {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MtpHeadNormTensors {
+    Hc {
+        hc_head_norm: Qwen4TensorSpec,
+        hc_head_down: Qwen4TensorSpec,
+        hc_head_up: Qwen4TensorSpec,
+    },
+    Standard {
+        shared_head_norm: Qwen4TensorSpec,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qwen4MtpTensors {
     pub layer: usize,
     pub enorm: Qwen4TensorSpec,
     pub hnorm: Qwen4TensorSpec,
     pub eh_proj: Qwen4TensorSpec,
-    pub hc_head_norm: Qwen4TensorSpec,
-    pub hc_head_down: Qwen4TensorSpec,
-    pub hc_head_up: Qwen4TensorSpec,
+    pub head_norm: MtpHeadNormTensors,
     pub block: Qwen4LayerTensors,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputNormTensors {
+    Hc {
+        output_hc_norm: Qwen4TensorSpec,
+        output_hc_down: Qwen4TensorSpec,
+        output_hc_up: Qwen4TensorSpec,
+    },
+    Standard {
+        output_norm: Qwen4TensorSpec,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -793,9 +890,7 @@ pub struct Qwen4TensorMap {
     pub gdn_qkv_gate_fused: bool,
     pub gdn_beta_alpha_fused: bool,
     pub token_embd: Qwen4TensorSpec,
-    pub output_hc_norm: Qwen4TensorSpec,
-    pub output_hc_down: Qwen4TensorSpec,
-    pub output_hc_up: Qwen4TensorSpec,
+    pub output_norm: OutputNormTensors,
     pub output: Qwen4TensorSpec,
     pub ple_table: Option<Qwen4TensorSpec>,
     pub layers: Vec<Qwen4LayerTensors>,
@@ -852,13 +947,30 @@ fn load_layer_tensors(
     any_qkv_fused: &mut bool,
     any_ba_fused: &mut bool,
 ) -> io::Result<Qwen4LayerTensors> {
-    let hc_attn_norm = spec_req(m, &format!("blk.{il}.hc_attn_norm.weight"))?;
-    let (hc_attn_down_inject, f1) = load_hc_down_inject(m, il, "attn")?;
-    let hc_attn_up = spec_req(m, &format!("blk.{il}.hc_attn_up.weight"))?;
-    let hc_ffn_norm = spec_req(m, &format!("blk.{il}.hc_ffn_norm.weight"))?;
-    let (hc_ffn_down_inject, f2) = load_hc_down_inject(m, il, "ffn")?;
-    let hc_ffn_up = spec_req(m, &format!("blk.{il}.hc_ffn_up.weight"))?;
-    *any_hc_fused |= f1 || f2;
+    let res = if cfg.has_hc() {
+        let hc_attn_norm = spec_req(m, &format!("blk.{il}.hc_attn_norm.weight"))?;
+        let (hc_attn_down_inject, f1) = load_hc_down_inject(m, il, "attn")?;
+        let hc_attn_up = spec_req(m, &format!("blk.{il}.hc_attn_up.weight"))?;
+        let hc_ffn_norm = spec_req(m, &format!("blk.{il}.hc_ffn_norm.weight"))?;
+        let (hc_ffn_down_inject, f2) = load_hc_down_inject(m, il, "ffn")?;
+        let hc_ffn_up = spec_req(m, &format!("blk.{il}.hc_ffn_up.weight"))?;
+        *any_hc_fused |= f1 || f2;
+        LayerResTensors::Hc {
+            hc_attn_norm,
+            hc_attn_down_inject,
+            hc_attn_up,
+            hc_ffn_norm,
+            hc_ffn_down_inject,
+            hc_ffn_up,
+        }
+    } else {
+        let attn_norm = spec_req(m, &format!("blk.{il}.attn_norm.weight"))?;
+        let post_attention_norm = spec_req(m, &format!("blk.{il}.post_attention_norm.weight"))?;
+        LayerResTensors::Standard {
+            attn_norm,
+            post_attention_norm,
+        }
+    };
 
     let mixer = if cfg.is_gdn(il) {
         let qkv_gate = if let Some(fused) = spec_opt(m, &format!("blk.{il}.attn_qkv_gate.weight")) {
@@ -889,6 +1001,16 @@ fn load_layer_tensors(
             ssm_out: spec_req(m, &format!("blk.{il}.ssm_out.weight"))?,
         })
     } else {
+        let indexer = if cfg.has_indexer() {
+            Some(Qwen4QsaIndexerTensors {
+                idx_q_proj: spec_req(m, &format!("blk.{il}.indexer.q_proj.weight"))?,
+                idx_k_proj: spec_req(m, &format!("blk.{il}.indexer.k_proj.weight"))?,
+                idx_q_norm: spec_req(m, &format!("blk.{il}.indexer.q_norm.weight"))?,
+                idx_k_norm: spec_req(m, &format!("blk.{il}.indexer.k_norm.weight"))?,
+            })
+        } else {
+            None
+        };
         Qwen4MixerTensors::Qsa(Qwen4QsaLayerTensors {
             attn_q: spec_req(m, &format!("blk.{il}.attn_q.weight"))?,
             attn_k: spec_req(m, &format!("blk.{il}.attn_k.weight"))?,
@@ -896,10 +1018,7 @@ fn load_layer_tensors(
             attn_output: spec_req(m, &format!("blk.{il}.attn_output.weight"))?,
             attn_q_norm: spec_req(m, &format!("blk.{il}.attn_q_norm.weight"))?,
             attn_k_norm: spec_req(m, &format!("blk.{il}.attn_k_norm.weight"))?,
-            idx_q_proj: spec_req(m, &format!("blk.{il}.indexer.q_proj.weight"))?,
-            idx_k_proj: spec_req(m, &format!("blk.{il}.indexer.k_proj.weight"))?,
-            idx_q_norm: spec_req(m, &format!("blk.{il}.indexer.q_norm.weight"))?,
-            idx_k_norm: spec_req(m, &format!("blk.{il}.indexer.k_norm.weight"))?,
+            indexer,
         })
     };
 
@@ -923,18 +1042,27 @@ fn load_layer_tensors(
     let same_gu = ffn_gate_exps.ty == ffn_up_exps.ty;
 
     let ffn_gate_inp_shexp = spec_req(m, &format!("blk.{il}.ffn_gate_inp_shexp.weight"))?;
+    let d_u64 = cfg.n_embd as u64;
+    let shexp_shape_ok = (ffn_gate_inp_shexp.dims.len() == 1 && ffn_gate_inp_shexp.dims[0] == d_u64)
+        || (ffn_gate_inp_shexp.dims.len() == 2
+            && ffn_gate_inp_shexp.dims[0] == d_u64
+            && ffn_gate_inp_shexp.dims[1] == 1);
+    if !shexp_shape_ok {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "bad {} dims {:?}, expected [{d_u64}] or [{d_u64}, 1]",
+                ffn_gate_inp_shexp.name, ffn_gate_inp_shexp.dims
+            ),
+        ));
+    }
     let ffn_gate_shexp = spec_req(m, &format!("blk.{il}.ffn_gate_shexp.weight"))?;
     let ffn_up_shexp = spec_req(m, &format!("blk.{il}.ffn_up_shexp.weight"))?;
     let ffn_down_shexp = spec_req(m, &format!("blk.{il}.ffn_down_shexp.weight"))?;
 
     Ok(Qwen4LayerTensors {
         layer: il,
-        hc_attn_norm,
-        hc_attn_down_inject,
-        hc_attn_up,
-        hc_ffn_norm,
-        hc_ffn_down_inject,
-        hc_ffn_up,
+        res,
         mixer,
         ple,
         ffn_gate_inp,
@@ -957,13 +1085,27 @@ fn hc_bytes(h: &HcDownInjectLayout) -> usize {
 }
 
 fn layer_dense_and_routed_bytes(l: &Qwen4LayerTensors) -> (usize, usize) {
-    let mut dense = l.hc_attn_norm.nbytes
-        + hc_bytes(&l.hc_attn_down_inject)
-        + l.hc_attn_up.nbytes
-        + l.hc_ffn_norm.nbytes
-        + hc_bytes(&l.hc_ffn_down_inject)
-        + l.hc_ffn_up.nbytes
-        + l.ffn_gate_inp.nbytes
+    let mut dense = match &l.res {
+        LayerResTensors::Hc {
+            hc_attn_norm,
+            hc_attn_down_inject,
+            hc_attn_up,
+            hc_ffn_norm,
+            hc_ffn_down_inject,
+            hc_ffn_up,
+        } => {
+            hc_attn_norm.nbytes
+                + hc_bytes(hc_attn_down_inject)
+                + hc_attn_up.nbytes
+                + hc_ffn_norm.nbytes
+                + hc_bytes(hc_ffn_down_inject)
+                + hc_ffn_up.nbytes
+        }
+        LayerResTensors::Standard {
+            attn_norm,
+            post_attention_norm,
+        } => attn_norm.nbytes + post_attention_norm.nbytes,
+    } + l.ffn_gate_inp.nbytes
         + l.ffn_gate_inp_shexp.nbytes
         + l.ffn_gate_shexp.nbytes
         + l.ffn_up_shexp.nbytes
@@ -986,16 +1128,19 @@ fn layer_dense_and_routed_bytes(l: &Qwen4LayerTensors) -> (usize, usize) {
                 + g.ssm_out.nbytes
         }
         Qwen4MixerTensors::Qsa(q) => {
+            let idx_b = q.indexer.as_ref().map_or(0, |idx| {
+                idx.idx_q_proj.nbytes
+                    + idx.idx_k_proj.nbytes
+                    + idx.idx_q_norm.nbytes
+                    + idx.idx_k_norm.nbytes
+            });
             q.attn_q.nbytes
                 + q.attn_k.nbytes
                 + q.attn_v.nbytes
                 + q.attn_output.nbytes
                 + q.attn_q_norm.nbytes
                 + q.attn_k_norm.nbytes
-                + q.idx_q_proj.nbytes
-                + q.idx_k_proj.nbytes
-                + q.idx_q_norm.nbytes
-                + q.idx_k_norm.nbytes
+                + idx_b
         }
     };
     if let Some(p) = &l.ple {
@@ -1013,9 +1158,24 @@ fn layer_dense_and_routed_bytes(l: &Qwen4LayerTensors) -> (usize, usize) {
 impl Qwen4TensorMap {
     pub fn from_gguf(m: &GgufModel, cfg: &Qwen4Config) -> io::Result<Self> {
         let token_embd = spec_req(m, "token_embd.weight")?;
-        let output_hc_norm = spec_req(m, "output_hc_norm.weight")?;
-        let output_hc_down = spec_req(m, "output_hc_down.weight")?;
-        let output_hc_up = spec_req(m, "output_hc_up.weight")?;
+        let (output_norm, output_norm_bytes) = if cfg.has_hc() {
+            let output_hc_norm = spec_req(m, "output_hc_norm.weight")?;
+            let output_hc_down = spec_req(m, "output_hc_down.weight")?;
+            let output_hc_up = spec_req(m, "output_hc_up.weight")?;
+            let bytes = output_hc_norm.nbytes + output_hc_down.nbytes + output_hc_up.nbytes;
+            (
+                OutputNormTensors::Hc {
+                    output_hc_norm,
+                    output_hc_down,
+                    output_hc_up,
+                },
+                bytes,
+            )
+        } else {
+            let norm = spec_req(m, "output_norm.weight")?;
+            let bytes = norm.nbytes;
+            (OutputNormTensors::Standard { output_norm: norm }, bytes)
+        };
         let output = spec_opt(m, "output.weight").unwrap_or_else(|| token_embd.clone());
         let ple_table = if !cfg.ple_layers.is_empty() {
             Some(spec_req(m, "per_layer_token_embd.weight")?)
@@ -1029,9 +1189,7 @@ impl Qwen4TensorMap {
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let mut total_dense_bytes = token_embd.nbytes
-            + output_hc_norm.nbytes
-            + output_hc_down.nbytes
-            + output_hc_up.nbytes
+            + output_norm_bytes
             + if output.name != token_embd.name {
                 output.nbytes
             } else {
@@ -1058,21 +1216,39 @@ impl Qwen4TensorMap {
             let enorm = spec_req_any(m, &format!("blk.{mtp_il}.nextn.enorm.weight"), "nextn.enorm.weight")?;
             let hnorm = spec_req_any(m, &format!("blk.{mtp_il}.nextn.hnorm.weight"), "nextn.hnorm.weight")?;
             let eh_proj = spec_req_any(m, &format!("blk.{mtp_il}.nextn.eh_proj.weight"), "nextn.eh_proj.weight")?;
-            let hc_head_norm = spec_req_any(
-                m,
-                &format!("blk.{mtp_il}.nextn.hc_head_norm.weight"),
-                "nextn.hc_head_norm.weight",
-            )?;
-            let hc_head_down = spec_req_any(
-                m,
-                &format!("blk.{mtp_il}.nextn.hc_head_down.weight"),
-                "nextn.hc_head_down.weight",
-            )?;
-            let hc_head_up = spec_req_any(
-                m,
-                &format!("blk.{mtp_il}.nextn.hc_head_up.weight"),
-                "nextn.hc_head_up.weight",
-            )?;
+            let (head_norm, head_norm_bytes) = if cfg.has_hc() {
+                let hc_head_norm = spec_req_any(
+                    m,
+                    &format!("blk.{mtp_il}.nextn.hc_head_norm.weight"),
+                    "nextn.hc_head_norm.weight",
+                )?;
+                let hc_head_down = spec_req_any(
+                    m,
+                    &format!("blk.{mtp_il}.nextn.hc_head_down.weight"),
+                    "nextn.hc_head_down.weight",
+                )?;
+                let hc_head_up = spec_req_any(
+                    m,
+                    &format!("blk.{mtp_il}.nextn.hc_head_up.weight"),
+                    "nextn.hc_head_up.weight",
+                )?;
+                let b = hc_head_norm.nbytes + hc_head_down.nbytes + hc_head_up.nbytes;
+                (
+                    MtpHeadNormTensors::Hc {
+                        hc_head_norm,
+                        hc_head_down,
+                        hc_head_up,
+                    },
+                    b,
+                )
+            } else {
+                let shared_head_norm = spec_opt(m, &format!("blk.{mtp_il}.nextn.shared_head_norm.weight"))
+                    .or_else(|| spec_opt(m, "nextn.shared_head_norm.weight"))
+                    .map(Ok)
+                    .unwrap_or_else(|| spec_req(m, "output_norm.weight"))?;
+                let b = shared_head_norm.nbytes;
+                (MtpHeadNormTensors::Standard { shared_head_norm }, b)
+            };
             let block = load_layer_tensors(
                 m,
                 cfg,
@@ -1082,22 +1258,14 @@ impl Qwen4TensorMap {
                 &mut gdn_beta_alpha_fused,
             )?;
             let (d_b, r_b) = layer_dense_and_routed_bytes(&block);
-            total_dense_bytes += enorm.nbytes
-                + hnorm.nbytes
-                + eh_proj.nbytes
-                + hc_head_norm.nbytes
-                + hc_head_down.nbytes
-                + hc_head_up.nbytes
-                + d_b;
+            total_dense_bytes += enorm.nbytes + hnorm.nbytes + eh_proj.nbytes + head_norm_bytes + d_b;
             total_routed_bytes += r_b;
             Some(Qwen4MtpTensors {
                 layer: mtp_il,
                 enorm,
                 hnorm,
                 eh_proj,
-                hc_head_norm,
-                hc_head_down,
-                hc_head_up,
+                head_norm,
                 block,
             })
         } else {
@@ -1105,7 +1273,9 @@ impl Qwen4TensorMap {
         };
 
         let ple_table_bytes = ple_table.as_ref().map(|t| t.nbytes).unwrap_or(0);
-        let variant = if hc_fused || gdn_qkv_gate_fused || gdn_beta_alpha_fused || mtp.is_some() {
+        let variant = if cfg.is_qwen35moe() {
+            Qwen4Variant::Qwen35Moe
+        } else if hc_fused || gdn_qkv_gate_fused || gdn_beta_alpha_fused || mtp.is_some() {
             Qwen4Variant::Qwen4Fused
         } else {
             Qwen4Variant::QfnSplit
@@ -1117,9 +1287,7 @@ impl Qwen4TensorMap {
             gdn_qkv_gate_fused,
             gdn_beta_alpha_fused,
             token_embd,
-            output_hc_norm,
-            output_hc_down,
-            output_hc_up,
+            output_norm,
             output,
             ple_table,
             layers,
@@ -1237,6 +1405,7 @@ pub struct Qwen4RuntimeConfig {
     pub dflash2_fc_cap: usize,
     pub dflash2_async_ingest: bool,
     pub dflash2_batch_ingest: bool,
+    pub draft_head_1bit: bool,
     pub use_cuda_graphs: bool,
     pub opt_gpu_soa: bool,
     pub cpu_r4: bool,
@@ -1285,6 +1454,7 @@ impl Default for Qwen4RuntimeConfig {
             dflash2_fc_cap: DEFAULT_DFLASH2_FC_CAP,
             dflash2_async_ingest: false,
             dflash2_batch_ingest: false,
+            draft_head_1bit: false,
             use_cuda_graphs: true,
             opt_gpu_soa: true,
             cpu_r4: true,
@@ -1431,6 +1601,9 @@ impl Qwen4RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_QWEN4_DFLASH2_BATCH_INGEST") {
             cfg.dflash2_batch_ingest = parse_env_bool("TI_QWEN4_DFLASH2_BATCH_INGEST", &v)?;
+        }
+        if let Some(v) = get_ne("TI_QWEN4_DRAFT_HEAD_1BIT") {
+            cfg.draft_head_1bit = parse_env_bool("TI_QWEN4_DRAFT_HEAD_1BIT", &v)?;
         }
         if let Some(v) = get_ne("TI_QWEN4_CUDA_GRAPHS") {
             cfg.use_cuda_graphs = parse_env_bool("TI_QWEN4_CUDA_GRAPHS", &v)?;
@@ -1618,15 +1791,21 @@ pub fn plan_qwen4_vram_budget(
     let kv_per_tok_layer = 2
         * cfg.n_head_kv
         * inp.kv_quant.bytes_per_kv_elem(cfg.n_embd_head_k);
-    let idx_ratio = cfg
-        .compress_ratios
-        .iter()
-        .copied()
-        .find(|&r| r > 0)
-        .unwrap_or(4) as usize;
-    let idx_blocks = (inp.max_context + idx_ratio - 1) / idx_ratio;
-    let idx_raw_bytes = 4 * cfg.indexer_key_length * 4;
-    let idx_pooled_bytes = idx_blocks * cfg.indexer_key_length * 2;
+    let (idx_raw_bytes, idx_pooled_bytes) = if cfg.has_indexer() {
+        let idx_ratio = cfg
+            .compress_ratios
+            .iter()
+            .copied()
+            .find(|&r| r > 0)
+            .unwrap_or(4) as usize;
+        let idx_blocks = (inp.max_context + idx_ratio - 1) / idx_ratio;
+        (
+            4 * cfg.indexer_key_length * 4,
+            idx_blocks * cfg.indexer_key_length * 2,
+        )
+    } else {
+        (0, 0)
+    };
     let qsa_total_bytes = align_2mib(
         n_qsa
             .saturating_mul(inp.max_slots)

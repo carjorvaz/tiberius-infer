@@ -10,6 +10,7 @@ use ti_moe::gguf_config::{
     opt_bool_any, opt_f32_any, opt_usize_any, req_usize_any, val_bool_vec, val_u32_vec,
     val_u64_vec, GgufMetaSource, GgufMetaVal,
 };
+use ti_sched::SamplingParams;
 
 pub const HY4_GGUF_ARCH: &str = "hy_v4_flash";
 pub const HY4_GGUF_ROUTER_NORM_EPS: f32 = 6.103_515_625e-5;
@@ -19,6 +20,8 @@ pub const HY4_GGUF_VRAM_CAP_MIB: usize = 21_504;
 pub const HY4_GGUF_DEFAULT_VRAM_TARGET_MIB: usize = 21_150;
 pub const HY4_GGUF_ZONE_A_CAP_MIB: usize = 124_928;
 pub const HY4_GGUF_MIN_HOT_EXPERTS_PER_LAYER_FOR_DRAFTER: usize = 8;
+pub const HY4_GGUF_MAX_ENGRAM_NODE1_CACHE_MB: usize = 28_672;
+pub const HY4G_DECODE_GRAPH_CACHE_CAP: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DFly21QuantMode {
@@ -1507,6 +1510,8 @@ pub struct Hy4GgufRuntimeConfig {
     pub deterministic: bool,
     pub strict_node0: bool,
     pub min_hot_experts_per_layer_for_drafter: usize,
+    pub engram_node1_cache_mb: usize,
+    pub gpu_greedy_argmax: bool,
 }
 
 impl Default for Hy4GgufRuntimeConfig {
@@ -1522,6 +1527,8 @@ impl Default for Hy4GgufRuntimeConfig {
             deterministic: false,
             strict_node0: true,
             min_hot_experts_per_layer_for_drafter: HY4_GGUF_MIN_HOT_EXPERTS_PER_LAYER_FOR_DRAFTER,
+            engram_node1_cache_mb: 0,
+            gpu_greedy_argmax: true,
         }
     }
 }
@@ -1577,6 +1584,12 @@ impl Hy4GgufRuntimeConfig {
         if let Some(v) = get("TI_HY4_STRICT_NODE0").filter(|s| !s.trim().is_empty()) {
             cfg.strict_node0 = parse_env_bool("TI_HY4_STRICT_NODE0", &v)?;
         }
+        if let Some(v) = get("TI_HY4_ENGRAM_NODE1_CACHE_MB").filter(|s| !s.trim().is_empty()) {
+            cfg.engram_node1_cache_mb = parse_env_usize("TI_HY4_ENGRAM_NODE1_CACHE_MB", &v)?;
+        }
+        if let Some(v) = get("TI_HY4_GPU_GREEDY_ARGMAX").filter(|s| !s.trim().is_empty()) {
+            cfg.gpu_greedy_argmax = parse_env_bool("TI_HY4_GPU_GREEDY_ARGMAX", &v)?;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1600,6 +1613,12 @@ impl Hy4GgufRuntimeConfig {
                 self.threads
             ));
         }
+        if self.engram_node1_cache_mb > HY4_GGUF_MAX_ENGRAM_NODE1_CACHE_MB {
+            return Err(format!(
+                "Hy4GgufRuntimeConfig: engram_node1_cache_mb {} exceeds Zone-B cap {HY4_GGUF_MAX_ENGRAM_NODE1_CACHE_MB}",
+                self.engram_node1_cache_mb
+            ));
+        }
         Ok(())
     }
 
@@ -1612,4 +1631,104 @@ impl Hy4GgufRuntimeConfig {
             .iter()
             .all(|&h| h >= self.min_hot_experts_per_layer_for_drafter)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Hy4GgufDecodeGraphKey {
+    pub m: usize,
+    pub use_sparse: bool,
+    pub swa_split_kv: usize,
+    pub dsa_split_kv: usize,
+    pub idx_max_g_bucket: usize,
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub const fn hy4g_decode_graph_eligible(
+    use_cuda_graphs: bool,
+    m: usize,
+    total_m: usize,
+    max_batch: usize,
+    swa_wrap_conflict: bool,
+    has_nonzero_proj_scale: bool,
+    has_nonzero_steer: bool,
+) -> bool {
+    use_cuda_graphs
+        && m > 0
+        && m == total_m
+        && m <= max_batch
+        && !swa_wrap_conflict
+        && !has_nonzero_proj_scale
+        && !has_nonzero_steer
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn hy4g_decode_graph_key(
+    m: usize,
+    max_pos: i32,
+    max_seq_len: usize,
+    sliding_window: usize,
+    has_indexer: bool,
+    idx_topk: usize,
+    idx_kpool: usize,
+    idx_max_g: usize,
+    split_kv_max: usize,
+) -> Hy4GgufDecodeGraphKey {
+    let use_sparse = has_indexer && max_pos >= idx_topk as i32;
+    let swa_split_kv = (max_seq_len.min(sliding_window) / 256).clamp(1, 4);
+    let dsa_split_kv = if use_sparse {
+        (idx_topk / 256).clamp(1, split_kv_max.max(1))
+    } else {
+        (max_seq_len / 512).clamp(1, split_kv_max.max(1))
+    };
+    let idx_max_g_bucket = if use_sparse && idx_kpool > 0 && idx_max_g > 0 {
+        let active_g = ((max_pos.max(0) as usize) + 1)
+            .div_ceil(idx_kpool)
+            .min(idx_max_g)
+            .max(1);
+        active_g.next_power_of_two().min(idx_max_g).max(1)
+    } else {
+        0
+    };
+    Hy4GgufDecodeGraphKey {
+        m,
+        use_sparse,
+        swa_split_kv,
+        dsa_split_kv,
+        idx_max_g_bucket,
+    }
+}
+
+#[inline]
+pub fn hy4g_greedy_argmax_row_eligible(gpu_greedy_argmax: bool, params: &SamplingParams) -> bool {
+    gpu_greedy_argmax
+        && (params.temperature <= 0.0 || params.top_k == 1)
+        && !params.has_penalties()
+        && !params.has_contrastive_beta()
+}
+
+#[inline]
+pub fn hy4g_greedy_argmax_batch_eligible(
+    gpu_greedy_argmax: bool,
+    n_emit: usize,
+    row_sampling: &[&SamplingParams],
+    row_min_counts: &[usize],
+) -> bool {
+    if !gpu_greedy_argmax || n_emit == 0 || row_sampling.len() < n_emit {
+        return false;
+    }
+    for i in 0..n_emit {
+        let min_c = row_min_counts.get(i).copied().unwrap_or(1);
+        if min_c > 1 || !hy4g_greedy_argmax_row_eligible(gpu_greedy_argmax, row_sampling[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn hy4g_group_cpu_moe_pairs(pairs: &[(usize, usize, f32)]) -> Vec<(usize, usize, f32)> {
+    let mut grouped = pairs.to_vec();
+    grouped.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    grouped
 }

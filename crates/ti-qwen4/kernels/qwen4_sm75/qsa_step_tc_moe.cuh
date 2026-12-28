@@ -632,7 +632,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_decode_q8_gqa_splitk(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const bool use_sparse = (d_step != nullptr) ? (__ldg(d_step) + 1 > 2051) : (cell_ids != nullptr);
+    const bool use_sparse = (cell_ids != nullptr) && ((d_step != nullptr) ? (__ldg(d_step) + 1 > 2051) : true);
     const int n_cells = (d_step != nullptr)
         ? (use_sparse ? n_cells_in : (__ldg(d_step) + 1))
         : n_cells_in;

@@ -108,21 +108,55 @@ __device__ __forceinline__ float nc_e8m0_to_fp32_half(uint8_t e) {
     return __uint_as_float(bits);
 }
 
-__device__ __forceinline__ int nc_mxfp4_nibbles4_to_i8x4(uint32_t u4) {
-    const uint32_t m = u4 & 0x07070707u;
-    const uint32_t t = m | (m >> 4);
-    const uint32_t sel = __byte_perm(t, 0u, 0x0020u);
-    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
-    const uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
-    const uint32_t mask = ((u4 & 0x08080808u) >> 3) * 0xffu;
-    return (int)((pos & ~mask) | (neg & mask));
+__device__ __forceinline__ int nc_mxfp4_packed4_to_i8x4(uint32_t p4) {
+    const uint32_t mag = p4 & 0x7777u;
+    const uint32_t sel = (p4 >> 3) & 0x1111u;
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, mag);
+    const uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, mag);
+    const uint32_t msk = __byte_perm(0x0000ff00u, 0u, sel);
+    return (int)((pos & ~msk) | (neg & msk));
+}
+
+__device__ __forceinline__ void nc_mxfp4_word_to_i8x2_interleaved(
+    uint32_t q4, int& ev0, int& ev1
+) {
+    const uint32_t mag = q4 & 0x77777777u;
+    const uint32_t sel = (q4 >> 3) & 0x11111111u;
+    const uint32_t pos0 = __byte_perm(0x03020100u, 0x0c080604u, mag & 0xffffu);
+    const uint32_t neg0 = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, mag & 0xffffu);
+    const uint32_t m0 = __byte_perm(0x0000ff00u, 0u, sel & 0xffffu);
+    ev0 = (int)((pos0 & ~m0) | (neg0 & m0));
+    const uint32_t pos1 = __byte_perm(0x03020100u, 0x0c080604u, mag >> 16);
+    const uint32_t neg1 = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, mag >> 16);
+    const uint32_t m1 = __byte_perm(0x0000ff00u, 0u, sel >> 16);
+    ev1 = (int)((pos1 & ~m1) | (neg1 & m1));
+}
+
+__device__ __forceinline__ void nc_mxfp4_word_to_i8x2_split(
+    uint32_t q4, int& w_lo, int& w_hi
+) {
+    int ev0;
+    int ev1;
+    nc_mxfp4_word_to_i8x2_interleaved(q4, ev0, ev1);
+    w_lo = (int)__byte_perm((uint32_t)ev0, (uint32_t)ev1, 0x6420u);
+    w_hi = (int)__byte_perm((uint32_t)ev0, (uint32_t)ev1, 0x7531u);
+}
+
+__device__ __forceinline__ int nc_mxfp4_word_dp4a_paired(
+    uint32_t q4, int q8_p0, int q8_p1, int acc
+) {
+    int ev0;
+    int ev1;
+    nc_mxfp4_word_to_i8x2_interleaved(q4, ev0, ev1);
+    return __dp4a(ev0, q8_p0, __dp4a(ev1, q8_p1, acc));
 }
 
 __device__ __forceinline__ int nc_mxfp4_word_dp4a(
     uint32_t q4, int q8_lo, int q8_hi, int acc
 ) {
-    const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
-    const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+    int w_lo;
+    int w_hi;
+    nc_mxfp4_word_to_i8x2_split(q4, w_lo, w_hi);
     return __dp4a(w_lo, q8_lo, __dp4a(w_hi, q8_hi, acc));
 }
 

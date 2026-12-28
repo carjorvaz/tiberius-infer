@@ -585,6 +585,13 @@ impl<R: ModelRunner> Scheduler<R> {
                         sched
                             .runner
                             .set_batch_steer_strengths(&row_steer_strengths);
+                        let row_cassette_betas: Vec<f32> = batch_req_idx
+                            .iter()
+                            .map(|&idx| sched.running[idx].adapter.cassette_beta)
+                            .collect();
+                        sched
+                            .runner
+                            .set_batch_cassette_betas(&row_cassette_betas);
                         if use_compact_with_z {
                             let row_margins: Vec<f32> = emit_for_req
                                 .iter()

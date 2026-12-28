@@ -325,9 +325,9 @@ impl QsaIdxPoolStorage {
     #[inline]
     pub fn as_device_ptr(&self, idx: usize) -> CUdeviceptr {
         match self {
-            Self::Vram(v) => v[idx].as_device_ptr(),
-            Self::VmmElastic { ranges, .. } => ranges[idx].as_device_ptr(),
-            Self::HostUva(h) => h[idx].as_device_ptr(),
+            Self::Vram(v) => v.get(idx).map_or(0, CudaBuffer::as_device_ptr),
+            Self::VmmElastic { ranges, .. } => ranges.get(idx).map_or(0, CudaVmmRange::as_device_ptr),
+            Self::HostUva(h) => h.get(idx).map_or(0, HostMappedMmap::as_device_ptr),
         }
     }
 
@@ -571,10 +571,12 @@ impl Qwen4SlotState {
                     off = align256_state(off + ple_conv_bytes);
                 }
             }
-            let mut qsa_idx_raw_offs = Vec::with_capacity(n_qsa);
-            for _ in 0..n_qsa {
-                qsa_idx_raw_offs.push(off);
-                off = align256_state(off + idx_raw_bytes);
+            let mut qsa_idx_raw_offs = Vec::with_capacity(if idx_raw_bytes > 0 { n_qsa } else { 0 });
+            if idx_raw_bytes > 0 {
+                for _ in 0..n_qsa {
+                    qsa_idx_raw_offs.push(off);
+                    off = align256_state(off + idx_raw_bytes);
+                }
             }
             let total_bytes = off.max(256);
             let range = ctx.reserve_vmm_range(total_bytes)?;
@@ -605,11 +607,13 @@ impl Qwen4SlotState {
                     ple_conv.push(p_buf);
                 }
             }
-            let mut qsa_idx_raw = Vec::with_capacity(n_qsa);
-            for _ in 0..n_qsa {
-                let r_buf = ctx.alloc_bytes(idx_raw_bytes)?;
-                r_buf.memset_zero_async(0, idx_raw_bytes, stream)?;
-                qsa_idx_raw.push(r_buf);
+            let mut qsa_idx_raw = Vec::with_capacity(if idx_raw_bytes > 0 { n_qsa } else { 0 });
+            if idx_raw_bytes > 0 {
+                for _ in 0..n_qsa {
+                    let r_buf = ctx.alloc_bytes(idx_raw_bytes)?;
+                    r_buf.memset_zero_async(0, idx_raw_bytes, stream)?;
+                    qsa_idx_raw.push(r_buf);
+                }
             }
             SlotFixedStorage::Direct {
                 gdn_s,
@@ -629,7 +633,7 @@ impl Qwen4SlotState {
 
         let (qsa_kv, qsa_idx_pool) = if qsa_kv_host {
             let mut clk = Vec::with_capacity(n_qsa);
-            let mut pools = Vec::with_capacity(n_qsa);
+            let mut pools = Vec::with_capacity(if idx_pool_bytes > 0 { n_qsa } else { 0 });
             for _ in 0..n_qsa {
                 clk.push(QsaKvClockLayer::alloc(
                     ctx,
@@ -638,7 +642,9 @@ impl Qwen4SlotState {
                     prefer_numa,
                     stream,
                 )?);
-                pools.push(ctx.alloc_bytes(idx_pool_bytes)?);
+                if idx_pool_bytes > 0 {
+                    pools.push(ctx.alloc_bytes(idx_pool_bytes)?);
+                }
             }
             (QsaKvStorage::ClockCache(clk), QsaIdxPoolStorage::Vram(pools))
         } else if let Some(gran) =
@@ -654,13 +660,13 @@ impl Qwen4SlotState {
             } else {
                 (init_toks * kv_row_bytes).max(gran).div_ceil(gran)
             };
-            let init_idx_chunks = if init_toks == 0 {
+            let init_idx_chunks = if init_toks == 0 || idx_pool_bytes == 0 {
                 0usize
             } else {
                 (((init_toks + 3) / 4) * idx_block_bytes).max(gran).div_ceil(gran)
             };
             let mut kv_ranges = Vec::with_capacity(n_qsa);
-            let mut idx_ranges = Vec::with_capacity(n_qsa);
+            let mut idx_ranges = Vec::with_capacity(if idx_pool_bytes > 0 { n_qsa } else { 0 });
             for _ in 0..n_qsa {
                 let mut r = ctx.reserve_vmm_range(kv_layer_bytes)?;
                 let target_c = init_kv_chunks.min(r.capacity_chunks());
@@ -672,15 +678,17 @@ impl Qwen4SlotState {
                 }
                 kv_ranges.push(r);
 
-                let mut ir = ctx.reserve_vmm_range(idx_pool_bytes)?;
-                let target_ic = init_idx_chunks.min(ir.capacity_chunks());
-                for _ in 0..target_ic {
-                    let ch = ctx.create_vmm_chunk(gran)?;
-                    if let Err((_c, e)) = ir.map_chunk(ch) {
-                        return Err(e);
+                if idx_pool_bytes > 0 {
+                    let mut ir = ctx.reserve_vmm_range(idx_pool_bytes)?;
+                    let target_ic = init_idx_chunks.min(ir.capacity_chunks());
+                    for _ in 0..target_ic {
+                        let ch = ctx.create_vmm_chunk(gran)?;
+                        if let Err((_c, e)) = ir.map_chunk(ch) {
+                            return Err(e);
+                        }
                     }
+                    idx_ranges.push(ir);
                 }
-                idx_ranges.push(ir);
             }
             (
                 QsaKvStorage::VmmElastic {
@@ -688,20 +696,26 @@ impl Qwen4SlotState {
                     row_bytes: kv_row_bytes,
                     max_ctx,
                 },
-                QsaIdxPoolStorage::VmmElastic {
-                    ranges: idx_ranges,
-                    block_bytes: idx_block_bytes,
-                    max_blocks: n_blocks,
+                if idx_pool_bytes > 0 {
+                    QsaIdxPoolStorage::VmmElastic {
+                        ranges: idx_ranges,
+                        block_bytes: idx_block_bytes,
+                        max_blocks: n_blocks,
+                    }
+                } else {
+                    QsaIdxPoolStorage::Vram(Vec::new())
                 },
             )
         } else {
             let mut kvs = Vec::with_capacity(n_qsa);
-            let mut pools = Vec::with_capacity(n_qsa);
+            let mut pools = Vec::with_capacity(if idx_pool_bytes > 0 { n_qsa } else { 0 });
             for _ in 0..n_qsa {
                 let kv_buf = ctx.alloc_bytes(kv_layer_bytes)?;
-                let pool_buf = ctx.alloc_bytes(idx_pool_bytes)?;
                 kvs.push(kv_buf);
-                pools.push(pool_buf);
+                if idx_pool_bytes > 0 {
+                    let pool_buf = ctx.alloc_bytes(idx_pool_bytes)?;
+                    pools.push(pool_buf);
+                }
             }
             (QsaKvStorage::Vram(kvs), QsaIdxPoolStorage::Vram(pools))
         };
@@ -760,10 +774,12 @@ impl Qwen4SlotState {
     #[inline]
     pub fn qsa_idx_raw_dptr(&self, qs: usize) -> CUdeviceptr {
         match &self.fixed {
-            SlotFixedStorage::Direct { qsa_idx_raw, .. } => qsa_idx_raw[qs].as_device_ptr(),
-            SlotFixedStorage::VmmLazy { range, qsa_idx_raw_offs, .. } => {
-                range.as_device_ptr() + qsa_idx_raw_offs[qs] as u64
+            SlotFixedStorage::Direct { qsa_idx_raw, .. } => {
+                qsa_idx_raw.get(qs).map_or(0, CudaBuffer::as_device_ptr)
             }
+            SlotFixedStorage::VmmLazy { range, qsa_idx_raw_offs, .. } => qsa_idx_raw_offs
+                .get(qs)
+                .map_or(0, |&off| range.as_device_ptr() + off as u64),
         }
     }
 
@@ -1086,8 +1102,10 @@ impl GdnCheckpointPool {
                         ple_conv.push(dl_ptr(slot.ple_conv_dptr(ps), slot.ple_conv_bytes)?);
                     }
                 }
-                for qs in 0..slot.n_qsa {
-                    qsa_idx_raw.push(dl_ptr(slot.qsa_idx_raw_dptr(qs), slot.qsa_idx_raw_bytes)?);
+                if slot.qsa_idx_raw_bytes > 0 {
+                    for qs in 0..slot.n_qsa {
+                        qsa_idx_raw.push(dl_ptr(slot.qsa_idx_raw_dptr(qs), slot.qsa_idx_raw_bytes)?);
+                    }
                 }
             }
         }
@@ -1132,10 +1150,11 @@ impl GdnCheckpointPool {
             return Ok(false);
         }
         let want_ple = if slot.ple_conv_bytes > 0 { slot.n_ple } else { 0 };
+        let want_idx = if slot.qsa_idx_raw_bytes > 0 { slot.n_qsa } else { 0 };
         if cp.gdn_s.len() != slot.n_gdn
             || cp.gdn_conv.len() != slot.n_gdn
             || cp.ple_conv.len() != want_ple
-            || cp.qsa_idx_raw.len() != slot.n_qsa
+            || cp.qsa_idx_raw.len() != want_idx
         {
             return Err("GdnCheckpoint layout mismatch with target slot".to_string());
         }
@@ -1261,9 +1280,11 @@ impl MtpSpecShadow {
         for _ in 0..n_ple {
             ple_replay_normed.push(ctx.alloc_bytes(SPEC_SHADOW_MAX_M * hc_dim * 4)?);
         }
-        let mut qsa_replay_k_idx_raw = Vec::with_capacity(n_qsa);
-        for _ in 0..n_qsa {
-            qsa_replay_k_idx_raw.push(ctx.alloc_bytes(SPEC_SHADOW_MAX_M * idx_k * 4)?);
+        let mut qsa_replay_k_idx_raw = Vec::with_capacity(if idx_k > 0 { n_qsa } else { 0 });
+        if idx_k > 0 {
+            for _ in 0..n_qsa {
+                qsa_replay_k_idx_raw.push(ctx.alloc_bytes(SPEC_SHADOW_MAX_M * idx_k * 4)?);
+            }
         }
         let saved_mtp_h_flat = if cfg.has_mtp() {
             Some(ctx.alloc_bytes(hc_dim * 4)?)

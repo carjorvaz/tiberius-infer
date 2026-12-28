@@ -3,7 +3,9 @@ use std::io::{Read, Seek, SeekFrom};
 
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
-use ti_cuda::{CudaBuffer, CudaContext, CudaStream, DeviceOrthoProjLayer};
+use ti_cuda::{
+    CudaBuffer, CudaContext, CudaEvent, CudaPinnedBuffer, CudaStream, DeviceOrthoProjLayer,
+};
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::LoraAdapter;
 use ti_format::ortho_proj::{OrthoProjBasis, OrthoProjMode};
@@ -82,6 +84,238 @@ pub fn upload_f32_vec(
     Ok(buf)
 }
 
+pub const MUSE_UPLOAD_STAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const MUSE_UPLOAD_STAGE_SLOTS: usize = 2;
+pub const MUSE_UPLOAD_STAGE_CHUNK_BYTES: usize = MUSE_UPLOAD_STAGE_BYTES / MUSE_UPLOAD_STAGE_SLOTS;
+
+pub fn compute_upload_chunks(total_bytes: usize, chunk_bytes: usize) -> Vec<(usize, usize)> {
+    if total_bytes == 0 || chunk_bytes == 0 {
+        return Vec::new();
+    }
+    let count = total_bytes.saturating_add(chunk_bytes - 1) / chunk_bytes;
+    let mut out = Vec::with_capacity(count);
+    let mut off = 0usize;
+    while off < total_bytes {
+        let len = (total_bytes - off).min(chunk_bytes);
+        out.push((off, len));
+        off += len;
+    }
+    out
+}
+
+pub struct PinnedUploadStager {
+    slots: [CudaPinnedBuffer; MUSE_UPLOAD_STAGE_SLOTS],
+    events: [CudaEvent; MUSE_UPLOAD_STAGE_SLOTS],
+    in_flight: [bool; MUSE_UPLOAD_STAGE_SLOTS],
+    next_slot: usize,
+    chunk_bytes: usize,
+}
+
+impl PinnedUploadStager {
+    pub fn new(ctx: &CudaContext) -> Result<Self, String> {
+        Self::with_total_bytes(ctx, MUSE_UPLOAD_STAGE_BYTES)
+    }
+
+    pub fn with_total_bytes(ctx: &CudaContext, total_bytes: usize) -> Result<Self, String> {
+        let chunk_bytes = (total_bytes / MUSE_UPLOAD_STAGE_SLOTS).max(4096);
+        let s0 = ctx.alloc_pinned_bytes(chunk_bytes)?;
+        let s1 = ctx.alloc_pinned_bytes(chunk_bytes)?;
+        let e0 = ctx.new_event()?;
+        let e1 = ctx.new_event()?;
+        Ok(Self {
+            slots: [s0, s1],
+            events: [e0, e1],
+            in_flight: [false; MUSE_UPLOAD_STAGE_SLOTS],
+            next_slot: 0,
+            chunk_bytes,
+        })
+    }
+
+    #[inline]
+    pub fn chunk_bytes(&self) -> usize {
+        self.chunk_bytes
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.chunk_bytes.saturating_mul(MUSE_UPLOAD_STAGE_SLOTS)
+    }
+
+    pub fn upload_slice(
+        &mut self,
+        dst: &CudaBuffer,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if src.len() > dst.bytes() {
+            return Err(format!(
+                "PinnedUploadStager::upload_slice src {} > dst {}",
+                src.len(),
+                dst.bytes()
+            ));
+        }
+        let mut off = 0usize;
+        while off < src.len() {
+            let len = (src.len() - off).min(self.chunk_bytes);
+            let slot = self.next_slot;
+            if self.in_flight[slot] {
+                self.events[slot].synchronize()?;
+                self.in_flight[slot] = false;
+            }
+            self.slots[slot].as_mut_slice()[..len].copy_from_slice(&src[off..off + len]);
+            dst.upload_at_async(off, &self.slots[slot].as_slice()[..len], stream)?;
+            self.events[slot].record(stream)?;
+            self.in_flight[slot] = true;
+            self.next_slot = (slot + 1) % MUSE_UPLOAD_STAGE_SLOTS;
+            off += len;
+        }
+        Ok(())
+    }
+
+    pub fn upload_file_range(
+        &mut self,
+        dst: &CudaBuffer,
+        file: &File,
+        offset: u64,
+        len: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if len > dst.bytes() {
+            return Err(format!(
+                "PinnedUploadStager::upload_file_range len {len} > dst {}",
+                dst.bytes()
+            ));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let mut f = file
+            .try_clone()
+            .map_err(|e| format!("clone GGUF file handle: {e}"))?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek GGUF offset {offset}: {e}"))?;
+        let mut off = 0usize;
+        while off < len {
+            let chunk = (len - off).min(self.chunk_bytes);
+            let slot = self.next_slot;
+            if self.in_flight[slot] {
+                self.events[slot].synchronize()?;
+                self.in_flight[slot] = false;
+            }
+            f.read_exact(&mut self.slots[slot].as_mut_slice()[..chunk])
+                .map_err(|e| format!("read GGUF chunk at {}+{chunk}: {e}", offset + off as u64))?;
+            dst.upload_at_async(off, &self.slots[slot].as_slice()[..chunk], stream)?;
+            self.events[slot].record(stream)?;
+            self.in_flight[slot] = true;
+            self.next_slot = (slot + 1) % MUSE_UPLOAD_STAGE_SLOTS;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    pub fn upload_gguf_tensor_raw(
+        &mut self,
+        dst: &CudaBuffer,
+        m: &GgufModel,
+        spec: &MuseTensorSpec,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if let Some(bytes) = m.tensor_bytes(&spec.name) {
+            if bytes.len() != spec.nbytes {
+                return Err(format!(
+                    "tensor {} len {} != spec.nbytes {}",
+                    spec.name,
+                    bytes.len(),
+                    spec.nbytes
+                ));
+            }
+            return self.upload_slice(dst, bytes, stream);
+        }
+        if let Some((file, off, len)) = m.tensor_file_loc(&spec.name) {
+            if len != spec.nbytes {
+                return Err(format!(
+                    "tensor {} file len {len} != spec.nbytes {}",
+                    spec.name, spec.nbytes
+                ));
+            }
+            return self.upload_file_range(dst, file, off, len, stream);
+        }
+        Err(format!("missing tensor data for {}", spec.name))
+    }
+
+    pub fn upload_f32_slice(
+        &mut self,
+        dst: &CudaBuffer,
+        data: &[f32],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let total = data
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| "PinnedUploadStager::upload_f32_slice byte size overflow".to_string())?;
+        if total > dst.bytes() {
+            return Err(format!(
+                "PinnedUploadStager::upload_f32_slice bytes {total} > dst {}",
+                dst.bytes()
+            ));
+        }
+        let max_elems = (self.chunk_bytes / 4).max(1);
+        let mut elem_off = 0usize;
+        while elem_off < data.len() {
+            let chunk_elems = (data.len() - elem_off).min(max_elems);
+            let chunk_bytes = chunk_elems * 4;
+            let slot = self.next_slot;
+            if self.in_flight[slot] {
+                self.events[slot].synchronize()?;
+                self.in_flight[slot] = false;
+            }
+            let dst_bytes = &mut self.slots[slot].as_mut_slice()[..chunk_bytes];
+            for (i, &v) in data[elem_off..elem_off + chunk_elems].iter().enumerate() {
+                dst_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            dst.upload_at_async(elem_off * 4, &self.slots[slot].as_slice()[..chunk_bytes], stream)?;
+            self.events[slot].record(stream)?;
+            self.in_flight[slot] = true;
+            self.next_slot = (slot + 1) % MUSE_UPLOAD_STAGE_SLOTS;
+            elem_off += chunk_elems;
+        }
+        Ok(())
+    }
+
+    pub fn drain(&mut self) -> Result<(), String> {
+        for slot in 0..MUSE_UPLOAD_STAGE_SLOTS {
+            if self.in_flight[slot] {
+                self.events[slot].synchronize()?;
+                self.in_flight[slot] = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_native_gpu_matrix_dtype(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Q4_K
+            | GgmlType::Q4_0
+            | GgmlType::Q8_0
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::Q2_0
+            | GgmlType::Q2_K
+            | GgmlType::Q3_K
+            | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::IQ4_XS
+            | GgmlType::F32
+    )
+}
+
 fn read_file_range(file: &File, offset: u64, len: usize) -> Result<Vec<u8>, String> {
     let mut f = file
         .try_clone()
@@ -135,8 +369,10 @@ fn read_tensor_f32_vec(
     Ok(out)
 }
 
-fn upload_gguf_f32(
+#[allow(clippy::too_many_arguments)]
+fn upload_gguf_f32_staged(
     ctx: &CudaContext,
+    stager: &mut PinnedUploadStager,
     stream: &CudaStream,
     m: &GgufModel,
     spec: &MuseTensorSpec,
@@ -145,7 +381,13 @@ fn upload_gguf_f32(
     vram_cap: usize,
 ) -> Result<CudaBuffer, String> {
     let v = read_tensor_f32_vec(m, spec, expected_len)?;
-    upload_f32_vec(ctx, stream, &v, vram_used, vram_cap)
+    let bytes = v
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| "upload_gguf_f32_staged byte size overflow".to_string())?;
+    let buf = alloc_tracked(ctx, bytes, vram_used, vram_cap)?;
+    stager.upload_f32_slice(&buf, &v, stream)?;
+    Ok(buf)
 }
 
 pub struct MuseGemmCtx<'a> {
@@ -179,62 +421,155 @@ impl MuseGpuMatrix {
         vram_used: &mut usize,
         vram_cap: usize,
     ) -> Result<Self, String> {
-        let (store_ty, upload_bytes): (GgmlType, Vec<u8>) = match ty {
-            GgmlType::Q4_K
-            | GgmlType::Q4_0
-            | GgmlType::Q8_0
-            | GgmlType::Q5_K
-            | GgmlType::Q6_K
-            | GgmlType::Q2_0
-            | GgmlType::Q2_K
-            | GgmlType::Q3_K
-            | GgmlType::IQ1_S
-            | GgmlType::IQ1_M
-            | GgmlType::IQ2_XXS
-            | GgmlType::IQ2_XS
-            | GgmlType::IQ2_S
-            | GgmlType::IQ3_XXS
-            | GgmlType::IQ3_S
-            | GgmlType::IQ4_XS
-            | GgmlType::F32 => {
-                let row_b = ty.nbytes(cols).map_err(|e| e.to_string())?;
-                if raw.len() != rows.saturating_mul(row_b) {
-                    return Err(format!(
-                        "MuseGpuMatrix::upload_raw len {} != expected {} for {ty:?} {rows}x{cols}",
-                        raw.len(),
-                        rows.saturating_mul(row_b)
-                    ));
-                }
-                (ty, raw.to_vec())
-            }
-            other => {
-                let row_b = other.nbytes(cols).map_err(|e| e.to_string())?;
-                if raw.len() != rows.saturating_mul(row_b) {
-                    return Err(format!(
-                        "MuseGpuMatrix::upload_raw len {} != expected {} for {other:?} {rows}x{cols}",
-                        raw.len(),
-                        rows.saturating_mul(row_b)
-                    ));
-                }
-                let mut f32_buf = vec![0.0f32; rows.saturating_mul(cols)];
-                for r in 0..rows {
-                    let src = &raw[r * row_b..(r + 1) * row_b];
-                    let dst = &mut f32_buf[r * cols..(r + 1) * cols];
-                    dequantize_row_any(other, src, dst)?;
-                }
-                let mut bytes = Vec::with_capacity(f32_buf.len() * 4);
-                for &v in &f32_buf {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                (GgmlType::F32, bytes)
-            }
-        };
-        let buf = alloc_tracked(ctx, upload_bytes.len(), vram_used, vram_cap)?;
-        buf.upload_async(&upload_bytes, stream)?;
+        let row_b = ty.nbytes(cols).map_err(|e| e.to_string())?;
+        if raw.len() != rows.saturating_mul(row_b) {
+            return Err(format!(
+                "MuseGpuMatrix::upload_raw len {} != expected {} for {ty:?} {rows}x{cols}",
+                raw.len(),
+                rows.saturating_mul(row_b)
+            ));
+        }
+        if is_native_gpu_matrix_dtype(ty) {
+            let buf = alloc_tracked(ctx, raw.len(), vram_used, vram_cap)?;
+            buf.upload_async(raw, stream)?;
+            return Ok(Self {
+                buf,
+                is_q4_0_soa: false,
+                ty,
+                rows,
+                cols,
+            });
+        }
+        let mut f32_buf = vec![0.0f32; rows.saturating_mul(cols)];
+        for r in 0..rows {
+            let src = &raw[r * row_b..(r + 1) * row_b];
+            let dst = &mut f32_buf[r * cols..(r + 1) * cols];
+            dequantize_row_any(ty, src, dst)?;
+        }
+        let buf = upload_f32_vec(ctx, stream, &f32_buf, vram_used, vram_cap)?;
         Ok(Self {
             buf,
             is_q4_0_soa: false,
-            ty: store_ty,
+            ty: GgmlType::F32,
+            rows,
+            cols,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_gguf_staged(
+        ctx: &CudaContext,
+        stager: &mut PinnedUploadStager,
+        stream: &CudaStream,
+        m: &GgufModel,
+        spec: &MuseTensorSpec,
+        vram_used: &mut usize,
+        vram_cap: usize,
+    ) -> Result<Self, String> {
+        let ty = spec.ggml_type;
+        let rows = spec.rows;
+        let cols = spec.cols;
+        let row_b = ty.nbytes(cols).map_err(|e| e.to_string())?;
+        let expected_bytes = rows.saturating_mul(row_b);
+        if spec.nbytes != expected_bytes {
+            return Err(format!(
+                "MuseGpuMatrix::upload_gguf_staged {} nbytes {} != expected {expected_bytes}",
+                spec.name, spec.nbytes
+            ));
+        }
+        if is_native_gpu_matrix_dtype(ty) {
+            let buf = alloc_tracked(ctx, spec.nbytes, vram_used, vram_cap)?;
+            stager.upload_gguf_tensor_raw(&buf, m, spec, stream)?;
+            return Ok(Self {
+                buf,
+                is_q4_0_soa: false,
+                ty,
+                rows,
+                cols,
+            });
+        }
+        let mut f32_buf = vec![0.0f32; rows.saturating_mul(cols)];
+        if let Some(raw) = m.tensor_bytes(&spec.name) {
+            for r in 0..rows {
+                let src = &raw[r * row_b..(r + 1) * row_b];
+                let dst = &mut f32_buf[r * cols..(r + 1) * cols];
+                dequantize_row_any(ty, src, dst)?;
+            }
+        } else {
+            let raw = read_tensor_bytes(m, spec)?;
+            for r in 0..rows {
+                let src = &raw[r * row_b..(r + 1) * row_b];
+                let dst = &mut f32_buf[r * cols..(r + 1) * cols];
+                dequantize_row_any(ty, src, dst)?;
+            }
+        }
+        let f32_bytes = f32_buf
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| "MuseGpuMatrix f32 fallback byte overflow".to_string())?;
+        let buf = alloc_tracked(ctx, f32_bytes, vram_used, vram_cap)?;
+        stager.upload_f32_slice(&buf, &f32_buf, stream)?;
+        Ok(Self {
+            buf,
+            is_q4_0_soa: false,
+            ty: GgmlType::F32,
+            rows,
+            cols,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_gguf_q4_0_soa_staged(
+        ctx: &CudaContext,
+        ptx: &MusePtx,
+        stager: &mut PinnedUploadStager,
+        stream: &CudaStream,
+        m: &GgufModel,
+        spec: &MuseTensorSpec,
+        vram_used: &mut usize,
+        vram_cap: usize,
+    ) -> Result<Self, String> {
+        let ty = spec.ggml_type;
+        let rows = spec.rows;
+        let cols = spec.cols;
+        let wants_soa = ty == GgmlType::Q4_0
+            && cols > 0
+            && cols % 32 == 0
+            && (rows > 256 || cols < 2048);
+        if !wants_soa {
+            return Self::upload_gguf_staged(ctx, stager, stream, m, spec, vram_used, vram_cap);
+        }
+        let total_blks = rows
+            .checked_mul(cols >> 5)
+            .ok_or_else(|| "MuseGpuMatrix Q4_0 SOA block count overflow".to_string())?;
+        let soa_bytes = total_blks
+            .checked_mul(MUSE_Q4_0_BLOCK_BYTES)
+            .ok_or_else(|| "MuseGpuMatrix Q4_0 SOA byte size overflow".to_string())?;
+        if spec.nbytes != soa_bytes {
+            return Err(format!(
+                "MuseGpuMatrix Q4_0 {} nbytes {} != expected {soa_bytes} for {rows}x{cols}",
+                spec.name, spec.nbytes
+            ));
+        }
+        if vram_used.saturating_add(soa_bytes.saturating_mul(2)) > vram_cap {
+            return Self::upload_gguf_staged(ctx, stager, stream, m, spec, vram_used, vram_cap);
+        }
+        let soa_buf = alloc_tracked(ctx, soa_bytes, vram_used, vram_cap)?;
+        let tmp_raw = ctx.alloc_bytes(soa_bytes.max(4))?;
+        stager.upload_gguf_tensor_raw(&tmp_raw, m, spec, stream)?;
+        ptx.repack_q4_0_to_soa(
+            tmp_raw.as_device_ptr(),
+            soa_buf.as_device_ptr(),
+            total_blks as u64,
+            stream,
+        )?;
+        stager.drain()?;
+        stream.synchronize()?;
+        drop(tmp_raw);
+        Ok(Self {
+            buf: soa_buf,
+            is_q4_0_soa: true,
+            ty: GgmlType::Q4_0,
             rows,
             cols,
         })
@@ -699,27 +1034,6 @@ impl MuseGpuMatrix {
     }
 }
 
-fn upload_gguf_matrix(
-    ctx: &CudaContext,
-    stream: &CudaStream,
-    m: &GgufModel,
-    spec: &MuseTensorSpec,
-    vram_used: &mut usize,
-    vram_cap: usize,
-) -> Result<MuseGpuMatrix, String> {
-    let raw = read_tensor_bytes(m, spec)?;
-    MuseGpuMatrix::upload_raw(
-        ctx,
-        stream,
-        spec.ggml_type,
-        spec.rows,
-        spec.cols,
-        &raw,
-        vram_used,
-        vram_cap,
-    )
-}
-
 pub enum TokenEmbdStorage {
     Gpu {
         buf: CudaBuffer,
@@ -871,6 +1185,35 @@ impl MuseGpuLoraPair {
             x_f32,
             self.a_f16.as_device_ptr(),
             self.b_f16.as_device_ptr(),
+            y_io,
+            d_row_scales,
+            m,
+            self.out_dim,
+            self.in_dim,
+            self.rank,
+            default_scale,
+            stream,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_f32_2stage(
+        &self,
+        ptx: &MusePtx,
+        x_f32: CUdeviceptr,
+        h_scratch: CUdeviceptr,
+        y_io: CUdeviceptr,
+        d_row_scales: CUdeviceptr,
+        m: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        ptx.lora_2stage_add_f16_r32(
+            x_f32,
+            self.a_f16.as_device_ptr(),
+            self.b_f16.as_device_ptr(),
+            h_scratch,
             y_io,
             d_row_scales,
             m,
@@ -1196,8 +1539,8 @@ pub fn load_muse_gpu_weights_from_gguf(
     let vram_start = *vram_used;
     let d = cfg.hidden_size;
     let hd = cfg.head_dim;
+    let mut stager = PinnedUploadStager::new(ctx)?;
 
-    let tok_raw = read_tensor_bytes(m, &tmap.token_embd)?;
     let tok_row_bytes = tmap
         .token_embd
         .ggml_type
@@ -1219,8 +1562,8 @@ pub fn load_muse_gpu_weights_from_gguf(
     let token_embd = if can_fit_gpu_embd {
         let embed_code = ggml_type_to_embed_code(tmap.token_embd.ggml_type)
             .ok_or_else(|| format!("unsupported GPU embed dtype {:?}", tmap.token_embd.ggml_type))?;
-        let buf = alloc_tracked(ctx, tok_raw.len(), vram_used, vram_cap)?;
-        buf.upload_async(&tok_raw, stream)?;
+        let buf = alloc_tracked(ctx, tmap.token_embd.nbytes, vram_used, vram_cap)?;
+        stager.upload_gguf_tensor_raw(&buf, m, &tmap.token_embd, stream)?;
         TokenEmbdStorage::Gpu {
             buf,
             ty: tmap.token_embd.ggml_type,
@@ -1229,6 +1572,7 @@ pub fn load_muse_gpu_weights_from_gguf(
             hidden_size: d,
         }
     } else {
+        let tok_raw = read_tensor_bytes(m, &tmap.token_embd)?;
         TokenEmbdStorage::Host {
             raw: tok_raw,
             ty: tmap.token_embd.ggml_type,
@@ -1238,17 +1582,44 @@ pub fn load_muse_gpu_weights_from_gguf(
         }
     };
 
-    let output = upload_gguf_matrix(ctx, stream, m, &tmap.output, vram_used, vram_cap)?;
-    let output_norm = upload_gguf_f32(ctx, stream, m, &tmap.output_norm, d, vram_used, vram_cap)?;
+    let output = MuseGpuMatrix::upload_gguf_staged(
+        ctx,
+        &mut stager,
+        stream,
+        m,
+        &tmap.output,
+        vram_used,
+        vram_cap,
+    )?;
+    let output_norm = upload_gguf_f32_staged(
+        ctx,
+        &mut stager,
+        stream,
+        m,
+        &tmap.output_norm,
+        d,
+        vram_used,
+        vram_cap,
+    )?;
 
     let mut layers = Vec::with_capacity(cfg.n_layers);
     for lt in &tmap.layers {
         let layer = MuseGpuLayer {
             layer_idx: lt.layer_idx,
             is_swa: lt.is_swa,
-            attn_norm: upload_gguf_f32(ctx, stream, m, &lt.attn_norm, d, vram_used, vram_cap)?,
-            post_attention_norm: upload_gguf_f32(
+            attn_norm: upload_gguf_f32_staged(
                 ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_norm,
+                d,
+                vram_used,
+                vram_cap,
+            )?,
+            post_attention_norm: upload_gguf_f32_staged(
+                ctx,
+                &mut stager,
                 stream,
                 m,
                 &lt.post_attention_norm,
@@ -1256,16 +1627,84 @@ pub fn load_muse_gpu_weights_from_gguf(
                 vram_used,
                 vram_cap,
             )?,
-            attn_q: upload_gguf_matrix(ctx, stream, m, &lt.attn_q, vram_used, vram_cap)?,
-            attn_k: upload_gguf_matrix(ctx, stream, m, &lt.attn_k, vram_used, vram_cap)?,
-            attn_v: upload_gguf_matrix(ctx, stream, m, &lt.attn_v, vram_used, vram_cap)?,
-            attn_gate: upload_gguf_matrix(ctx, stream, m, &lt.attn_gate, vram_used, vram_cap)?,
-            attn_output: upload_gguf_matrix(ctx, stream, m, &lt.attn_output, vram_used, vram_cap)?,
-            attn_q_norm: upload_gguf_f32(ctx, stream, m, &lt.attn_q_norm, hd, vram_used, vram_cap)?,
-            attn_k_norm: upload_gguf_f32(ctx, stream, m, &lt.attn_k_norm, hd, vram_used, vram_cap)?,
-            ffn_norm: upload_gguf_f32(ctx, stream, m, &lt.ffn_norm, d, vram_used, vram_cap)?,
-            post_ffw_norm: upload_gguf_f32(
+            attn_q: MuseGpuMatrix::upload_gguf_staged(
                 ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_q,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_k: MuseGpuMatrix::upload_gguf_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_k,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_v: MuseGpuMatrix::upload_gguf_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_v,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_gate: MuseGpuMatrix::upload_gguf_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_gate,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_output: MuseGpuMatrix::upload_gguf_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_output,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_q_norm: upload_gguf_f32_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_q_norm,
+                hd,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_k_norm: upload_gguf_f32_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_k_norm,
+                hd,
+                vram_used,
+                vram_cap,
+            )?,
+            ffn_norm: upload_gguf_f32_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.ffn_norm,
+                d,
+                vram_used,
+                vram_cap,
+            )?,
+            post_ffw_norm: upload_gguf_f32_staged(
+                ctx,
+                &mut stager,
                 stream,
                 m,
                 &lt.post_ffw_norm,
@@ -1273,9 +1712,33 @@ pub fn load_muse_gpu_weights_from_gguf(
                 vram_used,
                 vram_cap,
             )?,
-            ffn_gate: upload_gguf_matrix(ctx, stream, m, &lt.ffn_gate, vram_used, vram_cap)?,
-            ffn_up: upload_gguf_matrix(ctx, stream, m, &lt.ffn_up, vram_used, vram_cap)?,
-            ffn_down: upload_gguf_matrix(ctx, stream, m, &lt.ffn_down, vram_used, vram_cap)?,
+            ffn_gate: MuseGpuMatrix::upload_gguf_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.ffn_gate,
+                vram_used,
+                vram_cap,
+            )?,
+            ffn_up: MuseGpuMatrix::upload_gguf_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.ffn_up,
+                vram_used,
+                vram_cap,
+            )?,
+            ffn_down: MuseGpuMatrix::upload_gguf_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.ffn_down,
+                vram_used,
+                vram_cap,
+            )?,
             attn_q_lora: None,
             attn_k_lora: None,
             attn_v_lora: None,
@@ -1288,6 +1751,7 @@ pub fn load_muse_gpu_weights_from_gguf(
         layers.push(layer);
     }
 
+    stager.drain()?;
     stream.synchronize()?;
     let active_weight_bytes = vram_used.saturating_sub(vram_start);
     let n_layers = layers.len();
@@ -1308,8 +1772,9 @@ pub fn load_muse_gpu_weights_from_gguf(
     })
 }
 
-fn upload_codebook_buf(
+fn upload_codebook_buf_staged(
     ctx: &CudaContext,
+    stager: &mut PinnedUploadStager,
     stream: &CudaStream,
     m: &GgufModel,
     spec: &MuseTensorSpec,
@@ -1317,9 +1782,8 @@ fn upload_codebook_buf(
     vram_cap: usize,
 ) -> Result<(CudaBuffer, i32), String> {
     if let Some(code) = dflash2_codebook_dtype(spec.ggml_type) {
-        let raw = read_tensor_bytes(m, spec)?;
-        let buf = alloc_tracked(ctx, raw.len(), vram_used, vram_cap)?;
-        buf.upload_async(&raw, stream)?;
+        let buf = alloc_tracked(ctx, spec.nbytes, vram_used, vram_cap)?;
+        stager.upload_gguf_tensor_raw(&buf, m, spec, stream)?;
         return Ok((buf, code));
     }
     let nelems = spec
@@ -1327,32 +1791,13 @@ fn upload_codebook_buf(
         .checked_mul(spec.cols)
         .ok_or_else(|| format!("codebook {} nelems overflow", spec.name))?;
     let f32s = read_tensor_f32_vec(m, spec, nelems)?;
-    let buf = upload_f32_vec(ctx, stream, &f32s, vram_used, vram_cap)?;
+    let bytes = f32s
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| format!("codebook {} f32 bytes overflow", spec.name))?;
+    let buf = alloc_tracked(ctx, bytes, vram_used, vram_cap)?;
+    stager.upload_f32_slice(&buf, &f32s, stream)?;
     Ok((buf, MUSE_DFLASH2_CB_F32))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn upload_gguf_matrix_q4_0_soa(
-    ctx: &CudaContext,
-    ptx: &MusePtx,
-    stream: &CudaStream,
-    m: &GgufModel,
-    spec: &MuseTensorSpec,
-    vram_used: &mut usize,
-    vram_cap: usize,
-) -> Result<MuseGpuMatrix, String> {
-    let raw = read_tensor_bytes(m, spec)?;
-    MuseGpuMatrix::upload_raw_q4_0_soa_inplace(
-        ctx,
-        ptx,
-        stream,
-        spec.ggml_type,
-        spec.rows,
-        spec.cols,
-        &raw,
-        vram_used,
-        vram_cap,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1373,48 +1818,154 @@ pub fn load_dflash2_gpu_weights_from_gguf(
         .checked_mul(cfg.conv_kernel_size)
         .and_then(|v| v.checked_mul(2))
         .ok_or_else(|| "dflash2 conv_base_len overflow".to_string())?;
+    let mut stager = PinnedUploadStager::new(ctx)?;
 
-    let enc_output_norm =
-        upload_gguf_f32(ctx, stream, m, &tmap.enc_output_norm, d, vram_used, vram_cap)?;
-    let output_norm =
-        upload_gguf_f32(ctx, stream, m, &tmap.output_norm, d, vram_used, vram_cap)?;
-    let fc = upload_gguf_matrix_q4_0_soa(ctx, ptx, stream, m, &tmap.fc, vram_used, vram_cap)?;
-    let selector_hidden = upload_gguf_matrix_q4_0_soa(
+    let enc_output_norm = upload_gguf_f32_staged(
+        ctx,
+        &mut stager,
+        stream,
+        m,
+        &tmap.enc_output_norm,
+        d,
+        vram_used,
+        vram_cap,
+    )?;
+    let output_norm = upload_gguf_f32_staged(
+        ctx,
+        &mut stager,
+        stream,
+        m,
+        &tmap.output_norm,
+        d,
+        vram_used,
+        vram_cap,
+    )?;
+    let fc = MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
         ctx,
         ptx,
+        &mut stager,
+        stream,
+        m,
+        &tmap.fc,
+        vram_used,
+        vram_cap,
+    )?;
+    let selector_hidden = MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
+        ctx,
+        ptx,
+        &mut stager,
         stream,
         m,
         &tmap.selector_hidden,
         vram_used,
         vram_cap,
     )?;
-    let (selector_predecessor, pred_cb_dtype) =
-        upload_codebook_buf(ctx, stream, m, &tmap.selector_predecessor, vram_used, vram_cap)?;
-    let (selector_successor, succ_cb_dtype) =
-        upload_codebook_buf(ctx, stream, m, &tmap.selector_successor, vram_used, vram_cap)?;
+    let (selector_predecessor, pred_cb_dtype) = upload_codebook_buf_staged(
+        ctx,
+        &mut stager,
+        stream,
+        m,
+        &tmap.selector_predecessor,
+        vram_used,
+        vram_cap,
+    )?;
+    let (selector_successor, succ_cb_dtype) = upload_codebook_buf_staged(
+        ctx,
+        &mut stager,
+        stream,
+        m,
+        &tmap.selector_successor,
+        vram_used,
+        vram_cap,
+    )?;
 
     let mut layers = Vec::with_capacity(cfg.n_layers);
     for lt in &tmap.layers {
         layers.push(DFlash2GpuLayer {
             layer_idx: lt.layer_idx,
-            attn_norm: upload_gguf_f32(ctx, stream, m, &lt.attn_norm, d, vram_used, vram_cap)?,
-            ffn_norm: upload_gguf_f32(ctx, stream, m, &lt.ffn_norm, d, vram_used, vram_cap)?,
-            attn_q_norm: upload_gguf_f32(ctx, stream, m, &lt.attn_q_norm, hd, vram_used, vram_cap)?,
-            attn_k_norm: upload_gguf_f32(ctx, stream, m, &lt.attn_k_norm, hd, vram_used, vram_cap)?,
-            attn_q: upload_gguf_matrix_q4_0_soa(ctx, ptx, stream, m, &lt.attn_q, vram_used, vram_cap)?,
-            attn_k: upload_gguf_matrix_q4_0_soa(ctx, ptx, stream, m, &lt.attn_k, vram_used, vram_cap)?,
-            attn_v: upload_gguf_matrix_q4_0_soa(ctx, ptx, stream, m, &lt.attn_v, vram_used, vram_cap)?,
-            attn_output: upload_gguf_matrix_q4_0_soa(
+            attn_norm: upload_gguf_f32_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_norm,
+                d,
+                vram_used,
+                vram_cap,
+            )?,
+            ffn_norm: upload_gguf_f32_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.ffn_norm,
+                d,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_q_norm: upload_gguf_f32_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_q_norm,
+                hd,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_k_norm: upload_gguf_f32_staged(
+                ctx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_k_norm,
+                hd,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_q: MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
                 ctx,
                 ptx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_q,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_k: MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
+                ctx,
+                ptx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_k,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_v: MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
+                ctx,
+                ptx,
+                &mut stager,
+                stream,
+                m,
+                &lt.attn_v,
+                vram_used,
+                vram_cap,
+            )?,
+            attn_output: MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
+                ctx,
+                ptx,
+                &mut stager,
                 stream,
                 m,
                 &lt.attn_output,
                 vram_used,
                 vram_cap,
             )?,
-            attn_conv_base: upload_gguf_f32(
+            attn_conv_base: upload_gguf_f32_staged(
                 ctx,
+                &mut stager,
                 stream,
                 m,
                 &lt.attn_conv_base,
@@ -1422,36 +1973,49 @@ pub fn load_dflash2_gpu_weights_from_gguf(
                 vram_used,
                 vram_cap,
             )?,
-            attn_conv_proj: upload_gguf_matrix_q4_0_soa(
+            attn_conv_proj: MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
                 ctx,
                 ptx,
+                &mut stager,
                 stream,
                 m,
                 &lt.attn_conv_proj,
                 vram_used,
                 vram_cap,
             )?,
-            ffn_gate: upload_gguf_matrix_q4_0_soa(
+            ffn_gate: MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
                 ctx,
                 ptx,
+                &mut stager,
                 stream,
                 m,
                 &lt.ffn_gate,
                 vram_used,
                 vram_cap,
             )?,
-            ffn_up: upload_gguf_matrix_q4_0_soa(ctx, ptx, stream, m, &lt.ffn_up, vram_used, vram_cap)?,
-            ffn_down: upload_gguf_matrix_q4_0_soa(
+            ffn_up: MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
                 ctx,
                 ptx,
+                &mut stager,
+                stream,
+                m,
+                &lt.ffn_up,
+                vram_used,
+                vram_cap,
+            )?,
+            ffn_down: MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
+                ctx,
+                ptx,
+                &mut stager,
                 stream,
                 m,
                 &lt.ffn_down,
                 vram_used,
                 vram_cap,
             )?,
-            ffn_conv_base: upload_gguf_f32(
+            ffn_conv_base: upload_gguf_f32_staged(
                 ctx,
+                &mut stager,
                 stream,
                 m,
                 &lt.ffn_conv_base,
@@ -1459,9 +2023,10 @@ pub fn load_dflash2_gpu_weights_from_gguf(
                 vram_used,
                 vram_cap,
             )?,
-            ffn_conv_proj: upload_gguf_matrix_q4_0_soa(
+            ffn_conv_proj: MuseGpuMatrix::upload_gguf_q4_0_soa_staged(
                 ctx,
                 ptx,
+                &mut stager,
                 stream,
                 m,
                 &lt.ffn_conv_proj,
@@ -1471,6 +2036,7 @@ pub fn load_dflash2_gpu_weights_from_gguf(
         });
     }
 
+    stager.drain()?;
     stream.synchronize()?;
     let weight_bytes = vram_used.saturating_sub(vram_start);
     Ok(DFlash2GpuWeights {

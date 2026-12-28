@@ -23,11 +23,15 @@ impl Qwen4Runtime {
         let ty_code = ty_to_embed_code(self.token_embd.ty)
             .ok_or_else(|| format!("unsupported token_embd quant {:?}", self.token_embd.ty))?;
 
-        let tok_emb = self.scratch.tok_emb.as_device_ptr();
+        let out_ptr = if hc == 1 {
+            dst_res_hc
+        } else {
+            self.scratch.tok_emb.as_device_ptr()
+        };
         {
             let mut tbl = self.token_embd.dptr();
             let mut ids = self.scratch.tok_ids.as_device_ptr();
-            let mut out = tok_emb;
+            let mut out = out_ptr;
             let mut mi = m as i32;
             let mut di = d as i32;
             let mut tc = ty_code;
@@ -51,9 +55,12 @@ impl Qwen4Runtime {
                 )?;
             }
         }
+        if hc == 1 {
+            return Ok(());
+        }
         let total = m * hc * d;
         let grid_x = ((total + 255) / 256) as u32;
-        let mut src = tok_emb;
+        let mut src = out_ptr;
         let mut dst = dst_res_hc;
         let mut mi = m as i32;
         let mut di = d as i32;
@@ -570,6 +577,7 @@ impl Qwen4Runtime {
                 let mut hvi = h_v as i32;
                 let mut cc = conv_ch as i32;
                 let mut eps = self.cfg.rms_eps;
+                let mut gsilu = i32::from(self.cfg.gdn_gate_silu());
                 let mut p = [
                     &mut qs as *mut u64 as *mut c_void,
                     &mut bo as *mut u64 as *mut c_void,
@@ -583,6 +591,7 @@ impl Qwen4Runtime {
                     &mut hvi as *mut i32 as *mut c_void,
                     &mut cc as *mut i32 as *mut c_void,
                     &mut eps as *mut f32 as *mut c_void,
+                    &mut gsilu as *mut i32 as *mut c_void,
                 ];
                 // SAFETY: Argument types match k_gdn_step_norm_gate_q8_m1 ABI.
                 unsafe {
@@ -753,6 +762,7 @@ impl Qwen4Runtime {
             let mut mi = m as i32;
             let mut hvi = h_v as i32;
             let mut eps = self.cfg.rms_eps;
+            let mut gsilu = i32::from(self.cfg.gdn_gate_silu());
             let mut params = [
                 &mut oi as *mut u64 as *mut c_void,
                 &mut zi as *mut u64 as *mut c_void,
@@ -762,6 +772,7 @@ impl Qwen4Runtime {
                 &mut mi as *mut i32 as *mut c_void,
                 &mut hvi as *mut i32 as *mut c_void,
                 &mut eps as *mut f32 as *mut c_void,
+                &mut gsilu as *mut i32 as *mut c_void,
             ];
             // SAFETY: Argument types match k_gdn_gated_rmsnorm_q8_1 ABI.
             unsafe {
@@ -857,39 +868,42 @@ impl Qwen4Runtime {
             )?;
         }
 
-        let mut qir = q_idx_raw;
-        let mut kir = k_idx_raw;
-        let mut iqn = qsa.idx_q_norm.as_device_ptr();
-        let mut ikn = qsa.idx_k_norm.as_device_ptr();
-        let mut ring = self.slots[slot_id].qsa_idx_raw_dptr(qsa.qsa_slot);
-        let mut pool = self.slots[slot_id].qsa_idx_pool.as_device_ptr(qsa.qsa_slot);
-        let mut qio = q_idx;
-        let mut p2 = [
-            &mut qir as *mut u64 as *mut c_void,
-            &mut kir as *mut u64 as *mut c_void,
-            &mut iqn as *mut u64 as *mut c_void,
-            &mut ikn as *mut u64 as *mut c_void,
-            &mut ring as *mut u64 as *mut c_void,
-            &mut pool as *mut u64 as *mut c_void,
-            &mut qio as *mut u64 as *mut c_void,
-            &mut dsp as *mut u64 as *mut c_void,
-            &mut mi as *mut i32 as *mut c_void,
-            &mut sp as *mut i32 as *mut c_void,
-            &mut nrot as *mut i32 as *mut c_void,
-            &mut theta as *mut f32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-            &mut neox as *mut i32 as *mut c_void,
-        ];
-        // SAFETY: Argument types match k_qsa_idx_prep_q_and_pool_k_step ABI.
-        unsafe {
-            self.k.qsa_idx_prep_q_and_pool_k_step.launch(
-                (5, m as u32, 1),
-                (128, 1, 1),
-                0,
-                stream,
-                &mut p2,
-            )
+        if let Some(idx) = &qsa.indexer {
+            let mut qir = q_idx_raw;
+            let mut kir = k_idx_raw;
+            let mut iqn = idx.idx_q_norm.as_device_ptr();
+            let mut ikn = idx.idx_k_norm.as_device_ptr();
+            let mut ring = self.slots[slot_id].qsa_idx_raw_dptr(qsa.qsa_slot);
+            let mut pool = self.slots[slot_id].qsa_idx_pool.as_device_ptr(qsa.qsa_slot);
+            let mut qio = q_idx;
+            let mut p2 = [
+                &mut qir as *mut u64 as *mut c_void,
+                &mut kir as *mut u64 as *mut c_void,
+                &mut iqn as *mut u64 as *mut c_void,
+                &mut ikn as *mut u64 as *mut c_void,
+                &mut ring as *mut u64 as *mut c_void,
+                &mut pool as *mut u64 as *mut c_void,
+                &mut qio as *mut u64 as *mut c_void,
+                &mut dsp as *mut u64 as *mut c_void,
+                &mut mi as *mut i32 as *mut c_void,
+                &mut sp as *mut i32 as *mut c_void,
+                &mut nrot as *mut i32 as *mut c_void,
+                &mut theta as *mut f32 as *mut c_void,
+                &mut eps as *mut f32 as *mut c_void,
+                &mut neox as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_qsa_idx_prep_q_and_pool_k_step ABI.
+            unsafe {
+                self.k.qsa_idx_prep_q_and_pool_k_step.launch(
+                    (5, m as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut p2,
+                )?;
+            }
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1102,7 +1116,7 @@ impl Qwen4Runtime {
             1,
             stream,
         )?;
-        if record_spec && tok_idx < SPEC_SHADOW_MAX_M {
+        if qsa.indexer.is_some() && record_spec && tok_idx < SPEC_SHADOW_MAX_M {
             if let Some(sh) = self.spec_shadow_ref(slot_id) {
                 let k_bytes = self.cfg.indexer_key_length * 4;
                 sh.qsa_replay_k_idx_raw[qsa.qsa_slot].copy_from_dev_async(
@@ -1114,53 +1128,58 @@ impl Qwen4Runtime {
             }
         }
 
-        let k_blk = (self.cfg.indexer_top_k / 4).min(512);
-        let max_cells = k_blk * 4 + 3;
-        let sc_a = self.scratch.qsa_idx_scores_a.as_device_ptr();
-        let cells_p = self.scratch.qsa_cell_ids.as_device_ptr();
-        let k_pool = self.slots[slot_id].qsa_idx_pool.as_device_ptr(qsa.qsa_slot);
-        {
-            let mut qp = q_idx;
-            let mut kp = k_pool;
-            let mut so = sc_a;
-            let mut dsp = d_step_ptr;
-            let mut p = [
-                &mut qp as *mut u64 as *mut c_void,
-                &mut kp as *mut u64 as *mut c_void,
-                &mut so as *mut u64 as *mut c_void,
-                &mut dsp as *mut u64 as *mut c_void,
-            ];
-            // SAFETY: Argument types match k_qsa_idx_score_blocks_step ABI.
-            unsafe {
-                self.k
-                    .qsa_idx_score_blocks_step
-                    .launch((128, 1, 1), (256, 1, 1), 0, stream, &mut p)?;
+        let (cells_p, max_cells) = if qsa.indexer.is_some() {
+            let k_blk = (self.cfg.indexer_top_k / 4).min(512);
+            let max_c = k_blk * 4 + 3;
+            let sc_a = self.scratch.qsa_idx_scores_a.as_device_ptr();
+            let cp = self.scratch.qsa_cell_ids.as_device_ptr();
+            let k_pool = self.slots[slot_id].qsa_idx_pool.as_device_ptr(qsa.qsa_slot);
+            {
+                let mut qp = q_idx;
+                let mut kp = k_pool;
+                let mut so = sc_a;
+                let mut dsp = d_step_ptr;
+                let mut p = [
+                    &mut qp as *mut u64 as *mut c_void,
+                    &mut kp as *mut u64 as *mut c_void,
+                    &mut so as *mut u64 as *mut c_void,
+                    &mut dsp as *mut u64 as *mut c_void,
+                ];
+                // SAFETY: Argument types match k_qsa_idx_score_blocks_step ABI.
+                unsafe {
+                    self.k
+                        .qsa_idx_score_blocks_step
+                        .launch((128, 1, 1), (256, 1, 1), 0, stream, &mut p)?;
+                }
             }
-        }
-        {
-            let mut sc = sc_a;
-            let mut oc = cells_p;
-            let mut dsp = d_step_ptr;
-            let mut kb = k_blk as i32;
-            let mut qfb = 0i32;
-            let mut p = [
-                &mut sc as *mut u64 as *mut c_void,
-                &mut oc as *mut u64 as *mut c_void,
-                &mut dsp as *mut u64 as *mut c_void,
-                &mut kb as *mut i32 as *mut c_void,
-                &mut qfb as *mut i32 as *mut c_void,
-            ];
-            // SAFETY: Argument types match k_qsa_idx_topk_sample_step ABI.
-            unsafe {
-                self.k.qsa_idx_topk_sample_step.launch(
-                    (1, 1, 1),
-                    (256, 1, 1),
-                    QSA_TOPK_SAMPLE_STEP_SMEM_BYTES,
-                    stream,
-                    &mut p,
-                )?;
+            {
+                let mut sc = sc_a;
+                let mut oc = cp;
+                let mut dsp = d_step_ptr;
+                let mut kb = k_blk as i32;
+                let mut qfb = 0i32;
+                let mut p = [
+                    &mut sc as *mut u64 as *mut c_void,
+                    &mut oc as *mut u64 as *mut c_void,
+                    &mut dsp as *mut u64 as *mut c_void,
+                    &mut kb as *mut i32 as *mut c_void,
+                    &mut qfb as *mut i32 as *mut c_void,
+                ];
+                // SAFETY: Argument types match k_qsa_idx_topk_sample_step ABI.
+                unsafe {
+                    self.k.qsa_idx_topk_sample_step.launch(
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        QSA_TOPK_SAMPLE_STEP_SMEM_BYTES,
+                        stream,
+                        &mut p,
+                    )?;
+                }
             }
-        }
+            (cp, max_c)
+        } else {
+            (0u64, 0usize)
+        };
 
         self.launch_qsa_clock_resolve_and_copy(
             qsa.qsa_slot,
@@ -1264,7 +1283,7 @@ impl Qwen4Runtime {
         let k_pool = self.slots[slot_id].qsa_idx_pool.as_device_ptr(qsa.qsa_slot);
         let n_kv = q_pos + 1;
 
-        let (cell_ids_ptr, n_cells) = if n_kv <= QSA_TOPK_MAX_CELLS {
+        let (cell_ids_ptr, n_cells) = if qsa.indexer.is_none() || n_kv <= QSA_TOPK_MAX_CELLS {
             self.launch_qsa_clock_resolve_and_copy(
                 qsa.qsa_slot,
                 slot_id,
@@ -1443,8 +1462,11 @@ impl Qwen4Runtime {
         self.launch_gemv(&qsa.attn_q, x_f32, x_q8, q_full, m, stream)?;
         self.launch_gemv(&qsa.attn_k, x_f32, x_q8, k_in, m, stream)?;
         self.launch_gemv(&qsa.attn_v, x_f32, x_q8, v_in, m, stream)?;
-        self.launch_gemv(&qsa.idx_q_proj, x_f32, x_q8, q_idx_raw, m, stream)?;
-        self.launch_gemv(&qsa.idx_k_proj, x_f32, x_q8, k_idx_raw, m, stream)
+        if let Some(idx) = &qsa.indexer {
+            self.launch_gemv(&idx.idx_q_proj, x_f32, x_q8, q_idx_raw, m, stream)?;
+            self.launch_gemv(&idx.idx_k_proj, x_f32, x_q8, k_idx_raw, m, stream)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn run_qsa_pos_attn(
@@ -1490,14 +1512,16 @@ impl Qwen4Runtime {
 
         if same_slot_seq && m > 1 && m <= SPEC_SHADOW_MAX_M {
             let sid = slot_ids[0];
-            if let Some(sh) = self.spec_shadow_ref(sid) {
-                let k_bytes = self.cfg.indexer_key_length * 4;
-                sh.qsa_replay_k_idx_raw[qsa.qsa_slot].copy_from_dev_async(
-                    0,
-                    k_idx_raw,
-                    m * k_bytes,
-                    stream,
-                )?;
+            if qsa.indexer.is_some() {
+                if let Some(sh) = self.spec_shadow_ref(sid) {
+                    let k_bytes = self.cfg.indexer_key_length * 4;
+                    sh.qsa_replay_k_idx_raw[qsa.qsa_slot].copy_from_dev_async(
+                        0,
+                        k_idx_raw,
+                        m * k_bytes,
+                        stream,
+                    )?;
+                }
             }
             launch_prep_for(0, m, sid, positions[0])?;
         } else if same_slot_seq {

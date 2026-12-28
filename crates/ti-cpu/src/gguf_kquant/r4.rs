@@ -8,13 +8,14 @@ use super::arena::{ZoneAKQuantArena, ZoneASlot};
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use super::avx512_r4;
 use super::formats::{
-    f16_to_f32, fmadd_scaled_f32_inplace, get_scale_min_k4, quantize_row_q8_0_act,
-    quantize_row_q8_k, swiglu_limit_inplace, swiglu_unclamped_inplace, unpack_q3_k_scales,
-    BlockQ8K, BlockQ8_0Act, BLOCK_IQ4_XS_BYTES, BLOCK_Q2_K_BYTES, BLOCK_Q3_K_BYTES,
-    BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES, BLOCK_Q8_0_BYTES, KVALUES_IQ4NL, QK_K,
-    QK_Q8_0, R4_GROUP,
+    e8m0_to_fp32_half, f16_to_f32, fmadd_scaled_f32_inplace, get_scale_min_k4,
+    quantize_row_q8_0_act, quantize_row_q8_k, swiglu_limit_inplace, swiglu_unclamped_inplace,
+    unpack_q3_k_scales, BlockQ8K, BlockQ8_0Act, BLOCK_IQ4_XS_BYTES, BLOCK_MXFP4_BYTES,
+    BLOCK_Q2_K_BYTES, BLOCK_Q3_K_BYTES, BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES,
+    BLOCK_Q8_0_BYTES, KVALUES_IQ4NL, KVALUES_MXFP4_X2, QK_K, QK_MXFP4, QK_Q8_0, R4_GROUP,
 };
 
+pub const R4_REGISTER_M_TILE: usize = 4;
 pub const BLOCK_Q2_K_R4_BYTES: usize = BLOCK_Q2_K_BYTES * R4_GROUP;
 pub const BLOCK_Q3_K_R4_BYTES: usize = BLOCK_Q3_K_BYTES * R4_GROUP;
 pub const BLOCK_Q4_K_R4_BYTES: usize = BLOCK_Q4_K_BYTES * R4_GROUP;
@@ -22,6 +23,7 @@ pub const BLOCK_Q5_K_R4_BYTES: usize = BLOCK_Q5_K_BYTES * R4_GROUP;
 pub const BLOCK_Q6_K_R4_BYTES: usize = BLOCK_Q6_K_BYTES * R4_GROUP;
 pub const BLOCK_IQ4_XS_R4_BYTES: usize = BLOCK_IQ4_XS_BYTES * R4_GROUP;
 pub const BLOCK_Q8_0_R4_BYTES: usize = BLOCK_Q8_0_BYTES * R4_GROUP;
+pub const BLOCK_MXFP4_R4_BYTES: usize = BLOCK_MXFP4_BYTES * R4_GROUP;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -85,6 +87,13 @@ pub struct BlockQ8_0R4 {
     pub qs: [[i8; QK_Q8_0]; R4_GROUP],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlockMxfp4R4 {
+    pub e: [u8; R4_GROUP],
+    pub qs: [[u8; 16]; R4_GROUP],
+}
+
 const _: () = {
     assert!(core::mem::size_of::<BlockQ2KR4>() == BLOCK_Q2_K_R4_BYTES);
     assert!(core::mem::size_of::<BlockQ3KR4>() == BLOCK_Q3_K_R4_BYTES);
@@ -93,6 +102,7 @@ const _: () = {
     assert!(core::mem::size_of::<BlockQ6KR4>() == BLOCK_Q6_K_R4_BYTES);
     assert!(core::mem::size_of::<BlockIq4XsR4>() == BLOCK_IQ4_XS_R4_BYTES);
     assert!(core::mem::size_of::<BlockQ8_0R4>() == BLOCK_Q8_0_R4_BYTES);
+    assert!(core::mem::size_of::<BlockMxfp4R4>() == BLOCK_MXFP4_R4_BYTES);
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +114,7 @@ pub enum KQuantR4Type {
     Q6K,
     Iq4Xs,
     Q8_0,
+    Mxfp4,
 }
 
 impl KQuantR4Type {
@@ -117,6 +128,7 @@ impl KQuantR4Type {
             GgmlType::Q6_K => Some(Self::Q6K),
             GgmlType::IQ4_XS => Some(Self::Iq4Xs),
             GgmlType::Q8_0 => Some(Self::Q8_0),
+            GgmlType::MXFP4 => Some(Self::Mxfp4),
             _ => None,
         }
     }
@@ -131,7 +143,13 @@ impl KQuantR4Type {
             Self::Q6K => GgmlType::Q6_K,
             Self::Iq4Xs => GgmlType::IQ4_XS,
             Self::Q8_0 => GgmlType::Q8_0,
+            Self::Mxfp4 => GgmlType::MXFP4,
         }
+    }
+
+    #[inline]
+    pub const fn uses_q8_0_act(self) -> bool {
+        matches!(self, Self::Q8_0 | Self::Mxfp4)
     }
 
     #[inline]
@@ -139,6 +157,7 @@ impl KQuantR4Type {
         match self {
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Iq4Xs => QK_K,
             Self::Q8_0 => QK_Q8_0,
+            Self::Mxfp4 => QK_MXFP4,
         }
     }
 
@@ -152,6 +171,7 @@ impl KQuantR4Type {
             Self::Q6K => BLOCK_Q6_K_BYTES,
             Self::Iq4Xs => BLOCK_IQ4_XS_BYTES,
             Self::Q8_0 => BLOCK_Q8_0_BYTES,
+            Self::Mxfp4 => BLOCK_MXFP4_BYTES,
         }
     }
 
@@ -165,6 +185,7 @@ impl KQuantR4Type {
             Self::Q6K => BLOCK_Q6_K_R4_BYTES,
             Self::Iq4Xs => BLOCK_IQ4_XS_R4_BYTES,
             Self::Q8_0 => BLOCK_Q8_0_R4_BYTES,
+            Self::Mxfp4 => BLOCK_MXFP4_R4_BYTES,
         }
     }
 }
@@ -257,6 +278,10 @@ fn repack_kquant_to_r4_range(
                     KQuantR4Type::Q8_0 => {
                         out[r * 2..r * 2 + 2].copy_from_slice(&sb[0..2]);
                         out[8 + r * 32..8 + (r + 1) * 32].copy_from_slice(&sb[2..34]);
+                    }
+                    KQuantR4Type::Mxfp4 => {
+                        out[r] = sb[0];
+                        out[4 + r * 16..4 + (r + 1) * 16].copy_from_slice(&sb[1..17]);
                     }
                 }
             }
@@ -682,7 +707,7 @@ unsafe fn matmul_kquant_r4_rows_scalar(
                             }
                             acc[r] += d * yb.d * (sumi as f32);
                         }
-                        KQuantR4Type::Q8_0 => {}
+                        KQuantR4Type::Q8_0 | KQuantR4Type::Mxfp4 => {}
                     }
                 }
             }
@@ -730,6 +755,57 @@ unsafe fn matmul_q8_0_r4_rows_scalar(
                     let mut dot = 0i32;
                     for j in 0..QK_Q8_0 {
                         dot += ((qs[j] as i8) as i32) * (yb.qs[j] as i32);
+                    }
+                    acc[r] += d * yb.d * (dot as f32);
+                }
+            }
+            for r in 0..valid_r {
+                // SAFETY: Caller guarantees t * out_stride + r_base + r lies in disjoint writable out_ptr slice.
+                unsafe {
+                    *out_ptr.add(t * out_stride + r_base + r) = acc[r];
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+// SAFETY: Caller verified bounds for r4_bytes, x_q80, tok_indices, and disjoint writable out_ptr range.
+unsafe fn matmul_mxfp4_r4_rows_scalar(
+    r4_bytes: &[u8],
+    rows: usize,
+    nb: usize,
+    rg_start: usize,
+    rg_end: usize,
+    x_q80: &[BlockQ8_0Act],
+    tok_indices: Option<&[usize]>,
+    m: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    for t in 0..m {
+        let tok = match tok_indices {
+            Some(ti) => ti[t],
+            None => t,
+        };
+        let xt = &x_q80[tok * nb..(tok + 1) * nb];
+        for rg in rg_start..rg_end {
+            let r_base = rg * R4_GROUP;
+            let valid_r = rows.saturating_sub(r_base).min(R4_GROUP);
+            let mut acc = [0.0f32; R4_GROUP];
+            for bi in 0..nb {
+                let yb = &xt[bi];
+                let off = (rg * nb + bi) * BLOCK_MXFP4_R4_BYTES;
+                let blk = &r4_bytes[off..off + BLOCK_MXFP4_R4_BYTES];
+                for r in 0..valid_r {
+                    let d = e8m0_to_fp32_half(blk[r]);
+                    let qs = &blk[4 + r * 16..4 + (r + 1) * 16];
+                    let mut dot = 0i32;
+                    for j in 0..16 {
+                        let b = qs[j];
+                        dot += (KVALUES_MXFP4_X2[(b & 0x0f) as usize] as i32) * (yb.qs[j] as i32);
+                        dot +=
+                            (KVALUES_MXFP4_X2[(b >> 4) as usize] as i32) * (yb.qs[16 + j] as i32);
                     }
                     acc[r] += d * yb.d * (dot as f32);
                 }
@@ -803,7 +879,7 @@ unsafe fn matmul_kquant_r4_rows_dispatch(
                             r4_bytes, rows, nb, rg_start, rg_end, xt, out_ptr,
                         );
                     }
-                    KQuantR4Type::Q8_0 => {}
+                    KQuantR4Type::Q8_0 | KQuantR4Type::Mxfp4 => {}
                 }
             }
             return;
@@ -812,7 +888,7 @@ unsafe fn matmul_kquant_r4_rows_dispatch(
         unsafe {
             match kt {
                 KQuantR4Type::Q2K => {
-                    avx512_r4::matmul_q2_k_r4_rows_mt(
+                    avx512_r4::matmul_q2_k_r4_rows_m4(
                         r4_bytes,
                         rows,
                         nb,
@@ -826,7 +902,7 @@ unsafe fn matmul_kquant_r4_rows_dispatch(
                     );
                 }
                 KQuantR4Type::Q3K => {
-                    avx512_r4::matmul_q3_k_r4_rows_mt(
+                    avx512_r4::matmul_q3_k_r4_rows_m4(
                         r4_bytes,
                         rows,
                         nb,
@@ -840,7 +916,7 @@ unsafe fn matmul_kquant_r4_rows_dispatch(
                     );
                 }
                 KQuantR4Type::Q4K => {
-                    avx512_r4::matmul_q4_k_r4_rows_mt(
+                    avx512_r4::matmul_q4_k_r4_rows_m4(
                         r4_bytes,
                         rows,
                         nb,
@@ -895,7 +971,7 @@ unsafe fn matmul_kquant_r4_rows_dispatch(
                         out_stride,
                     );
                 }
-                KQuantR4Type::Q8_0 => {}
+                KQuantR4Type::Q8_0 | KQuantR4Type::Mxfp4 => {}
             }
         }
         return;
@@ -987,6 +1063,74 @@ unsafe fn matmul_q8_0_r4_rows_dispatch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+// SAFETY: Caller validated all slice/pointer bounds for r4_bytes, x_q80, tok_indices, and out_ptr.
+unsafe fn matmul_mxfp4_r4_rows_dispatch(
+    r4_bytes: &[u8],
+    rows: usize,
+    nb: usize,
+    rg_start: usize,
+    rg_end: usize,
+    x_q80: &[BlockQ8_0Act],
+    tok_indices: Option<&[usize]>,
+    m: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    if m == 0 || rg_start >= rg_end {
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if has_cascadelake_kquant_vnni() {
+        if m == 1 {
+            let tok0 = match tok_indices {
+                Some(ti) => ti[0],
+                None => 0,
+            };
+            let xt = &x_q80[tok0 * nb..(tok0 + 1) * nb];
+            // SAFETY: AVX-512BW+VNNI+F16C verified above and all caller bounds validated.
+            unsafe {
+                avx512_r4::matmul_mxfp4_r4_rows_m1(
+                    r4_bytes, rows, nb, rg_start, rg_end, xt, out_ptr,
+                );
+            }
+            return;
+        }
+        // SAFETY: AVX-512BW+VNNI+F16C verified above and all caller bounds validated.
+        unsafe {
+            avx512_r4::matmul_mxfp4_r4_rows_m4(
+                r4_bytes,
+                rows,
+                nb,
+                rg_start,
+                rg_end,
+                x_q80,
+                tok_indices,
+                m,
+                out_ptr,
+                out_stride,
+            );
+        }
+        return;
+    }
+
+    // SAFETY: Caller validated all bounds.
+    unsafe {
+        matmul_mxfp4_r4_rows_scalar(
+            r4_bytes,
+            rows,
+            nb,
+            rg_start,
+            rg_end,
+            x_q80,
+            tok_indices,
+            m,
+            out_ptr,
+            out_stride,
+        );
+    }
+}
+
 pub fn matmul_kquant_r4_q8_k_scalar(
     ty: GgmlType,
     r4_bytes: &[u8],
@@ -998,8 +1142,10 @@ pub fn matmul_kquant_r4_q8_k_scalar(
 ) -> Result<(), String> {
     let kt = KQuantR4Type::from_ggml(ty)
         .ok_or_else(|| format!("matmul_kquant_r4_q8_k_scalar: unsupported type {ty:?}"))?;
-    if matches!(kt, KQuantR4Type::Q8_0) {
-        return Err("matmul_kquant_r4_q8_k_scalar: use matmul_q8_0_r4_act for Q8_0".to_string());
+    if kt.uses_q8_0_act() {
+        return Err(format!(
+            "matmul_kquant_r4_q8_k_scalar: use matmul_q8_0_r4_act/matmul_mxfp4_r4_act for {ty:?}"
+        ));
     }
     let expected_r4 = r4_matrix_bytes(ty, rows, cols)?;
     if r4_bytes.len() != expected_r4 {
@@ -1056,8 +1202,10 @@ pub fn matmul_kquant_r4_q8_k(
 ) -> Result<(), String> {
     let kt = KQuantR4Type::from_ggml(ty)
         .ok_or_else(|| format!("matmul_kquant_r4_q8_k: unsupported type {ty:?}"))?;
-    if matches!(kt, KQuantR4Type::Q8_0) {
-        return Err("matmul_kquant_r4_q8_k: use matmul_q8_0_r4_act for Q8_0".to_string());
+    if kt.uses_q8_0_act() {
+        return Err(format!(
+            "matmul_kquant_r4_q8_k: use matmul_q8_0_r4_act/matmul_mxfp4_r4_act for {ty:?}"
+        ));
     }
     let expected_r4 = r4_matrix_bytes(ty, rows, cols)?;
     if r4_bytes.len() != expected_r4 {
@@ -1087,6 +1235,113 @@ pub fn matmul_kquant_r4_q8_k(
     // SAFETY: All slice lengths validated above for full 0..r4_n_groups(rows) range.
     unsafe {
         matmul_kquant_r4_rows_dispatch(
+            kt,
+            r4_bytes,
+            rows,
+            nb,
+            0,
+            r4_n_groups(rows),
+            x_q8k,
+            None,
+            m,
+            out.as_mut_ptr(),
+            rows,
+        );
+    }
+    Ok(())
+}
+
+pub fn matmul_kquant_r4_q8_k_m4(
+    ty: GgmlType,
+    r4_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    x_q8k: &[BlockQ8K],
+    m: usize,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let kt = KQuantR4Type::from_ggml(ty)
+        .ok_or_else(|| format!("matmul_kquant_r4_q8_k_m4: unsupported type {ty:?}"))?;
+    if !matches!(kt, KQuantR4Type::Q2K | KQuantR4Type::Q3K | KQuantR4Type::Q4K) {
+        return Err(format!(
+            "matmul_kquant_r4_q8_k_m4: expected Q2_K/Q3_K/Q4_K, got {ty:?}"
+        ));
+    }
+    let expected_r4 = r4_matrix_bytes(ty, rows, cols)?;
+    if r4_bytes.len() != expected_r4 {
+        return Err(format!(
+            "matmul_kquant_r4_q8_k_m4({ty:?}): r4 len {} != expected {expected_r4}",
+            r4_bytes.len()
+        ));
+    }
+    let nb = cols / QK_K;
+    if x_q8k.len() != m * nb {
+        return Err(format!(
+            "matmul_kquant_r4_q8_k_m4: x_q8k len {} != m*nb {}",
+            x_q8k.len(),
+            m * nb
+        ));
+    }
+    if out.len() != m * rows {
+        return Err(format!(
+            "matmul_kquant_r4_q8_k_m4: out len {} != m*rows {}",
+            out.len(),
+            m * rows
+        ));
+    }
+    if m == 0 {
+        return Ok(());
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if has_cascadelake_kquant_vnni() {
+        let n_groups = r4_n_groups(rows);
+        // SAFETY: AVX-512BW+VNNI+F16C verified above and all slice bounds validated.
+        unsafe {
+            match kt {
+                KQuantR4Type::Q2K => avx512_r4::matmul_q2_k_r4_rows_m4(
+                    r4_bytes,
+                    rows,
+                    nb,
+                    0,
+                    n_groups,
+                    x_q8k,
+                    None,
+                    m,
+                    out.as_mut_ptr(),
+                    rows,
+                ),
+                KQuantR4Type::Q3K => avx512_r4::matmul_q3_k_r4_rows_m4(
+                    r4_bytes,
+                    rows,
+                    nb,
+                    0,
+                    n_groups,
+                    x_q8k,
+                    None,
+                    m,
+                    out.as_mut_ptr(),
+                    rows,
+                ),
+                KQuantR4Type::Q4K => avx512_r4::matmul_q4_k_r4_rows_m4(
+                    r4_bytes,
+                    rows,
+                    nb,
+                    0,
+                    n_groups,
+                    x_q8k,
+                    None,
+                    m,
+                    out.as_mut_ptr(),
+                    rows,
+                ),
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+    // SAFETY: All slice lengths validated above for full 0..r4_n_groups(rows) range.
+    unsafe {
+        matmul_kquant_r4_rows_scalar(
             kt,
             r4_bytes,
             rows,
@@ -1205,6 +1460,108 @@ pub fn matmul_q8_0_r4_act(
     Ok(())
 }
 
+pub fn matmul_mxfp4_r4_act_scalar(
+    r4_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    x_q80: &[BlockQ8_0Act],
+    m: usize,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let expected_r4 = r4_matrix_bytes(GgmlType::MXFP4, rows, cols)?;
+    if r4_bytes.len() != expected_r4 {
+        return Err(format!(
+            "matmul_mxfp4_r4_act_scalar: r4 len {} != expected {expected_r4}",
+            r4_bytes.len()
+        ));
+    }
+    let nb = cols / QK_MXFP4;
+    if x_q80.len() != m * nb {
+        return Err(format!(
+            "matmul_mxfp4_r4_act_scalar: x_q80 len {} != m*nb {}",
+            x_q80.len(),
+            m * nb
+        ));
+    }
+    if out.len() != m * rows {
+        return Err(format!(
+            "matmul_mxfp4_r4_act_scalar: out len {} != m*rows {}",
+            out.len(),
+            m * rows
+        ));
+    }
+    if m == 0 {
+        return Ok(());
+    }
+    // SAFETY: All slice lengths validated above for full 0..r4_n_groups(rows) range.
+    unsafe {
+        matmul_mxfp4_r4_rows_scalar(
+            r4_bytes,
+            rows,
+            nb,
+            0,
+            r4_n_groups(rows),
+            x_q80,
+            None,
+            m,
+            out.as_mut_ptr(),
+            rows,
+        );
+    }
+    Ok(())
+}
+
+pub fn matmul_mxfp4_r4_act(
+    r4_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    x_q80: &[BlockQ8_0Act],
+    m: usize,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let expected_r4 = r4_matrix_bytes(GgmlType::MXFP4, rows, cols)?;
+    if r4_bytes.len() != expected_r4 {
+        return Err(format!(
+            "matmul_mxfp4_r4_act: r4 len {} != expected {expected_r4}",
+            r4_bytes.len()
+        ));
+    }
+    let nb = cols / QK_MXFP4;
+    if x_q80.len() != m * nb {
+        return Err(format!(
+            "matmul_mxfp4_r4_act: x_q80 len {} != m*nb {}",
+            x_q80.len(),
+            m * nb
+        ));
+    }
+    if out.len() != m * rows {
+        return Err(format!(
+            "matmul_mxfp4_r4_act: out len {} != m*rows {}",
+            out.len(),
+            m * rows
+        ));
+    }
+    if m == 0 {
+        return Ok(());
+    }
+    // SAFETY: All slice lengths validated above for full 0..r4_n_groups(rows) range.
+    unsafe {
+        matmul_mxfp4_r4_rows_dispatch(
+            r4_bytes,
+            rows,
+            nb,
+            0,
+            r4_n_groups(rows),
+            x_q80,
+            None,
+            m,
+            out.as_mut_ptr(),
+            rows,
+        );
+    }
+    Ok(())
+}
+
 pub fn matmul_kquant_r4_f32(
     ty: GgmlType,
     r4_bytes: &[u8],
@@ -1227,7 +1584,7 @@ pub fn matmul_kquant_r4_f32(
         }
         return Ok(());
     }
-    if ty == GgmlType::Q8_0 {
+    if ty == GgmlType::Q8_0 || ty == GgmlType::MXFP4 {
         let nb = cols / QK_Q8_0;
         let mut qx = vec![BlockQ8_0Act::default(); m * nb];
         for tok in 0..m {
@@ -1236,7 +1593,11 @@ pub fn matmul_kquant_r4_f32(
                 &mut qx[tok * nb..(tok + 1) * nb],
             );
         }
-        matmul_q8_0_r4_act(r4_bytes, rows, cols, &qx, m, out)
+        if ty == GgmlType::MXFP4 {
+            matmul_mxfp4_r4_act(r4_bytes, rows, cols, &qx, m, out)
+        } else {
+            matmul_q8_0_r4_act(r4_bytes, rows, cols, &qx, m, out)
+        }
     } else {
         let nb = cols / QK_K;
         let mut qx = vec![BlockQ8K::default(); m * nb];
@@ -1507,13 +1868,16 @@ fn eval_kquant_moe_batch_r4_impl(
                         view.down_r4.len()
                     ));
                 }
-                if view.gate_ty != GgmlType::Q8_0 || view.up_ty != GgmlType::Q8_0 {
+                let gate_is_8 = matches!(view.gate_ty, GgmlType::Q8_0 | GgmlType::MXFP4);
+                let up_is_8 = matches!(view.up_ty, GgmlType::Q8_0 | GgmlType::MXFP4);
+                let down_is_8 = matches!(view.down_ty, GgmlType::Q8_0 | GgmlType::MXFP4);
+                if !gate_is_8 || !up_is_8 {
                     any_k_in = true;
                 }
-                if view.gate_ty == GgmlType::Q8_0 || view.up_ty == GgmlType::Q8_0 {
+                if gate_is_8 || up_is_8 {
                     any_8_in = true;
                 }
-                if view.down_ty != GgmlType::Q8_0 {
+                if !down_is_8 {
                     any_k_down = true;
                 } else {
                     any_8_down = true;
@@ -1603,7 +1967,7 @@ fn eval_kquant_moe_batch_r4_impl(
         let off = scratch.active_offsets[ai];
         let end = scratch.active_offsets[ai + 1];
         let is_q80 = match experts[eid] {
-            Some(v) if v.down_ty == GgmlType::Q8_0 => 1u8,
+            Some(v) if matches!(v.down_ty, GgmlType::Q8_0 | GgmlType::MXFP4) => 1u8,
             _ => 0u8,
         };
         scratch.pair_down_is_q80[off..end].fill(is_q80);
@@ -1824,6 +2188,22 @@ fn eval_kquant_moe_batch_r4_impl(
                         ctx.ff_exp,
                     );
                 }
+            } else if view.gate_ty == GgmlType::MXFP4 {
+                // SAFETY: Validated expert buffer lengths and disjoint per-chunk row range rg0..rg1.
+                unsafe {
+                    matmul_mxfp4_r4_rows_dispatch(
+                        view.gate_r4,
+                        ctx.ff_exp,
+                        ctx.nb_lat_8,
+                        rg0,
+                        rg1,
+                        z_in_q80,
+                        Some(tids),
+                        tm,
+                        g_base,
+                        ctx.ff_exp,
+                    );
+                }
             } else if let Some(kt) = KQuantR4Type::from_ggml(view.gate_ty) {
                 // SAFETY: Validated expert buffer lengths and disjoint per-chunk row range rg0..rg1.
                 unsafe {
@@ -1847,6 +2227,22 @@ fn eval_kquant_moe_batch_r4_impl(
                 // SAFETY: Validated expert buffer lengths and disjoint per-chunk row range rg0..rg1.
                 unsafe {
                     matmul_q8_0_r4_rows_dispatch(
+                        view.up_r4,
+                        ctx.ff_exp,
+                        ctx.nb_lat_8,
+                        rg0,
+                        rg1,
+                        z_in_q80,
+                        Some(tids),
+                        tm,
+                        u_base,
+                        ctx.ff_exp,
+                    );
+                }
+            } else if view.up_ty == GgmlType::MXFP4 {
+                // SAFETY: Validated expert buffer lengths and disjoint per-chunk row range rg0..rg1.
+                unsafe {
+                    matmul_mxfp4_r4_rows_dispatch(
                         view.up_r4,
                         ctx.ff_exp,
                         ctx.nb_lat_8,
@@ -1970,6 +2366,23 @@ fn eval_kquant_moe_batch_r4_impl(
                 // SAFETY: Validated expert down_r4 length and disjoint per-chunk row range rg0..rg1.
                 unsafe {
                     matmul_q8_0_r4_rows_dispatch(
+                        view.down_r4,
+                        ctx.latent,
+                        ctx.nb_ff_8,
+                        rg0,
+                        rg1,
+                        x_sub,
+                        None,
+                        tm,
+                        out_base,
+                        ctx.latent,
+                    );
+                }
+            } else if view.down_ty == GgmlType::MXFP4 {
+                let x_sub = &down_q80[off * ctx.nb_ff_8..(off + tm) * ctx.nb_ff_8];
+                // SAFETY: Validated expert down_r4 length and disjoint per-chunk row range rg0..rg1.
+                unsafe {
+                    matmul_mxfp4_r4_rows_dispatch(
                         view.down_r4,
                         ctx.latent,
                         ctx.nb_ff_8,

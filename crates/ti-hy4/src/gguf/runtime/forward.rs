@@ -1,9 +1,13 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
+use ti_cuda::ffi::CUdeviceptr;
 use ti_kv::SeqKvState;
 use ti_sched::{LogitRow, SamplingParams};
 
+use crate::gguf::config::{
+    hy4g_decode_graph_eligible, hy4g_decode_graph_key, hy4g_greedy_argmax_batch_eligible,
+};
 use crate::gguf::ptx::{
     Hy4gCompactLogitsScratchLayout, Hy4gCompactTopK64Wire, Hy4gHist1024ScratchLayout,
     Hy4gHist1024Wire,
@@ -12,7 +16,9 @@ use crate::gpu_runtime::{BatchTokenStep, MAX_LOGIT_ROWS};
 
 use super::init::align_up;
 use super::ops::needs_q8_1_linear;
-use super::{Hy4GgufRuntime, HY4G_CUBLAS_MIN_M, HY4G_MAX_BATCH};
+use super::{
+    Hy4GgufDecodeGraphSet, Hy4GgufRuntime, HY4G_CUBLAS_MIN_M, HY4G_MAX_BATCH, HY4G_SPLIT_KV_MAX,
+};
 
 impl Hy4GgufRuntime {
     fn upload_block_tables_dirty(
@@ -54,6 +60,217 @@ impl Hy4GgufRuntime {
             }
             shadow.clear();
             shadow.extend_from_slice(cur);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_layer_attn_gpu(
+        &self,
+        il: usize,
+        x_sub: CUdeviceptr,
+        pos_sub: CUdeviceptr,
+        phys_dsa_sub: CUdeviceptr,
+        phys_swa_sub: CUdeviceptr,
+        rings_sub: CUdeviceptr,
+        sl_sub: CUdeviceptr,
+        m: usize,
+        sub_max_pos: i32,
+        sub_max_seq_len: usize,
+        max_g_override: Option<usize>,
+    ) -> Result<bool, String> {
+        let layer = self.layers[il];
+        self.launch_hc_pre(
+            &layer.attn_hc,
+            x_sub,
+            2 * self.cfg.hc_mult,
+            self.d_cur.as_device_ptr(),
+            self.d_post.as_device_ptr(),
+            m,
+        )?;
+        let need_cur_q8 = (m < HY4G_CUBLAS_MIN_M || self.cublas.is_none())
+            && (needs_q8_1_linear(layer.q_a.ty)
+                || needs_q8_1_linear(layer.kv_a.ty)
+                || needs_q8_1_linear(layer.linear_gate.ty)
+                || layer.idx.is_some_and(|ix| {
+                    needs_q8_1_linear(ix.attn_k.ty) || needs_q8_1_linear(ix.proj.ty)
+                }));
+        let cur_q8_opt = if need_cur_q8 {
+            self.kernels.gguf.quantize_q8_1(
+                self.d_cur.as_device_ptr(),
+                self.d_q8_act.as_device_ptr(),
+                m,
+                self.cfg.hidden,
+                &self.stream,
+            )?;
+            Some(self.d_q8_act.as_device_ptr())
+        } else {
+            None
+        };
+
+        self.launch_linear_f32(
+            &layer.q_a,
+            self.d_cur.as_device_ptr(),
+            cur_q8_opt,
+            false,
+            self.d_q_a.as_device_ptr(),
+            m,
+            &self.stream,
+        )?;
+        let cur_f16_ready = m >= HY4G_CUBLAS_MIN_M
+            && self.cublas.is_some()
+            && layer.q_a.rows.saturating_mul(layer.q_a.cols) <= self.max_w_f16_elems;
+        self.launch_linear_f32(
+            &layer.kv_a,
+            self.d_cur.as_device_ptr(),
+            cur_q8_opt,
+            cur_f16_ready,
+            self.d_kv_a.as_device_ptr(),
+            m,
+            &self.stream,
+        )?;
+        self.launch_linear_f32(
+            &layer.linear_gate,
+            self.d_cur.as_device_ptr(),
+            cur_q8_opt,
+            cur_f16_ready,
+            self.d_gate.as_device_ptr(),
+            m,
+            &self.stream,
+        )?;
+
+        self.launch_rmsnorm(
+            self.d_q_a.as_device_ptr(),
+            layer.q_a_norm_ptr,
+            self.d_qr.as_device_ptr(),
+            self.cfg.q_lora,
+            m,
+            self.cfg.rms_eps,
+            &self.stream,
+        )?;
+
+        let use_sparse = if let Some(ref idx_dev) = layer.idx {
+            self.launch_indexer_and_select(
+                idx_dev,
+                self.d_cur.as_device_ptr(),
+                cur_q8_opt,
+                self.d_qr.as_device_ptr(),
+                pos_sub,
+                phys_dsa_sub,
+                rings_sub,
+                self.d_block_tables.as_device_ptr(),
+                m,
+                sub_max_pos,
+                layer.theta,
+                max_g_override,
+            )?
+        } else {
+            false
+        };
+
+        self.launch_linear_f32(
+            &layer.q_b,
+            self.d_qr.as_device_ptr(),
+            None,
+            false,
+            self.d_q_b.as_device_ptr(),
+            m,
+            &self.stream,
+        )?;
+        self.kernels.gguf.mla_prep_q(
+            layer.k_b.ty,
+            self.d_q_b.as_device_ptr(),
+            layer.k_b.ptr,
+            pos_sub,
+            self.d_qa.as_device_ptr(),
+            m,
+            layer.nh,
+            self.cfg.qk_nope,
+            self.cfg.kv_lora,
+            layer.theta,
+            &self.stream,
+        )?;
+
+        let phys_dev = if layer.is_swa {
+            phys_swa_sub
+        } else {
+            phys_dsa_sub
+        };
+        let bt_or_rings = if layer.is_swa {
+            rings_sub
+        } else {
+            self.d_block_tables.as_device_ptr()
+        };
+        self.launch_kv_write(
+            &layer,
+            self.d_kv_a.as_device_ptr(),
+            phys_dev,
+            pos_sub,
+            m,
+        )?;
+        self.launch_mla_paged_attn_at(
+            &layer,
+            self.d_qa.as_device_ptr(),
+            self.d_ctx.as_device_ptr(),
+            bt_or_rings,
+            sl_sub,
+            m,
+            sub_max_seq_len,
+            use_sparse,
+        )?;
+        self.kernels.gguf.mla_vup_gate(
+            layer.v_b.ty,
+            self.d_ctx.as_device_ptr(),
+            layer.v_b.ptr,
+            self.d_gate.as_device_ptr(),
+            self.d_q_b.as_device_ptr(),
+            m,
+            layer.nh,
+            self.cfg.v_head,
+            self.cfg.kv_lora,
+            &self.stream,
+        )?;
+        self.launch_linear_f32(
+            &layer.o_proj,
+            self.d_q_b.as_device_ptr(),
+            None,
+            false,
+            self.d_o_proj.as_device_ptr(),
+            m,
+            &self.stream,
+        )?;
+        self.launch_hc_post(
+            self.d_o_proj.as_device_ptr(),
+            0,
+            layer.post_attn_norm_ptr,
+            x_sub,
+            self.d_post.as_device_ptr(),
+            m,
+        )?;
+        Ok(use_sparse)
+    }
+
+    fn copy_dfly_top_g_for_sub(
+        &mut self,
+        dfly_slot: usize,
+        logit_rows: &[usize],
+        sub0: usize,
+        sub1: usize,
+    ) -> Result<(), String> {
+        let copy_bytes = self.dfly_top_g_stride * 4;
+        for (emit_i, &lr) in logit_rows.iter().enumerate() {
+            if lr >= sub0 && lr < sub1 {
+                let local_r = lr - sub0;
+                let src_ptr = self.d_idx_top_g.as_device_ptr() + (local_r * copy_bytes) as u64;
+                let dst_off = (dfly_slot * MAX_LOGIT_ROWS + emit_i) * copy_bytes;
+                self.d_dfly_top_g_step.copy_from_dev_async(
+                    dst_off,
+                    src_ptr,
+                    copy_bytes,
+                    &self.stream,
+                )?;
+                self.last_step_had_dfly_top_g = true;
+            }
         }
         Ok(())
     }
@@ -160,311 +377,475 @@ impl Hy4GgufRuntime {
         }
 
         let mut bt_rows: Vec<&[u32]> = Vec::with_capacity(sub_cap);
-        for il in 0..self.cfg.n_layers {
-            let layer = self.layers[il];
-            let dfly_slot = dfly_kv_layers[..n_dfly_kv].iter().position(|&tl| tl == il);
-
-            let mut sub0 = 0usize;
-            while sub0 < total_m {
-                let sub1 = (sub0 + sub_cap).min(total_m);
-                let m = sub1 - sub0;
-                let sub_pos = &batch.positions[sub0..sub1];
-                let sub_hist = &batch.tok_histories[sub0..sub1];
-                let sub_seqs = &batch.seq_states[sub0..sub1];
-
-                let x_sub = x_dev + (sub0 * hc_d * 4) as u64;
-                let pos_sub = self.d_pos.as_device_ptr() + (sub0 * 4) as u64;
-                let phys_dsa_sub = self.d_phys_dsa.as_device_ptr() + (sub0 * 4) as u64;
-                let phys_swa_sub = self.d_phys_swa.as_device_ptr() + (sub0 * 4) as u64;
-                let rings_sub = self.d_swa_rings.as_device_ptr() + (sub0 * 4) as u64;
-                let sl_sub = self.d_seq_lens.as_device_ptr() + (sub0 * 4) as u64;
-
-                let mut sub_min_pos = i32::MAX;
-                let mut sub_max_pos = 0i32;
-                let mut sub_max_seq_len = 1usize;
-                let mut sub_has_same_ring_dup = false;
-                let mut seen_rings_mask = 0u64;
-                for i in 0..m {
-                    let p = sub_pos[i];
-                    if p < sub_min_pos {
-                        sub_min_pos = p;
-                    }
-                    if p > sub_max_pos {
-                        sub_max_pos = p;
-                    }
-                    let sl = (p + 1).max(1) as usize;
-                    if sl > sub_max_seq_len {
-                        sub_max_seq_len = sl;
-                    }
-                    let rid = sub_seqs[i].swa_ring_id;
-                    if rid < 64 {
-                        let bit = 1u64 << rid;
-                        if (seen_rings_mask & bit) != 0 {
-                            sub_has_same_ring_dup = true;
-                        }
-                        seen_rings_mask |= bit;
-                    } else if m > 1 {
-                        sub_has_same_ring_dup = true;
-                    }
+        let mut step_min_pos = i32::MAX;
+        let mut step_max_pos = 0i32;
+        let mut step_max_seq_len = 1usize;
+        let mut step_has_same_ring_dup = false;
+        let mut step_seen_rings_mask = 0u64;
+        for i in 0..total_m {
+            let p = batch.positions[i];
+            if p < step_min_pos {
+                step_min_pos = p;
+            }
+            if p > step_max_pos {
+                step_max_pos = p;
+            }
+            let sl = (p + 1).max(1) as usize;
+            if sl > step_max_seq_len {
+                step_max_seq_len = sl;
+            }
+            let rid = batch.seq_states[i].swa_ring_id;
+            if rid < 64 {
+                let bit = 1u64 << rid;
+                if (step_seen_rings_mask & bit) != 0 {
+                    step_has_same_ring_dup = true;
                 }
+                step_seen_rings_mask |= bit;
+            } else if total_m > 1 {
+                step_has_same_ring_dup = true;
+            }
+        }
+        let step_swa_headroom = self.swa_ring_cap.saturating_sub(self.cfg.sliding_window);
+        let step_pos_span = if step_max_pos >= step_min_pos {
+            (step_max_pos - step_min_pos) as usize
+        } else {
+            0
+        };
+        let step_swa_wrap_conflict = self.kv_pool.n_swa_layers > 0
+            && step_has_same_ring_dup
+            && step_max_pos >= self.swa_ring_cap as i32
+            && step_pos_span >= step_swa_headroom;
 
-                if !layer.is_swa {
-                    bt_rows.clear();
-                    for s in sub_seqs {
-                        bt_rows.push(s.block_table.as_slice());
-                    }
-                    self.upload_block_tables_dirty(&bt_rows, max_blocks)?;
-                }
+        let use_decode_graph = hy4g_decode_graph_eligible(
+            self.use_cuda_graphs,
+            total_m,
+            total_m,
+            sub_cap,
+            step_swa_wrap_conflict,
+            self.batch_has_nonzero_proj_scale,
+            self.batch_has_nonzero_steer,
+        );
 
-                self.launch_engram_layer(il, x_sub, sub_pos, sub_hist)?;
+        if use_decode_graph {
+            let graph_key = hy4g_decode_graph_key(
+                total_m,
+                step_max_pos,
+                step_max_seq_len,
+                self.cfg.sliding_window,
+                self.gpu_indexer_enabled,
+                self.cfg.idx_topk,
+                self.cfg.idx_kpool,
+                self.idx_max_g,
+                HY4G_SPLIT_KV_MAX,
+            );
+            let max_g_override = if graph_key.use_sparse && graph_key.idx_max_g_bucket > 0 {
+                Some(graph_key.idx_max_g_bucket)
+            } else {
+                None
+            };
+            let has_graph_ready = self.decode_graphs.get(&graph_key).is_some();
+            let n_layers = self.cfg.n_layers;
+            let mut capture_set = if has_graph_ready {
+                None
+            } else {
+                Some(Hy4GgufDecodeGraphSet {
+                    attn_or_dense: Vec::with_capacity(n_layers),
+                    moe_part_a: Vec::with_capacity(n_layers),
+                    moe_part_b: Vec::with_capacity(n_layers),
+                    moe_part_c: Vec::with_capacity(n_layers),
+                })
+            };
+
+            bt_rows.clear();
+            for s in batch.seq_states {
+                bt_rows.push(s.block_table.as_slice());
+            }
+            self.upload_block_tables_dirty(&bt_rows, max_blocks)?;
+
+            let pos_dev = self.d_pos.as_device_ptr();
+            let phys_dsa_dev = self.d_phys_dsa.as_device_ptr();
+            let phys_swa_dev = self.d_phys_swa.as_device_ptr();
+            let rings_dev = self.d_swa_rings.as_device_ptr();
+            let sl_dev = self.d_seq_lens.as_device_ptr();
+
+            for il in 0..n_layers {
+                let layer = self.layers[il];
+                let dfly_slot = dfly_kv_layers[..n_dfly_kv].iter().position(|&tl| tl == il);
+                self.launch_engram_layer(il, x_dev, batch.positions, batch.tok_histories)?;
+                let layer_use_sparse = layer.idx.is_some() && graph_key.use_sparse;
 
                 let t_attn = Instant::now();
-                self.launch_hc_pre(
-                    &layer.attn_hc,
-                    x_sub,
-                    2 * self.cfg.hc_mult,
-                    self.d_cur.as_device_ptr(),
-                    self.d_post.as_device_ptr(),
-                    m,
-                )?;
-                let need_cur_q8 = (m < HY4G_CUBLAS_MIN_M || self.cublas.is_none())
-                    && (needs_q8_1_linear(layer.q_a.ty)
-                        || needs_q8_1_linear(layer.kv_a.ty)
-                        || needs_q8_1_linear(layer.linear_gate.ty)
-                        || layer.idx.is_some_and(|ix| {
-                            needs_q8_1_linear(ix.attn_k.ty) || needs_q8_1_linear(ix.proj.ty)
-                        }));
-                let cur_q8_opt = if need_cur_q8 {
-                    self.kernels.gguf.quantize_q8_1(
-                        self.d_cur.as_device_ptr(),
-                        self.d_q8_act.as_device_ptr(),
-                        m,
-                        self.cfg.hidden,
-                        &self.stream,
-                    )?;
-                    Some(self.d_q8_act.as_device_ptr())
-                } else {
-                    None
-                };
-
-                self.launch_linear_f32(
-                    &layer.q_a,
-                    self.d_cur.as_device_ptr(),
-                    cur_q8_opt,
-                    false,
-                    self.d_q_a.as_device_ptr(),
-                    m,
-                    &self.stream,
-                )?;
-                let cur_f16_ready = m >= HY4G_CUBLAS_MIN_M
-                    && self.cublas.is_some()
-                    && layer.q_a.rows.saturating_mul(layer.q_a.cols) <= self.max_w_f16_elems;
-                self.launch_linear_f32(
-                    &layer.kv_a,
-                    self.d_cur.as_device_ptr(),
-                    cur_q8_opt,
-                    cur_f16_ready,
-                    self.d_kv_a.as_device_ptr(),
-                    m,
-                    &self.stream,
-                )?;
-                self.launch_linear_f32(
-                    &layer.linear_gate,
-                    self.d_cur.as_device_ptr(),
-                    cur_q8_opt,
-                    cur_f16_ready,
-                    self.d_gate.as_device_ptr(),
-                    m,
-                    &self.stream,
-                )?;
-
-                self.launch_rmsnorm(
-                    self.d_q_a.as_device_ptr(),
-                    layer.q_a_norm_ptr,
-                    self.d_qr.as_device_ptr(),
-                    self.cfg.q_lora,
-                    m,
-                    self.cfg.rms_eps,
-                    &self.stream,
-                )?;
-
-                let use_sparse = if let Some(ref idx_dev) = layer.idx {
-                    self.launch_indexer_and_select(
-                        idx_dev,
-                        self.d_cur.as_device_ptr(),
-                        cur_q8_opt,
-                        self.d_qr.as_device_ptr(),
-                        pos_sub,
-                        phys_dsa_sub,
-                        rings_sub,
-                        self.d_block_tables.as_device_ptr(),
-                        m,
-                        sub_max_pos,
-                        layer.theta,
-                    )?
-                } else {
-                    false
-                };
-
-                if use_sparse {
-                    if let Some(d_slot) = dfly_slot {
-                        let copy_bytes = self.dfly_top_g_stride * 4;
-                        for (emit_i, &lr) in batch.logit_rows.iter().enumerate() {
-                            if lr >= sub0 && lr < sub1 {
-                                let local_r = lr - sub0;
-                                let src_ptr = self.d_idx_top_g.as_device_ptr()
-                                    + (local_r * copy_bytes) as u64;
-                                let dst_off = (d_slot * MAX_LOGIT_ROWS + emit_i) * copy_bytes;
-                                self.d_dfly_top_g_step.copy_from_dev_async(
-                                    dst_off,
-                                    src_ptr,
-                                    copy_bytes,
-                                    &self.stream,
-                                )?;
-                                self.last_step_had_dfly_top_g = true;
-                            }
+                if let Some(ml) = layer.moe_layer_idx {
+                    if has_graph_ready {
+                        self.decode_graphs
+                            .peek(&graph_key)
+                            .and_then(|gs| gs.moe_part_a[il].as_ref())
+                            .ok_or_else(|| format!("missing hy4g moe_part_a graph layer={il}"))?
+                            .launch(&self.stream)?;
+                    } else if let Some(ref mut cs) = capture_set {
+                        let g = self.stream.capture_graph(|_| {
+                            let _ = self.launch_layer_attn_gpu(
+                                il,
+                                x_dev,
+                                pos_dev,
+                                phys_dsa_dev,
+                                phys_swa_dev,
+                                rings_dev,
+                                sl_dev,
+                                total_m,
+                                step_max_pos,
+                                step_max_seq_len,
+                                max_g_override,
+                            )?;
+                            self.launch_layer_moe_part_a_gpu(il, x_dev, total_m, 0u64, 0.0f32)
+                        })?;
+                        g.launch(&self.stream)?;
+                        cs.attn_or_dense.push(None);
+                        cs.moe_part_a.push(Some(g));
+                    }
+                    if layer_use_sparse {
+                        if let Some(d_slot) = dfly_slot {
+                            self.copy_dfly_top_g_for_sub(d_slot, batch.logit_rows, 0, total_m)?;
                         }
                     }
-                }
+                    let attn_us = t_attn.elapsed().as_micros() as u64;
+                    self.last_profile.attn_router_us =
+                        self.last_profile.attn_router_us.saturating_add(attn_us);
+                    self.telemetry.kv_attn_us = self.telemetry.kv_attn_us.saturating_add(attn_us);
 
-                self.launch_linear_f32(
-                    &layer.q_b,
-                    self.d_qr.as_device_ptr(),
-                    None,
-                    false,
-                    self.d_q_b.as_device_ptr(),
-                    m,
-                    &self.stream,
-                )?;
-                self.kernels.gguf.mla_prep_q(
-                    layer.k_b.ty,
-                    self.d_q_b.as_device_ptr(),
-                    layer.k_b.ptr,
-                    pos_sub,
-                    self.d_qa.as_device_ptr(),
-                    m,
-                    layer.nh,
-                    self.cfg.qk_nope,
-                    self.cfg.kv_lora,
-                    layer.theta,
-                    &self.stream,
-                )?;
-
-                let swa_headroom = self.swa_ring_cap.saturating_sub(self.cfg.sliding_window);
-                let pos_span = if sub_max_pos >= sub_min_pos {
-                    (sub_max_pos - sub_min_pos) as usize
-                } else {
-                    0
-                };
-                let swa_wrap_conflict = layer.is_swa
-                    && sub_has_same_ring_dup
-                    && sub_max_pos >= self.swa_ring_cap as i32
-                    && pos_span >= swa_headroom;
-                if swa_wrap_conflict {
-                    let kv_row_bytes = (self.cfg.kv_lora + self.cfg.qk_rope) * 4;
-                    let qa_tok_bytes = layer.nh * kv_row_bytes;
-                    let ctx_tok_bytes = layer.nh * self.cfg.kv_lora * 4;
-                    for ti in 0..m {
-                        let sl_ti = (sub_pos[ti] + 1).max(1) as usize;
-                        self.launch_kv_write(
-                            &layer,
-                            self.d_kv_a.as_device_ptr() + (ti * kv_row_bytes) as u64,
-                            phys_swa_sub + (ti * 4) as u64,
-                            pos_sub + (ti * 4) as u64,
-                            1,
-                        )?;
-                        self.launch_mla_paged_attn_at(
-                            &layer,
-                            self.d_qa.as_device_ptr() + (ti * qa_tok_bytes) as u64,
-                            self.d_ctx.as_device_ptr() + (ti * ctx_tok_bytes) as u64,
-                            rings_sub + (ti * 4) as u64,
-                            sl_sub + (ti * 4) as u64,
-                            1,
-                            sl_ti,
-                            false,
-                        )?;
+                    self.launch_layer_moe_d2h_async(total_m)?;
+                    if has_graph_ready {
+                        self.decode_graphs
+                            .peek(&graph_key)
+                            .and_then(|gs| gs.moe_part_b[il].as_ref())
+                            .ok_or_else(|| format!("missing hy4g moe_part_b graph layer={il}"))?
+                            .launch(&self.stream)?;
+                    } else if let Some(ref mut cs) = capture_set {
+                        let g = self
+                            .stream
+                            .capture_graph(|_| self.launch_layer_moe_part_b_shared_gpu(il, total_m))?;
+                        g.launch(&self.stream)?;
+                        cs.moe_part_b.push(Some(g));
                     }
+
+                    self.finish_layer_moe_routed_host(il, ml, total_m)?;
+
+                    if has_graph_ready {
+                        self.decode_graphs
+                            .peek(&graph_key)
+                            .and_then(|gs| gs.moe_part_c[il].as_ref())
+                            .ok_or_else(|| format!("missing hy4g moe_part_c graph layer={il}"))?
+                            .launch(&self.stream)?;
+                    } else if let Some(ref mut cs) = capture_set {
+                        let g = self.stream.capture_graph(|_| {
+                            self.launch_layer_moe_part_c_gpu(il, x_dev, total_m)
+                        })?;
+                        g.launch(&self.stream)?;
+                        cs.moe_part_c.push(Some(g));
+                    }
+                    self.promote_missed_experts_if_enabled(il, ml)?;
                 } else {
-                    let phys_dev = if layer.is_swa {
-                        phys_swa_sub
-                    } else {
-                        phys_dsa_sub
-                    };
-                    let bt_or_rings = if layer.is_swa {
-                        rings_sub
-                    } else {
-                        self.d_block_tables.as_device_ptr()
-                    };
-                    self.launch_kv_write(
-                        &layer,
-                        self.d_kv_a.as_device_ptr(),
-                        phys_dev,
-                        pos_sub,
-                        m,
-                    )?;
-                    self.launch_mla_paged_attn_at(
-                        &layer,
-                        self.d_qa.as_device_ptr(),
-                        self.d_ctx.as_device_ptr(),
-                        bt_or_rings,
-                        sl_sub,
-                        m,
-                        sub_max_seq_len,
-                        use_sparse,
-                    )?;
+                    if has_graph_ready {
+                        self.decode_graphs
+                            .peek(&graph_key)
+                            .and_then(|gs| gs.attn_or_dense[il].as_ref())
+                            .ok_or_else(|| format!("missing hy4g attn_or_dense graph layer={il}"))?
+                            .launch(&self.stream)?;
+                    } else if let Some(ref mut cs) = capture_set {
+                        let g = self.stream.capture_graph(|_| {
+                            let _ = self.launch_layer_attn_gpu(
+                                il,
+                                x_dev,
+                                pos_dev,
+                                phys_dsa_dev,
+                                phys_swa_dev,
+                                rings_dev,
+                                sl_dev,
+                                total_m,
+                                step_max_pos,
+                                step_max_seq_len,
+                                max_g_override,
+                            )?;
+                            self.launch_layer_dense_ffn(il, x_dev, total_m)
+                        })?;
+                        g.launch(&self.stream)?;
+                        cs.attn_or_dense.push(Some(g));
+                        cs.moe_part_a.push(None);
+                        cs.moe_part_b.push(None);
+                        cs.moe_part_c.push(None);
+                    }
+                    if layer_use_sparse {
+                        if let Some(d_slot) = dfly_slot {
+                            self.copy_dfly_top_g_for_sub(d_slot, batch.logit_rows, 0, total_m)?;
+                        }
+                    }
+                    let attn_us = t_attn.elapsed().as_micros() as u64;
+                    self.last_profile.attn_router_us =
+                        self.last_profile.attn_router_us.saturating_add(attn_us);
+                    self.telemetry.kv_attn_us = self.telemetry.kv_attn_us.saturating_add(attn_us);
                 }
-
-                self.kernels.gguf.mla_vup_gate(
-                    layer.v_b.ty,
-                    self.d_ctx.as_device_ptr(),
-                    layer.v_b.ptr,
-                    self.d_gate.as_device_ptr(),
-                    self.d_q_b.as_device_ptr(),
-                    m,
-                    layer.nh,
-                    self.cfg.v_head,
-                    self.cfg.kv_lora,
-                    &self.stream,
-                )?;
-                self.launch_linear_f32(
-                    &layer.o_proj,
-                    self.d_q_b.as_device_ptr(),
-                    None,
-                    false,
-                    self.d_o_proj.as_device_ptr(),
-                    m,
-                    &self.stream,
-                )?;
-                self.launch_hc_post(
-                    self.d_o_proj.as_device_ptr(),
-                    0,
-                    layer.post_attn_norm_ptr,
-                    x_sub,
-                    self.d_post.as_device_ptr(),
-                    m,
-                )?;
-                let attn_us = t_attn.elapsed().as_micros() as u64;
-                self.last_profile.attn_router_us =
-                    self.last_profile.attn_router_us.saturating_add(attn_us);
-                self.telemetry.kv_attn_us = self.telemetry.kv_attn_us.saturating_add(attn_us);
-
-                sub0 = sub1;
             }
 
-            if layer.moe_layer_idx.is_some() {
-                self.launch_layer_moe_ffn(il, x_dev, total_m)?;
+            if let Some(cs) = capture_set {
+                self.decode_graphs
+                    .insert_synced(graph_key, cs, &self.stream)?;
+                self.decode_graph_captures = self.decode_graph_captures.saturating_add(1);
             } else {
-                let mut f_sub0 = 0usize;
-                while f_sub0 < total_m {
-                    let f_sub1 = (f_sub0 + sub_cap).min(total_m);
-                    let fm = f_sub1 - f_sub0;
-                    let x_sub = x_dev + (f_sub0 * hc_d * 4) as u64;
-                    self.launch_layer_dense_ffn(il, x_sub, fm)?;
-                    f_sub0 = f_sub1;
-                }
+                self.decode_graph_hits = self.decode_graph_hits.saturating_add(1);
             }
+        } else {
+            for il in 0..self.cfg.n_layers {
+                let layer = self.layers[il];
+                let dfly_slot = dfly_kv_layers[..n_dfly_kv].iter().position(|&tl| tl == il);
 
-            self.launch_ortho_proj_layer(il, x_dev, total_m)?;
+                let mut sub0 = 0usize;
+                while sub0 < total_m {
+                    let sub1 = (sub0 + sub_cap).min(total_m);
+                    let m = sub1 - sub0;
+                    let sub_pos = &batch.positions[sub0..sub1];
+                    let sub_hist = &batch.tok_histories[sub0..sub1];
+                    let sub_seqs = &batch.seq_states[sub0..sub1];
+
+                    let x_sub = x_dev + (sub0 * hc_d * 4) as u64;
+                    let pos_sub = self.d_pos.as_device_ptr() + (sub0 * 4) as u64;
+                    let phys_dsa_sub = self.d_phys_dsa.as_device_ptr() + (sub0 * 4) as u64;
+                    let phys_swa_sub = self.d_phys_swa.as_device_ptr() + (sub0 * 4) as u64;
+                    let rings_sub = self.d_swa_rings.as_device_ptr() + (sub0 * 4) as u64;
+                    let sl_sub = self.d_seq_lens.as_device_ptr() + (sub0 * 4) as u64;
+
+                    let mut sub_min_pos = i32::MAX;
+                    let mut sub_max_pos = 0i32;
+                    let mut sub_max_seq_len = 1usize;
+                    let mut sub_has_same_ring_dup = false;
+                    let mut seen_rings_mask = 0u64;
+                    for i in 0..m {
+                        let p = sub_pos[i];
+                        if p < sub_min_pos {
+                            sub_min_pos = p;
+                        }
+                        if p > sub_max_pos {
+                            sub_max_pos = p;
+                        }
+                        let sl = (p + 1).max(1) as usize;
+                        if sl > sub_max_seq_len {
+                            sub_max_seq_len = sl;
+                        }
+                        let rid = sub_seqs[i].swa_ring_id;
+                        if rid < 64 {
+                            let bit = 1u64 << rid;
+                            if (seen_rings_mask & bit) != 0 {
+                                sub_has_same_ring_dup = true;
+                            }
+                            seen_rings_mask |= bit;
+                        } else if m > 1 {
+                            sub_has_same_ring_dup = true;
+                        }
+                    }
+
+                    if !layer.is_swa {
+                        bt_rows.clear();
+                        for s in sub_seqs {
+                            bt_rows.push(s.block_table.as_slice());
+                        }
+                        self.upload_block_tables_dirty(&bt_rows, max_blocks)?;
+                    }
+
+                    self.launch_engram_layer(il, x_sub, sub_pos, sub_hist)?;
+
+                    let t_attn = Instant::now();
+                    let swa_headroom = self.swa_ring_cap.saturating_sub(self.cfg.sliding_window);
+                    let pos_span = if sub_max_pos >= sub_min_pos {
+                        (sub_max_pos - sub_min_pos) as usize
+                    } else {
+                        0
+                    };
+                    let swa_wrap_conflict = layer.is_swa
+                        && sub_has_same_ring_dup
+                        && sub_max_pos >= self.swa_ring_cap as i32
+                        && pos_span >= swa_headroom;
+                    let use_sparse = if swa_wrap_conflict {
+                        self.launch_hc_pre(
+                            &layer.attn_hc,
+                            x_sub,
+                            2 * self.cfg.hc_mult,
+                            self.d_cur.as_device_ptr(),
+                            self.d_post.as_device_ptr(),
+                            m,
+                        )?;
+                        let need_cur_q8 = (m < HY4G_CUBLAS_MIN_M || self.cublas.is_none())
+                            && (needs_q8_1_linear(layer.q_a.ty)
+                                || needs_q8_1_linear(layer.kv_a.ty)
+                                || needs_q8_1_linear(layer.linear_gate.ty));
+                        let cur_q8_opt = if need_cur_q8 {
+                            self.kernels.gguf.quantize_q8_1(
+                                self.d_cur.as_device_ptr(),
+                                self.d_q8_act.as_device_ptr(),
+                                m,
+                                self.cfg.hidden,
+                                &self.stream,
+                            )?;
+                            Some(self.d_q8_act.as_device_ptr())
+                        } else {
+                            None
+                        };
+                        self.launch_linear_f32(
+                            &layer.q_a,
+                            self.d_cur.as_device_ptr(),
+                            cur_q8_opt,
+                            false,
+                            self.d_q_a.as_device_ptr(),
+                            m,
+                            &self.stream,
+                        )?;
+                        let cur_f16_ready = m >= HY4G_CUBLAS_MIN_M
+                            && self.cublas.is_some()
+                            && layer.q_a.rows.saturating_mul(layer.q_a.cols)
+                                <= self.max_w_f16_elems;
+                        self.launch_linear_f32(
+                            &layer.kv_a,
+                            self.d_cur.as_device_ptr(),
+                            cur_q8_opt,
+                            cur_f16_ready,
+                            self.d_kv_a.as_device_ptr(),
+                            m,
+                            &self.stream,
+                        )?;
+                        self.launch_linear_f32(
+                            &layer.linear_gate,
+                            self.d_cur.as_device_ptr(),
+                            cur_q8_opt,
+                            cur_f16_ready,
+                            self.d_gate.as_device_ptr(),
+                            m,
+                            &self.stream,
+                        )?;
+                        self.launch_rmsnorm(
+                            self.d_q_a.as_device_ptr(),
+                            layer.q_a_norm_ptr,
+                            self.d_qr.as_device_ptr(),
+                            self.cfg.q_lora,
+                            m,
+                            self.cfg.rms_eps,
+                            &self.stream,
+                        )?;
+                        self.launch_linear_f32(
+                            &layer.q_b,
+                            self.d_qr.as_device_ptr(),
+                            None,
+                            false,
+                            self.d_q_b.as_device_ptr(),
+                            m,
+                            &self.stream,
+                        )?;
+                        self.kernels.gguf.mla_prep_q(
+                            layer.k_b.ty,
+                            self.d_q_b.as_device_ptr(),
+                            layer.k_b.ptr,
+                            pos_sub,
+                            self.d_qa.as_device_ptr(),
+                            m,
+                            layer.nh,
+                            self.cfg.qk_nope,
+                            self.cfg.kv_lora,
+                            layer.theta,
+                            &self.stream,
+                        )?;
+                        let kv_row_bytes = (self.cfg.kv_lora + self.cfg.qk_rope) * 4;
+                        let qa_tok_bytes = layer.nh * kv_row_bytes;
+                        let ctx_tok_bytes = layer.nh * self.cfg.kv_lora * 4;
+                        for ti in 0..m {
+                            let sl_ti = (sub_pos[ti] + 1).max(1) as usize;
+                            self.launch_kv_write(
+                                &layer,
+                                self.d_kv_a.as_device_ptr() + (ti * kv_row_bytes) as u64,
+                                phys_swa_sub + (ti * 4) as u64,
+                                pos_sub + (ti * 4) as u64,
+                                1,
+                            )?;
+                            self.launch_mla_paged_attn_at(
+                                &layer,
+                                self.d_qa.as_device_ptr() + (ti * qa_tok_bytes) as u64,
+                                self.d_ctx.as_device_ptr() + (ti * ctx_tok_bytes) as u64,
+                                rings_sub + (ti * 4) as u64,
+                                sl_sub + (ti * 4) as u64,
+                                1,
+                                sl_ti,
+                                false,
+                            )?;
+                        }
+                        self.kernels.gguf.mla_vup_gate(
+                            layer.v_b.ty,
+                            self.d_ctx.as_device_ptr(),
+                            layer.v_b.ptr,
+                            self.d_gate.as_device_ptr(),
+                            self.d_q_b.as_device_ptr(),
+                            m,
+                            layer.nh,
+                            self.cfg.v_head,
+                            self.cfg.kv_lora,
+                            &self.stream,
+                        )?;
+                        self.launch_linear_f32(
+                            &layer.o_proj,
+                            self.d_q_b.as_device_ptr(),
+                            None,
+                            false,
+                            self.d_o_proj.as_device_ptr(),
+                            m,
+                            &self.stream,
+                        )?;
+                        self.launch_hc_post(
+                            self.d_o_proj.as_device_ptr(),
+                            0,
+                            layer.post_attn_norm_ptr,
+                            x_sub,
+                            self.d_post.as_device_ptr(),
+                            m,
+                        )?;
+                        false
+                    } else {
+                        self.launch_layer_attn_gpu(
+                            il,
+                            x_sub,
+                            pos_sub,
+                            phys_dsa_sub,
+                            phys_swa_sub,
+                            rings_sub,
+                            sl_sub,
+                            m,
+                            sub_max_pos,
+                            sub_max_seq_len,
+                            None,
+                        )?
+                    };
+                    if use_sparse {
+                        if let Some(d_slot) = dfly_slot {
+                            self.copy_dfly_top_g_for_sub(d_slot, batch.logit_rows, sub0, sub1)?;
+                        }
+                    }
+                    let attn_us = t_attn.elapsed().as_micros() as u64;
+                    self.last_profile.attn_router_us =
+                        self.last_profile.attn_router_us.saturating_add(attn_us);
+                    self.telemetry.kv_attn_us = self.telemetry.kv_attn_us.saturating_add(attn_us);
+
+                    sub0 = sub1;
+                }
+
+                if layer.moe_layer_idx.is_some() {
+                    self.launch_layer_moe_ffn(il, x_dev, total_m)?;
+                } else {
+                    let mut f_sub0 = 0usize;
+                    while f_sub0 < total_m {
+                        let f_sub1 = (f_sub0 + sub_cap).min(total_m);
+                        let fm = f_sub1 - f_sub0;
+                        let x_sub = x_dev + (f_sub0 * hc_d * 4) as u64;
+                        self.launch_layer_dense_ffn(il, x_sub, fm)?;
+                        f_sub0 = f_sub1;
+                    }
+                }
+
+                self.launch_ortho_proj_layer(il, x_dev, total_m)?;
+            }
         }
 
         let row_bytes = hc_d * 4;
@@ -559,7 +940,7 @@ impl Hy4GgufRuntime {
         Ok(out)
     }
 
-    pub fn argmax_gpu(&self, m: usize) -> Result<Vec<i32>, String> {
+    pub fn argmax_gpu(&mut self, m: usize) -> Result<Vec<i32>, String> {
         if m == 0 || m > MAX_LOGIT_ROWS {
             return Err(format!("argmax_gpu m={m} out of 1..={MAX_LOGIT_ROWS}"));
         }
@@ -571,10 +952,13 @@ impl Hy4GgufRuntime {
             m,
             &self.stream,
         )?;
-        let mut out = vec![0i32; m];
-        self.d_argmax.download_at_async(0, &mut out, &self.stream)?;
+        // SAFETY: h_argmax holds at least MAX_LOGIT_ROWS i32 elements >= m.
+        let h_ids = unsafe {
+            core::slice::from_raw_parts_mut(self.h_argmax.as_mut_ptr() as *mut i32, m)
+        };
+        self.d_argmax.download_at_async(0, h_ids, &self.stream)?;
         self.stream.synchronize()?;
-        Ok(out)
+        Ok(h_ids.to_vec())
     }
 
     pub fn step_batch_compact(
@@ -600,6 +984,24 @@ impl Hy4GgufRuntime {
             return Ok(Vec::new());
         }
         let v = self.cfg.vocab;
+        if hy4g_greedy_argmax_batch_eligible(
+            self.gpu_greedy_argmax,
+            n_emit,
+            row_sampling,
+            row_min_counts,
+        ) {
+            let ids = self.argmax_gpu(n_emit)?;
+            let mut out = Vec::with_capacity(n_emit);
+            for &id in &ids {
+                if id < 0 || (id as usize) >= v {
+                    return Err(format!(
+                        "Hy4GgufRuntime greedy argmax id {id} out of vocab range 0..{v}"
+                    ));
+                }
+                out.push(LogitRow::Compact(vec![(id as usize, 0.0f32)]));
+            }
+            return Ok(out);
+        }
         let mut inv_temps = vec![1.0f32; n_emit];
         let mut top_ps = vec![1.0f32; n_emit];
         let mut top_ks = vec![0u32; n_emit];

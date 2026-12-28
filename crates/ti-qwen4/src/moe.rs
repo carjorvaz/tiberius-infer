@@ -40,6 +40,7 @@ pub const fn uses_q8_1_activation(ty: GgmlType) -> bool {
         ty,
         GgmlType::IQ4_NL
             | GgmlType::Q2_0
+            | GgmlType::MXFP4
             | GgmlType::Q8_0
             | GgmlType::F16
             | GgmlType::BF16
@@ -59,9 +60,15 @@ pub const fn expert_quant_support(ty: GgmlType) -> ExpertQuantSupport {
             | GgmlType::IQ3_S
             | GgmlType::IQ4_XS
     );
-    let is_q8k_k = matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K);
+    let is_q8k_k = matches!(
+        ty,
+        GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+    );
     let is_q8_1_r4 = matches!(ty, GgmlType::IQ4_NL | GgmlType::Q2_0);
-    let is_q8_1_dense = matches!(ty, GgmlType::Q8_0 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F32);
+    let is_q8_1_dense = matches!(
+        ty,
+        GgmlType::MXFP4 | GgmlType::Q8_0 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F32
+    );
     let cpu_raw = is_q8k_iq || is_q8k_k || is_q8_1_r4 || is_q8_1_dense;
     let cpu_r4 = is_q8k_iq || is_q8_1_r4;
     ExpertQuantSupport {

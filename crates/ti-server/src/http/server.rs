@@ -96,6 +96,7 @@ pub fn serve_with_max_connections(
     while !stop.load(Ordering::Relaxed) && !engine.shutdown_flag.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut stream, _peer)) => {
+                let _ = stream.set_nodelay(true);
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
@@ -263,6 +264,7 @@ pub fn handle_http_stream_with_probe<R: Read, W: Write, P: DisconnectProbe>(
 }
 
 fn handle_connection(stream: TcpStream, engine: Arc<EngineHandle>) {
+    let _ = stream.set_nodelay(true);
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,

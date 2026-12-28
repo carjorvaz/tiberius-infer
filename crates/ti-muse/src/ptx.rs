@@ -205,6 +205,8 @@ pub const MUSE_K_F32_TO_F16: &str = "k_muse_f32_to_f16";
 pub const MUSE_K_F32_TO_F16_SPLIT2: &str = "k_muse_f32_to_f16_split2";
 pub const MUSE_K_FILL_POSITIONS_FROM_STEP: &str = "k_muse_fill_positions_from_step";
 pub const MUSE_K_LORA_LOW_RANK_ADD_F16_R32: &str = "k_muse_lora_low_rank_add_f16_r32";
+pub const MUSE_K_LORA_A_PROJ_F16_R32: &str = "k_muse_lora_a_proj_f16_r32";
+pub const MUSE_K_LORA_B_ADD_F16_R32: &str = "k_muse_lora_b_add_f16_r32";
 
 pub const PTXGEN_K_GEMV_Q4_K_M1: &str = "k_ptxgen_gemv_q4_k_q8_1_m1";
 pub const PTXGEN_K_GEMV_Q5_K_M1: &str = "k_ptxgen_gemv_q5_k_q8_1_m1";
@@ -215,6 +217,8 @@ pub const PTXGEN_K_MUSE_HFUSED_QKVG_Q4_K: &str = "k_ptxgen_muse_hfused_qkvg_q4_k
 pub const PTXGEN_K_MUSE_GATE_UP_SWIGLU_Q8_Q4_K: &str = "k_ptxgen_muse_gate_up_swiglu_q8_q4_k";
 pub const PTXGEN_K_MUSE_DOWN_RES_NORM_Q8_Q4_K: &str = "k_ptxgen_muse_down_res_norm_q8_q4_k";
 pub const PTXGEN_K_LORA_LOW_RANK_ADD_F16_R32: &str = "k_ptxgen_lora_low_rank_add_f16_r32";
+pub const PTXGEN_K_LORA_A_PROJ_F16_R32: &str = "k_ptxgen_lora_a_proj_f16_r32";
+pub const PTXGEN_K_LORA_B_ADD_F16_R32: &str = "k_ptxgen_lora_b_add_f16_r32";
 pub const PTXGEN_K_DFLASH2_PERSISTENT: &str = "k_ptxgen_dflash2_persistent";
 
 pub const MUSE_K_GEMV_Q4_K_Q8_1_M1: &str = "k_muse_gemv_q4_k_q8_1_m1";
@@ -347,6 +351,8 @@ pub const MUSE_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: MUSE_K_F32_TO_F16_SPLIT2, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_FILL_POSITIONS_FROM_STEP, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_LORA_LOW_RANK_ADD_F16_R32, static_smem_bytes: 128, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_LORA_A_PROJ_F16_R32, static_smem_bytes: 128, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_LORA_B_ADD_F16_R32, static_smem_bytes: 1_056, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_Q8_1_M1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_Q8_1_MT2, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_Q8_1_MT4, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
@@ -589,6 +595,8 @@ pub struct MusePtxGenKernels {
     pub gate_up_swiglu_q8_q4_k: CudaFunction,
     pub down_res_norm_q8_q4_k: CudaFunction,
     pub lora_low_rank_add_f16_r32: CudaFunction,
+    pub lora_a_proj_f16_r32: CudaFunction,
+    pub lora_b_add_f16_r32: CudaFunction,
     pub dflash2_persistent: CudaFunction,
 }
 
@@ -606,6 +614,8 @@ impl MusePtxGenKernels {
         let gate_up_swiglu_q8_q4_k = module.function(PTXGEN_K_MUSE_GATE_UP_SWIGLU_Q8_Q4_K)?;
         let down_res_norm_q8_q4_k = module.function(PTXGEN_K_MUSE_DOWN_RES_NORM_Q8_Q4_K)?;
         let lora_low_rank_add_f16_r32 = module.function(PTXGEN_K_LORA_LOW_RANK_ADD_F16_R32)?;
+        let lora_a_proj_f16_r32 = module.function(PTXGEN_K_LORA_A_PROJ_F16_R32)?;
+        let lora_b_add_f16_r32 = module.function(PTXGEN_K_LORA_B_ADD_F16_R32)?;
         let dflash2_persistent = module.function(PTXGEN_K_DFLASH2_PERSISTENT)?;
         Ok(Self {
             _module: module,
@@ -618,6 +628,8 @@ impl MusePtxGenKernels {
             gate_up_swiglu_q8_q4_k,
             down_res_norm_q8_q4_k,
             lora_low_rank_add_f16_r32,
+            lora_a_proj_f16_r32,
+            lora_b_add_f16_r32,
             dflash2_persistent,
         })
     }
@@ -647,6 +659,8 @@ pub struct MusePtx {
     pub f32_to_f16_split2: CudaFunction,
     pub fill_positions_from_step: CudaFunction,
     pub lora_low_rank_add_f16_r32: CudaFunction,
+    pub lora_a_proj_f16_r32: CudaFunction,
+    pub lora_b_add_f16_r32: CudaFunction,
     pub gemv_q4_k_q8_1_m1: CudaFunction,
     pub gemv_q4_k_q8_1_mt2: CudaFunction,
     pub gemv_q4_k_q8_1_mt4: CudaFunction,
@@ -805,6 +819,8 @@ impl MusePtx {
         let f32_to_f16_split2 = module.function(MUSE_K_F32_TO_F16_SPLIT2)?;
         let fill_positions_from_step = module.function(MUSE_K_FILL_POSITIONS_FROM_STEP)?;
         let lora_low_rank_add_f16_r32 = module.function(MUSE_K_LORA_LOW_RANK_ADD_F16_R32)?;
+        let lora_a_proj_f16_r32 = module.function(MUSE_K_LORA_A_PROJ_F16_R32)?;
+        let lora_b_add_f16_r32 = module.function(MUSE_K_LORA_B_ADD_F16_R32)?;
         let gemv_q4_k_q8_1_m1 = module.function(MUSE_K_GEMV_Q4_K_Q8_1_M1)?;
         let gemv_q4_k_q8_1_mt2 = module.function(MUSE_K_GEMV_Q4_K_Q8_1_MT2)?;
         let gemv_q4_k_q8_1_mt4 = module.function(MUSE_K_GEMV_Q4_K_Q8_1_MT4)?;
@@ -940,6 +956,8 @@ impl MusePtx {
             f32_to_f16_split2,
             fill_positions_from_step,
             lora_low_rank_add_f16_r32,
+            lora_a_proj_f16_r32,
+            lora_b_add_f16_r32,
             gemv_q4_k_q8_1_m1,
             gemv_q4_k_q8_1_mt2,
             gemv_q4_k_q8_1_mt4,
@@ -2039,6 +2057,9 @@ impl MusePtx {
         }
         if m == 1 {
             return self.gemv_q4_k_q8_1_m1(w, x_q8, y, n, k, stream);
+        }
+        if m <= 16 && self.ptxgen.is_some() {
+            return self.ptxgen_gemv_q4_k_q8_1_mt(w, x_q8, y, m, n, k, stream);
         }
         if m == 2 {
             return self.gemv_q4_k_q8_1_mt2(w, x_q8, y, n, k, stream);
@@ -6756,6 +6777,15 @@ impl MusePtx {
             .ptxgen
             .as_ref()
             .ok_or_else(|| "ti-ptxgen disabled (TI_PTXGEN=0)".to_string())?;
+        let n_total = n_q
+            .saturating_add(n_k)
+            .saturating_add(n_v)
+            .saturating_add(n_g);
+        if n_total == 0 {
+            return Ok(());
+        }
+        let grid_x = div_ceil_u32(n_total, 8)?;
+        let grid_y = div_ceil_u32(m, 4)?;
         let mut wq_p = w_q;
         let mut wk_p = w_k;
         let mut wv_p = w_v;
@@ -6791,7 +6821,7 @@ impl MusePtx {
         // SAFETY: Parameter layout matches k_ptxgen_muse_hfused_qkvg_q4_k ABI.
         unsafe {
             g.hfused_qkvg_q4_k
-                .launch((SM75_SM_COUNT, 1, 1), (128, 1, 1), 0, stream, &mut params)
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
         }
     }
 
@@ -6821,7 +6851,7 @@ impl MusePtx {
             .as_ref()
             .ok_or_else(|| "ti-ptxgen disabled (TI_PTXGEN=0)".to_string())?;
         let grid_x = div_ceil_u32(n, 32)?;
-        let grid_y = to_u32_nonzero(m, "m")?;
+        let grid_y = div_ceil_u32(m, 4)?;
         let mut wg_p = w_gate;
         let mut wu_p = w_up;
         let mut x_p = x_q8;
@@ -7068,6 +7098,304 @@ impl MusePtx {
             m,
             n,
             k,
+            rank,
+            default_scale,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_a_proj_f16_r32_legacy(
+        &self,
+        x_f32: CUdeviceptr,
+        a_f16: CUdeviceptr,
+        h_f32: CUdeviceptr,
+        row_scales: CUdeviceptr,
+        m: usize,
+        k: usize,
+        rank: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+        if rank == 0 || rank > SM75_MAX_LORA_RANK as usize {
+            return Err(format!(
+                "lora_a_proj_f16_r32 rank {rank} outside 1..={SM75_MAX_LORA_RANK}"
+            ));
+        }
+        let grid_x = to_u32_nonzero(rank, "rank")?;
+        let grid_y = div_ceil_u32(m, 8)?;
+        let mut x_p = x_f32;
+        let mut a_p = a_f16;
+        let mut h_p = h_f32;
+        let mut s_p = row_scales;
+        let mut m_i = to_i32(m, "m")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut r_i = to_i32(rank, "rank")?;
+        let mut ds_f = default_scale;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut a_p as *mut u64 as *mut c_void,
+            &mut h_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut ds_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_lora_a_proj_f16_r32 ABI and rank in 1..=32 is validated.
+        unsafe {
+            self.lora_a_proj_f16_r32
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_b_add_f16_r32_legacy(
+        &self,
+        h_f32: CUdeviceptr,
+        b_f16: CUdeviceptr,
+        y_io: CUdeviceptr,
+        row_scales: CUdeviceptr,
+        m: usize,
+        n: usize,
+        rank: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        if rank == 0 || rank > SM75_MAX_LORA_RANK as usize {
+            return Err(format!(
+                "lora_b_add_f16_r32 rank {rank} outside 1..={SM75_MAX_LORA_RANK}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 4)?;
+        let grid_y = div_ceil_u32(m, 8)?;
+        let mut h_p = h_f32;
+        let mut b_p = b_f16;
+        let mut y_p = y_io;
+        let mut s_p = row_scales;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut r_i = to_i32(rank, "rank")?;
+        let mut ds_f = default_scale;
+        let mut params = [
+            &mut h_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut ds_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_lora_b_add_f16_r32 ABI and rank in 1..=32 is validated.
+        unsafe {
+            self.lora_b_add_f16_r32
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_a_proj_f16_r32(
+        &self,
+        x_f32: CUdeviceptr,
+        a_f16: CUdeviceptr,
+        h_f32: CUdeviceptr,
+        row_scales: CUdeviceptr,
+        m: usize,
+        k: usize,
+        rank: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+        if rank == 0 || rank > SM75_MAX_LORA_RANK as usize {
+            return Err(format!(
+                "lora_a_proj_f16_r32 rank {rank} outside 1..={SM75_MAX_LORA_RANK}"
+            ));
+        }
+        if let Some(ref g) = self.ptxgen {
+            let grid_x = to_u32_nonzero(rank, "rank")?;
+            let grid_y = div_ceil_u32(m, 8)?;
+            let mut x_p = x_f32;
+            let mut a_p = a_f16;
+            let mut h_p = h_f32;
+            let mut s_p = row_scales;
+            let mut m_i = to_i32(m, "m")?;
+            let mut k_i = to_i32(k, "k")?;
+            let mut r_i = to_i32(rank, "rank")?;
+            let mut ds_f = default_scale;
+            let mut params = [
+                &mut x_p as *mut u64 as *mut c_void,
+                &mut a_p as *mut u64 as *mut c_void,
+                &mut h_p as *mut u64 as *mut c_void,
+                &mut s_p as *mut u64 as *mut c_void,
+                &mut m_i as *mut i32 as *mut c_void,
+                &mut k_i as *mut i32 as *mut c_void,
+                &mut r_i as *mut i32 as *mut c_void,
+                &mut ds_f as *mut f32 as *mut c_void,
+            ];
+            // SAFETY: Parameter layout matches k_ptxgen_lora_a_proj_f16_r32 ABI and rank in 1..=32 is validated.
+            return unsafe {
+                g.lora_a_proj_f16_r32
+                    .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+            };
+        }
+        self.lora_a_proj_f16_r32_legacy(
+            x_f32,
+            a_f16,
+            h_f32,
+            row_scales,
+            m,
+            k,
+            rank,
+            default_scale,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_b_add_f16_r32(
+        &self,
+        h_f32: CUdeviceptr,
+        b_f16: CUdeviceptr,
+        y_io: CUdeviceptr,
+        row_scales: CUdeviceptr,
+        m: usize,
+        n: usize,
+        rank: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        if rank == 0 || rank > SM75_MAX_LORA_RANK as usize {
+            return Err(format!(
+                "lora_b_add_f16_r32 rank {rank} outside 1..={SM75_MAX_LORA_RANK}"
+            ));
+        }
+        if let Some(ref g) = self.ptxgen {
+            let grid_x = div_ceil_u32(n, 4)?;
+            let grid_y = div_ceil_u32(m, 8)?;
+            let mut h_p = h_f32;
+            let mut b_p = b_f16;
+            let mut y_p = y_io;
+            let mut s_p = row_scales;
+            let mut m_i = to_i32(m, "m")?;
+            let mut n_i = to_i32(n, "n")?;
+            let mut r_i = to_i32(rank, "rank")?;
+            let mut ds_f = default_scale;
+            let mut params = [
+                &mut h_p as *mut u64 as *mut c_void,
+                &mut b_p as *mut u64 as *mut c_void,
+                &mut y_p as *mut u64 as *mut c_void,
+                &mut s_p as *mut u64 as *mut c_void,
+                &mut m_i as *mut i32 as *mut c_void,
+                &mut n_i as *mut i32 as *mut c_void,
+                &mut r_i as *mut i32 as *mut c_void,
+                &mut ds_f as *mut f32 as *mut c_void,
+            ];
+            // SAFETY: Parameter layout matches k_ptxgen_lora_b_add_f16_r32 ABI and rank in 1..=32 is validated.
+            return unsafe {
+                g.lora_b_add_f16_r32
+                    .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+            };
+        }
+        self.lora_b_add_f16_r32_legacy(
+            h_f32,
+            b_f16,
+            y_io,
+            row_scales,
+            m,
+            n,
+            rank,
+            default_scale,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_2stage_add_f16_r32_legacy(
+        &self,
+        x_f32: CUdeviceptr,
+        a_f16: CUdeviceptr,
+        b_f16: CUdeviceptr,
+        h_scratch: CUdeviceptr,
+        y_io: CUdeviceptr,
+        row_scales: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        rank: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.lora_a_proj_f16_r32_legacy(
+            x_f32,
+            a_f16,
+            h_scratch,
+            row_scales,
+            m,
+            k,
+            rank,
+            default_scale,
+            stream,
+        )?;
+        self.lora_b_add_f16_r32_legacy(
+            h_scratch,
+            b_f16,
+            y_io,
+            row_scales,
+            m,
+            n,
+            rank,
+            default_scale,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_2stage_add_f16_r32(
+        &self,
+        x_f32: CUdeviceptr,
+        a_f16: CUdeviceptr,
+        b_f16: CUdeviceptr,
+        h_scratch: CUdeviceptr,
+        y_io: CUdeviceptr,
+        row_scales: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        rank: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.lora_a_proj_f16_r32(
+            x_f32,
+            a_f16,
+            h_scratch,
+            row_scales,
+            m,
+            k,
+            rank,
+            default_scale,
+            stream,
+        )?;
+        self.lora_b_add_f16_r32(
+            h_scratch,
+            b_f16,
+            y_io,
+            row_scales,
+            m,
+            n,
             rank,
             default_scale,
             stream,

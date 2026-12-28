@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod cassette;
 pub mod dax_throttle;
 pub mod gguf_config;
 pub mod isa;

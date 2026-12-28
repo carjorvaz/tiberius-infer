@@ -1800,7 +1800,7 @@ __global__ void __launch_bounds__(512, 2) k_gdn_step_norm_gate_q8_m1(
     float* __restrict__ S_state,
     float* __restrict__ y_f32,
     uint8_t* __restrict__ y_q8,
-    int H_k, int H_v, int conv_ch, float eps
+    int H_k, int H_v, int conv_ch, float eps, int gate_silu
 ) {
     __shared__ float s_q[128];
     __shared__ float s_k[128];
@@ -1881,7 +1881,9 @@ __global__ void __launch_bounds__(512, 2) k_gdn_step_norm_gate_q8_m1(
     if (rg == 0) {
         const int warp = j >> 5;
         const int lane = j & 31;
-        const float v = s_red[1][j] * s_w[0] * ssm_norm[j] * sigmoidf_fast(z_in[(size_t)hv * 128 + j]);
+        const float zv = z_in[(size_t)hv * 128 + j];
+        const float gv = (gate_silu != 0) ? siluf_fast(zv) : sigmoidf_fast(zv);
+        const float v = s_red[1][j] * s_w[0] * ssm_norm[j] * gv;
         if (y_f32 != nullptr) y_f32[(size_t)hv * 128 + j] = v;
         if (y_q8 != nullptr) {
             const float amax = warp_reduce_max(fabsf(v));

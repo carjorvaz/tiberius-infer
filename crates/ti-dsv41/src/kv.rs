@@ -1,3 +1,4 @@
+use crate::config::DSV41_YOCO_SPLIT_LAYER;
 use ti_cuda::{CudaBuffer, CudaContext, CudaStream};
 pub use ti_moe::kv_r2::{
     plan_spec_r2_commit, KvR2Policy, R2CompressPair, SpecR2CommitAction, StashedSpecR2,
@@ -26,6 +27,7 @@ pub struct Dsv41KvCache {
     pub spec_r2_score: Vec<CudaBuffer>,
     pub spec_r2_stash: Option<StashedSpecR2>,
     pub seq_len: usize,
+    pub consumer_raw_valid_start: usize,
 }
 
 impl Dsv41KvCache {
@@ -79,6 +81,7 @@ impl Dsv41KvCache {
             spec_r2_score,
             spec_r2_stash: None,
             seq_len: 0,
+            consumer_raw_valid_start: 0,
         })
     }
 
@@ -90,6 +93,7 @@ impl Dsv41KvCache {
     pub fn reset(&mut self, stream: &CudaStream) -> Result<(), String> {
         self.policy.reset();
         self.seq_len = 0;
+        self.consumer_raw_valid_start = 0;
         self.spec_r2_stash = None;
         for b in &self.state_kv_r2 {
             b.memset_zero_async(0, b.bytes(), stream)?;
@@ -110,6 +114,7 @@ impl Dsv41KvCache {
         self.policy.set_seq_len_unchecked(self.seq_len);
         self.policy.rewind_even(new_seq_len)?;
         self.seq_len = self.policy.seq_len();
+        self.consumer_raw_valid_start = self.consumer_raw_valid_start.min(self.seq_len);
         self.spec_r2_stash = self.policy.stash();
         for b in &self.state_kv_r2 {
             b.memset_zero_async(0, b.bytes(), stream)?;
@@ -208,14 +213,27 @@ impl Dsv41KvCache {
     }
 
     pub fn snapshot_to_host(&self, stream: &CudaStream) -> Result<Dsv41KvSnapshot, String> {
+        self.snapshot_to_host_ex(false, stream)
+    }
+
+    pub fn snapshot_to_host_ex(
+        &self,
+        producer_only: bool,
+        stream: &CudaStream,
+    ) -> Result<Dsv41KvSnapshot, String> {
         let valid_raw_rows = self.seq_len.min(self.raw_ring_size);
         let raw_bytes = valid_raw_rows.saturating_mul(DSV41_HEAD_DIM * 2);
         let comp_r2_bytes = (self.seq_len / 2).saturating_mul(DSV41_COMP_STRIDE * 2);
         let comp_r1_bytes = self.seq_len.saturating_mul(DSV41_COMP_STRIDE * 2);
         let st_bytes = 2 * DSV41_HEAD_DIM * 4;
 
-        let mut raw_rings = Vec::with_capacity(self.raw_rings.len());
-        for ring in &self.raw_rings {
+        let raw_count = if producer_only {
+            DSV41_YOCO_SPLIT_LAYER.min(self.raw_rings.len())
+        } else {
+            self.raw_rings.len()
+        };
+        let mut raw_rings = Vec::with_capacity(raw_count);
+        for ring in &self.raw_rings[..raw_count] {
             let mut dst = vec![0u8; raw_bytes];
             if raw_bytes > 0 {
                 ring.download_at_async(0, &mut dst, stream)?;
@@ -258,6 +276,12 @@ impl Dsv41KvCache {
             comp_caches: [c0, c1, c2, c3],
             state_kv_r2: [sk0, sk1, sk2],
             state_score_r2: [ss0, ss1, ss2],
+            consumer_raw_valid_start: if producer_only {
+                self.seq_len
+            } else {
+                self.consumer_raw_valid_start
+            },
+            yoco_producer_only: producer_only,
         })
     }
 
@@ -272,11 +296,15 @@ impl Dsv41KvCache {
                 snap.raw_ring_size, self.raw_ring_size
             ));
         }
-        if snap.raw_rings.len() != self.raw_rings.len() {
+        let expected_producer_rings = DSV41_YOCO_SPLIT_LAYER.min(self.raw_rings.len());
+        let valid_raw_len = snap.raw_rings.len() == self.raw_rings.len()
+            || (snap.yoco_producer_only && snap.raw_rings.len() == expected_producer_rings);
+        if !valid_raw_len {
             return Err(format!(
-                "Dsv41KvCache restore raw_rings layer mismatch: {} != {}",
+                "Dsv41KvCache restore raw_rings layer mismatch: {} (expected {} or producer-only {})",
                 snap.raw_rings.len(),
-                self.raw_rings.len()
+                self.raw_rings.len(),
+                expected_producer_rings
             ));
         }
         if snap.seq_len > self.max_comp_rows_r1 || (snap.seq_len / 2) > self.max_comp_rows_r2 {
@@ -312,6 +340,11 @@ impl Dsv41KvCache {
                 dst.upload_at_async(0, src, stream)?;
             }
         }
+        if snap.raw_rings.len() < self.raw_rings.len() {
+            for dst in &self.raw_rings[snap.raw_rings.len()..] {
+                dst.memset_zero_async(0, dst.bytes(), stream)?;
+            }
+        }
         for (dst, src) in self.comp_caches.iter().zip(snap.comp_caches.iter()) {
             if !src.is_empty() {
                 dst.upload_at_async(0, src, stream)?;
@@ -325,6 +358,11 @@ impl Dsv41KvCache {
         }
         stream.synchronize()?;
         self.seq_len = snap.seq_len;
+        self.consumer_raw_valid_start = if snap.yoco_producer_only {
+            snap.seq_len
+        } else {
+            snap.consumer_raw_valid_start.min(snap.seq_len)
+        };
         self.policy.set_seq_len_unchecked(snap.seq_len);
         self.spec_r2_stash = None;
         Ok(())
@@ -344,6 +382,8 @@ pub struct Dsv41KvSnapshot {
     pub comp_caches: [Vec<u8>; 4],
     pub state_kv_r2: [Vec<u8>; 3],
     pub state_score_r2: [Vec<u8>; 3],
+    pub consumer_raw_valid_start: usize,
+    pub yoco_producer_only: bool,
 }
 
 impl Dsv41KvSnapshot {
@@ -362,12 +402,26 @@ impl Dsv41KvSnapshot {
 
 #[inline]
 pub const fn estimate_dsv41_kv_snapshot_bytes(seq_len: usize, raw_ring_size: usize) -> usize {
+    estimate_dsv41_kv_snapshot_bytes_ex(seq_len, raw_ring_size, false)
+}
+
+#[inline]
+pub const fn estimate_dsv41_kv_snapshot_bytes_ex(
+    seq_len: usize,
+    raw_ring_size: usize,
+    producer_only: bool,
+) -> usize {
     let valid_raw = if seq_len < raw_ring_size {
         seq_len
     } else {
         raw_ring_size
     };
-    let raw = DSV41_RAW_LAYERS
+    let raw_layers = if producer_only {
+        DSV41_YOCO_SPLIT_LAYER
+    } else {
+        DSV41_RAW_LAYERS
+    };
+    let raw = raw_layers
         .saturating_mul(valid_raw)
         .saturating_mul(DSV41_HEAD_DIM * 2);
     let comp_r2 = (seq_len / 2)
@@ -378,6 +432,24 @@ pub const fn estimate_dsv41_kv_snapshot_bytes(seq_len: usize, raw_ring_size: usi
     raw.saturating_add(comp_r2)
         .saturating_add(comp_r1)
         .saturating_add(st)
+}
+
+pub fn compute_dsv41_safe_prefix_reuse_with_valid_start(
+    kv_tokens: &[i32],
+    prompt_tokens: &[i32],
+    sliding_window: usize,
+    raw_ring_size: usize,
+    consumer_raw_valid_start: usize,
+) -> usize {
+    let reuse = compute_dsv41_safe_prefix_reuse(kv_tokens, prompt_tokens, sliding_window, raw_ring_size);
+    if reuse == 0 || consumer_raw_valid_start == 0 {
+        return reuse;
+    }
+    if reuse < consumer_raw_valid_start {
+        0
+    } else {
+        reuse
+    }
 }
 
 pub fn compute_dsv41_safe_prefix_reuse(

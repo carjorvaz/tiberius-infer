@@ -25,6 +25,7 @@ pub use cublaslt::{
     CublasLtMatmulHeuristicResult, LibCublasLt, CUBLASLT_MAX_ALIGNMENT_BYTES,
     DEFAULT_CUBLASLT_CACHE_CAPACITY,
 };
+pub use ffi::{CU_CTX_SCHED_AUTO, CU_CTX_SCHED_SPIN};
 pub use graph_cache::{LruCacheCore, LruGraphCache, DEFAULT_GRAPH_CACHE_CAPACITY};
 pub use ortho_proj_ptx::{
     DeviceOrthoProjLayer, OrthoProjPtx, ORTHO_PROJ_MAX_RANK, ORTHO_PROJ_STATIC_SMEM_BYTES,
@@ -35,7 +36,7 @@ pub use ptxgen_bridge::{
     PtxGenModuleCache, DEFAULT_PTXGEN_MODULE_CACHE_CAPACITY, PTXGEN_MAX_BYTES,
 };
 
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -207,6 +208,7 @@ pub(crate) struct CudaContextInner {
     pub(crate) lib: Arc<LibCuda>,
     dev: CUdevice,
     ctx: CUcontext,
+    ctx_flags: u32,
     can_flush_remote_writes: bool,
     can_use_stream_mem_ops_v1: bool,
 }
@@ -261,6 +263,34 @@ impl Drop for CudaContextInner {
     }
 }
 
+pub fn parse_cuda_sched_spin_env_with<F>(get_env: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match get_env("TI_CUDA_SCHED_SPIN") {
+        Some(raw) => {
+            let v = raw.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes" || v == "on" || v == "spin"
+        }
+        None => false,
+    }
+}
+
+pub fn cuda_ctx_flags_from_env_with<F>(get_env: F) -> u32
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if parse_cuda_sched_spin_env_with(get_env) {
+        CU_CTX_SCHED_SPIN
+    } else {
+        CU_CTX_SCHED_AUTO
+    }
+}
+
+pub fn cuda_sched_spin_enabled_from_env() -> bool {
+    parse_cuda_sched_spin_env_with(|k| std::env::var(k).ok())
+}
+
 pub struct CudaContext {
     inner: Arc<CudaContextInner>,
 }
@@ -271,6 +301,11 @@ impl CudaContext {
     }
 
     pub fn new(ordinal: i32) -> Result<Self, String> {
+        let flags = cuda_ctx_flags_from_env_with(|k| std::env::var(k).ok());
+        Self::new_with_flags(ordinal, flags)
+    }
+
+    pub fn new_with_flags(ordinal: i32, ctx_flags: u32) -> Result<Self, String> {
         let lib = Arc::new(LibCuda::load()?);
         // SAFETY: cuInit(0) initializes the loaded CUDA driver API.
         let rc_init = unsafe { (lib.cu_init)(0) };
@@ -288,7 +323,7 @@ impl CudaContext {
         lib.check(rc_dev, "cuDeviceGet")?;
         let mut ctx: CUcontext = core::ptr::null_mut();
         // SAFETY: dev is a valid CUdevice handle and ctx is a writable out-pointer.
-        let rc_ctx = unsafe { (lib.cu_ctx_create)(&mut ctx, 0, dev) };
+        let rc_ctx = unsafe { (lib.cu_ctx_create)(&mut ctx, ctx_flags as c_uint, dev) };
         lib.check(rc_ctx, "cuCtxCreate_v2")?;
         let mut flush_attr: c_int = 0;
         // SAFETY: dev is a valid CUdevice handle and flush_attr is a writable out-pointer.
@@ -315,10 +350,15 @@ impl CudaContext {
                 lib,
                 dev,
                 ctx,
+                ctx_flags,
                 can_flush_remote_writes,
                 can_use_stream_mem_ops_v1,
             }),
         })
+    }
+
+    pub fn ctx_flags(&self) -> u32 {
+        self.inner.ctx_flags
     }
 
     pub fn device_info(&self, ordinal: i32) -> Result<DeviceInfo, String> {
