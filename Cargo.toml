@@ -16,6 +16,7 @@ members = [
     "crates/ti-muse",
     "crates/ti-nemochonk",
     "crates/ti-kv",
+    "crates/ti-ptxgen",
     "crates/ti-sched",
     "crates/ti-server",
     "crates/ti-sim",

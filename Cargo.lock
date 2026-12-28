@@ -14,6 +14,7 @@ name = "ti-cuda"
 version = "0.1.0"
 dependencies = [
  "ti-cpu",
+ "ti-ptxgen",
 ]
 
 [[package]]
@@ -24,6 +25,7 @@ dependencies = [
  "ti-cuda",
  "ti-format",
  "ti-moe",
+ "ti-ptxgen",
 ]
 
 [[package]]
@@ -101,6 +103,7 @@ dependencies = [
  "ti-format",
  "ti-kv",
  "ti-moe",
+ "ti-ptxgen",
  "ti-sched",
 ]
 
@@ -116,6 +119,10 @@ dependencies = [
  "ti-moe",
  "ti-sched",
 ]
+
+[[package]]
+name = "ti-ptxgen"
+version = "0.1.0"
 
 [[package]]
 name = "ti-qwen4"
@@ -175,6 +182,7 @@ dependencies = [
  "ti-moe",
  "ti-muse",
  "ti-nemochonk",
+ "ti-ptxgen",
  "ti-qwen4",
  "ti-roofline",
  "ti-sched",

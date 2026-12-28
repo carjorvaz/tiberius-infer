@@ -28,11 +28,14 @@ use ti_nemochonk::ptx::{
 use ti_nemochonk::quants::{
     bf16_to_f32, dequantize_row_q4_k, dequantize_row_q8_0, f32_to_bf16, layernorm_f32,
     quantize_row_q4_k, quantize_row_q8_0, quantize_row_q8_1_scalar, relu2_tanh_clamp_f32,
-    rmsnorm_f32, BLOCK_MXFP4_BYTES, BLOCK_Q8_0_BYTES, QK8_0, QK_K, QK_MXFP4,
+    rmsnorm_f32, BlockQ8_1, BLOCK_MXFP4_BYTES, BLOCK_Q8_0_BYTES, QK8_0, QK_K, QK_MXFP4,
 };
 use ti_nemochonk::repack_r4::{
-    col_major_mxfp4_bytes, r4_matrix_bytes, repack_mxfp4_to_r4_bytes,
-    repack_mxfp4_wdown_to_col_major_into, ColMajorMxfp4WDown, Mxfp4R4Matrix, NemochonkCpuArena,
+    build_relu2_sparse_masks_f32, col_major_bf16_bytes, col_major_mxfp4_bytes, col_major_q4_k_bytes,
+    col_major_q8_0_bytes, moe_mid_sparse_alias_layout, r4_matrix_bytes,
+    repack_bf16_to_col_major_into, repack_mxfp4_to_r4_bytes, repack_mxfp4_wdown_to_col_major_into,
+    repack_q4_k_to_col_major_into, repack_q8_0_to_col_major_into, ColMajorBF16,
+    ColMajorMxfp4WDown, ColMajorQ4_K, ColMajorQ8_0, Mxfp4R4Matrix, NemochonkCpuArena,
 };
 use ti_nemochonk::runtime::span_prefill::SpanPrefillConfig;
 use ti_nemochonk::runtime::NemoChonkRuntime;
@@ -4511,6 +4514,955 @@ fn test_wave_a10_hist1024(
     Ok(())
 }
 
+fn fill_sparse_relu2_vec(rng: &mut Lcg, n: usize, zero_pct: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; n];
+    for v in &mut out {
+        let bucket = (rng.next_u64() % 100) as usize;
+        if bucket >= zero_pct {
+            let mag = (rng.next_f32(1.5).abs()).max(0.05);
+            *v = relu2_tanh_clamp_f32(mag, NEMOCHONK_RELU2_TANH_CLAMP);
+        }
+    }
+    out
+}
+
+fn check_sparse_vec(
+    label: &str,
+    got: &[f32],
+    expected: &[f32],
+    zero_pct: usize,
+    tol: f64,
+) -> Result<(), String> {
+    if zero_pct >= 100 {
+        let max_abs = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        if max_abs > 1e-6 {
+            return Err(format!("{label} 100%-sparse max_abs={max_abs:.6e} > 1e-6"));
+        }
+        return Ok(());
+    }
+    check_rel_l2(label, got, expected, tol)
+}
+
+fn test_wave_a12_sparse_wdown(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    cublas: &CublasHandle,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    let mut rng = Lcg(0xa120_59a5_e001_beef);
+
+    for &(dl, fe) in &[(256usize, 512usize), (138usize, 256usize)] {
+        let raw = rng.mxfp4_raw(dl, fe);
+        let col_b = col_major_mxfp4_bytes(dl, fe)?;
+        let mut cpu_col = vec![0u8; col_b];
+        repack_mxfp4_wdown_to_col_major_into(&raw, dl, fe, &mut cpu_col)?;
+        let d_raw = ctx.alloc_bytes(raw.len())?;
+        let d_col = ctx.alloc_bytes(col_b)?;
+        d_raw.upload_async(&raw, stream)?;
+        ptx.repack_mxfp4_col_major(d_raw.as_device_ptr(), d_col.as_device_ptr(), dl, fe, stream)?;
+        let mut gpu_col = vec![0u8; col_b];
+        d_col.download_async(&mut gpu_col, stream)?;
+        stream.synchronize()?;
+        if gpu_col != cpu_col {
+            return Err(format!(
+                "wave_a12 repack_mxfp4_col_major mismatch for dl={dl} fe={fe}"
+            ));
+        }
+    }
+
+    let k_shexp = 512usize;
+    let n_shexp = 192usize;
+    let nb32_shexp = k_shexp / 32;
+    let w_f32 = rng.vec_f32(n_shexp * k_shexp, 0.45);
+    let mut w_q8_raw = vec![0u8; n_shexp * (k_shexp / QK8_0) * BLOCK_Q8_0_BYTES];
+    let mut w_q4k_raw = vec![0u8; n_shexp * (k_shexp / QK_K) * NC_Q4_K_BLOCK_BYTES];
+    let mut w_bf16_raw = Vec::with_capacity(n_shexp * k_shexp * 2);
+    for r in 0..n_shexp {
+        let row = &w_f32[r * k_shexp..(r + 1) * k_shexp];
+        quantize_row_q8_0(
+            row,
+            &mut w_q8_raw[r * (k_shexp / QK8_0) * BLOCK_Q8_0_BYTES
+                ..(r + 1) * (k_shexp / QK8_0) * BLOCK_Q8_0_BYTES],
+        )?;
+        quantize_row_q4_k(
+            row,
+            &mut w_q4k_raw[r * (k_shexp / QK_K) * NC_Q4_K_BLOCK_BYTES
+                ..(r + 1) * (k_shexp / QK_K) * NC_Q4_K_BLOCK_BYTES],
+        )?;
+        for &v in row {
+            w_bf16_raw.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+        }
+    }
+    let mut w_q8_col = vec![0u8; col_major_q8_0_bytes(n_shexp, k_shexp)?];
+    repack_q8_0_to_col_major_into(&w_q8_raw, n_shexp, k_shexp, &mut w_q8_col)?;
+    let mut w_q4k_col = vec![0u8; col_major_q4_k_bytes(n_shexp, k_shexp)?];
+    repack_q4_k_to_col_major_into(&w_q4k_raw, n_shexp, k_shexp, &mut w_q4k_col)?;
+    let mut w_bf16_col = vec![0u8; col_major_bf16_bytes(n_shexp, k_shexp)?];
+    repack_bf16_to_col_major_into(&w_bf16_raw, n_shexp, k_shexp, &mut w_bf16_col)?;
+
+    let cm_q8 = ColMajorQ8_0::from_bytes(w_q8_col.clone(), n_shexp, k_shexp)?;
+    let cm_q4k = ColMajorQ4_K::from_bytes(w_q4k_col.clone(), n_shexp, k_shexp)?;
+    let cm_bf16 = ColMajorBF16::from_bytes(w_bf16_col.clone(), n_shexp, k_shexp)?;
+
+    let d_wq8 = ctx.alloc_bytes(w_q8_col.len())?;
+    let d_wq4k = ctx.alloc_bytes(w_q4k_col.len())?;
+    let d_wbf16 = ctx.alloc_bytes(w_bf16_col.len())?;
+    d_wq8.upload_async(&w_q8_col, stream)?;
+    d_wq4k.upload_async(&w_q4k_col, stream)?;
+    d_wbf16.upload_async(&w_bf16_col, stream)?;
+
+    let d_x = ctx.alloc_bytes(20 * k_shexp * 4)?;
+    let d_mid_mask = ctx.alloc_bytes(8 * nb32_shexp * 4)?;
+    let d_union_mask = ctx.alloc_bytes(nb32_shexp * 4)?;
+    let d_sum_y = ctx.alloc_bytes(8 * nb32_shexp * 4)?;
+    let d_y = ctx.alloc_bytes(20 * n_shexp * 4)?;
+
+    for &zero_pct in &[0usize, 50, 87, 100] {
+        for &m in &[1usize, 4, 8] {
+            let x = fill_sparse_relu2_vec(&mut rng, m * k_shexp, zero_pct);
+            let mut cpu_mm = vec![0u32; m * nb32_shexp];
+            let mut cpu_um = vec![0u32; nb32_shexp];
+            let mut cpu_sum = vec![0.0f32; m * nb32_shexp];
+            build_relu2_sparse_masks_f32(
+                &x,
+                m,
+                k_shexp,
+                &mut cpu_mm,
+                &mut cpu_um,
+                Some(&mut cpu_sum),
+            )?;
+
+            d_x.upload_at_async(0, &x, stream)?;
+            ptx.relu2_build_mask_f32(
+                d_x.as_device_ptr(),
+                d_mid_mask.as_device_ptr(),
+                d_union_mask.as_device_ptr(),
+                d_sum_y.as_device_ptr(),
+                m,
+                k_shexp,
+                stream,
+            )?;
+            let mut gpu_mm = vec![0u32; m * nb32_shexp];
+            let mut gpu_um = vec![0u32; nb32_shexp];
+            let mut gpu_sum = vec![0.0f32; m * nb32_shexp];
+            d_mid_mask.download_at_async(0, &mut gpu_mm, stream)?;
+            d_union_mask.download_at_async(0, &mut gpu_um, stream)?;
+            d_sum_y.download_at_async(0, &mut gpu_sum, stream)?;
+            stream.synchronize()?;
+            if gpu_mm != cpu_mm || gpu_um != cpu_um {
+                return Err(format!(
+                    "wave_a12 relu2_build_mask mismatch zero_pct={zero_pct} m={m}"
+                ));
+            }
+            check_sparse_vec(
+                &format!("wave_a12_relu2_sum_y[z={zero_pct},m={m}]"),
+                &gpu_sum,
+                &cpu_sum,
+                zero_pct,
+                1e-5,
+            )?;
+
+            let mut ref_q8 = vec![0.0f32; m * n_shexp];
+            let _ = cm_q8.sparse_matmul_into_batch(&x, m, &mut ref_q8)?;
+            ptx.gemv_col_q8_0_sparse_f32(
+                d_wq8.as_device_ptr(),
+                d_x.as_device_ptr(),
+                d_union_mask.as_device_ptr(),
+                d_y.as_device_ptr(),
+                m,
+                n_shexp,
+                k_shexp,
+                stream,
+            )?;
+            let mut got_q8 = vec![0.0f32; m * n_shexp];
+            d_y.download_at_async(0, &mut got_q8, stream)?;
+            stream.synchronize()?;
+            check_sparse_vec(
+                &format!("wave_a12_col_q8_0_sparse[z={zero_pct},m={m}]"),
+                &got_q8,
+                &ref_q8,
+                zero_pct,
+                1e-4,
+            )?;
+
+            let mut ref_q4k = vec![0.0f32; m * n_shexp];
+            let _ = cm_q4k.sparse_matmul_into_batch(&x, m, &mut ref_q4k)?;
+            ptx.gemv_col_q4_k_sparse_f32(
+                d_wq4k.as_device_ptr(),
+                d_x.as_device_ptr(),
+                d_union_mask.as_device_ptr(),
+                d_sum_y.as_device_ptr(),
+                d_y.as_device_ptr(),
+                m,
+                n_shexp,
+                k_shexp,
+                stream,
+            )?;
+            let mut got_q4k = vec![0.0f32; m * n_shexp];
+            d_y.download_at_async(0, &mut got_q4k, stream)?;
+            stream.synchronize()?;
+            check_sparse_vec(
+                &format!("wave_a12_col_q4_k_sparse[z={zero_pct},m={m}]"),
+                &got_q4k,
+                &ref_q4k,
+                zero_pct,
+                1e-4,
+            )?;
+
+            let mut ref_bf16 = vec![0.0f32; m * n_shexp];
+            let _ = cm_bf16.sparse_matmul_into_batch(&x, m, &mut ref_bf16)?;
+            ptx.gemv_col_bf16_sparse_f32(
+                d_wbf16.as_device_ptr(),
+                d_x.as_device_ptr(),
+                d_union_mask.as_device_ptr(),
+                d_y.as_device_ptr(),
+                m,
+                n_shexp,
+                k_shexp,
+                stream,
+            )?;
+            let mut got_bf16 = vec![0.0f32; m * n_shexp];
+            d_y.download_at_async(0, &mut got_bf16, stream)?;
+            stream.synchronize()?;
+            check_sparse_vec(
+                &format!("wave_a12_col_bf16_sparse[z={zero_pct},m={m}]"),
+                &got_bf16,
+                &ref_bf16,
+                zero_pct,
+                1e-4,
+            )?;
+        }
+    }
+
+    let m_tc = 20usize;
+    let x_tc = fill_sparse_relu2_vec(&mut rng, m_tc * k_shexp, 65);
+    d_x.upload_at_async(0, &x_tc, stream)?;
+    let d_xf16 = ctx.alloc_bytes(m_tc * k_shexp * 2)?;
+    let w_stage_elems = 64 * k_shexp;
+    let d_wf16 = ctx.alloc_bytes(w_stage_elems * 2)?;
+
+    let mut ref_tc_q8 = vec![0.0f32; m_tc * n_shexp];
+    let _ = cm_q8.sparse_matmul_into_batch(&x_tc, m_tc, &mut ref_tc_q8)?;
+    ptx.gemm_col_q8_0_tc_1pass(
+        cublas,
+        d_wq8.as_device_ptr(),
+        d_x.as_device_ptr(),
+        d_xf16.as_device_ptr(),
+        d_wf16.as_device_ptr(),
+        d_y.as_device_ptr(),
+        m_tc,
+        n_shexp,
+        k_shexp,
+        w_stage_elems,
+        stream,
+    )?;
+    let mut got_tc_q8 = vec![0.0f32; m_tc * n_shexp];
+    d_y.download_at_async(0, &mut got_tc_q8, stream)?;
+    stream.synchronize()?;
+    check_rel_l2("wave_a12_col_q8_0_tc_tiled", &got_tc_q8, &ref_tc_q8, 3e-3)?;
+
+    let mut ref_tc_q4k = vec![0.0f32; m_tc * n_shexp];
+    let _ = cm_q4k.sparse_matmul_into_batch(&x_tc, m_tc, &mut ref_tc_q4k)?;
+    ptx.gemm_col_q4_k_tc_1pass(
+        cublas,
+        d_wq4k.as_device_ptr(),
+        d_x.as_device_ptr(),
+        d_xf16.as_device_ptr(),
+        d_wf16.as_device_ptr(),
+        d_y.as_device_ptr(),
+        m_tc,
+        n_shexp,
+        k_shexp,
+        w_stage_elems,
+        stream,
+    )?;
+    let mut got_tc_q4k = vec![0.0f32; m_tc * n_shexp];
+    d_y.download_at_async(0, &mut got_tc_q4k, stream)?;
+    stream.synchronize()?;
+    check_rel_l2("wave_a12_col_q4_k_tc_tiled", &got_tc_q4k, &ref_tc_q4k, 3e-3)?;
+
+    let mut ref_tc_bf16 = vec![0.0f32; m_tc * n_shexp];
+    let _ = cm_bf16.sparse_matmul_into_batch(&x_tc, m_tc, &mut ref_tc_bf16)?;
+    ptx.gemm_col_bf16_tc(
+        cublas,
+        d_wbf16.as_device_ptr(),
+        d_x.as_device_ptr(),
+        d_xf16.as_device_ptr(),
+        d_wf16.as_device_ptr(),
+        d_y.as_device_ptr(),
+        m_tc,
+        n_shexp,
+        k_shexp,
+        w_stage_elems,
+        stream,
+    )?;
+    let mut got_tc_bf16 = vec![0.0f32; m_tc * n_shexp];
+    d_y.download_at_async(0, &mut got_tc_bf16, stream)?;
+    stream.synchronize()?;
+    check_rel_l2("wave_a12_col_bf16_tc_tiled", &got_tc_bf16, &ref_tc_bf16, 3e-3)?;
+
+    let dl = 256usize;
+    let fe = 512usize;
+    let nb_fe = fe / 32;
+    let up_raw = rng.mxfp4_raw(fe, dl);
+    let dn_raw = rng.mxfp4_raw(dl, fe);
+    let mut up_r4 = vec![0u8; r4_matrix_bytes(fe, dl)?];
+    repack_mxfp4_to_r4_bytes(&up_raw, fe, dl, &mut up_r4)?;
+    let cm_dn = ColMajorMxfp4WDown::from_row_major(&dn_raw, dl, fe)?;
+
+    let d_up_raw = ctx.alloc_bytes(up_raw.len())?;
+    let d_up_soa = ctx.alloc_bytes(up_raw.len())?;
+    let d_up_r4 = ctx.alloc_bytes(up_r4.len())?;
+    let d_dn_col = ctx.alloc_bytes(cm_dn.data.len())?;
+    d_up_raw.upload_async(&up_raw, stream)?;
+    ptx.repack_mxfp4_soa16(d_up_raw.as_device_ptr(), d_up_soa.as_device_ptr(), fe, dl, stream)?;
+    d_up_r4.upload_async(&up_r4, stream)?;
+    d_dn_col.upload_async(&cm_dn.data, stream)?;
+
+    let max_slots = 8usize;
+    let alias_bytes = max_slots * fe * 4 + 512 + max_slots * nb_fe * 4;
+    let d_mid_alias = ctx.alloc_bytes(alias_bytes)?;
+    let (mask_off_8, _) = moe_mid_sparse_alias_layout(max_slots, fe, d_mid_alias.bytes())
+        .ok_or("wave_a12 alias layout failed")?;
+    let d_mid_f32 = d_mid_alias.as_device_ptr();
+    let d_mid_msk = d_mid_f32 + mask_off_8 as u64;
+    let d_tmp_down = ctx.alloc_bytes(max_slots * 2 * dl * 4)?;
+    let d_desc_m1 = ctx.alloc_bytes(core::mem::size_of::<NcMoeTopKDesc>())?;
+    let d_desc_g4 = ctx.alloc_bytes(core::mem::size_of::<NcMoeGroup4Desc>())?;
+    let d_desc_g8 = ctx.alloc_bytes(core::mem::size_of::<NcMoeGroup8Desc>())?;
+    let d_nd = ctx.alloc_bytes(4)?;
+    d_nd.upload_async(&[1i32], stream)?;
+
+    for &zero_pct in &[0usize, 50, 87, 100] {
+        let mid_host = fill_sparse_relu2_vec(&mut rng, 8 * fe, zero_pct);
+        let mut mask_host = vec![0u32; 8 * nb_fe];
+        let mut union_tmp = vec![0u32; nb_fe];
+        build_relu2_sparse_masks_f32(&mid_host, 8, fe, &mut mask_host, &mut union_tmp, None)?;
+        d_mid_alias.upload_at_async(0, &mid_host, stream)?;
+        d_mid_alias.upload_at_async(mask_off_8, &mask_host, stream)?;
+
+        let mut d1 = NcMoeTopKDesc::default();
+        d1.n_hits = 2;
+        d1.up_ptrs[0] = d_up_soa.as_device_ptr();
+        d1.up_ptrs[1] = d_up_raw.as_device_ptr();
+        d1.down_ptrs[0] = d_dn_col.as_device_ptr();
+        d1.down_ptrs[1] = d_dn_col.as_device_ptr();
+        d1.weights[0] = 0.7;
+        d1.weights[1] = 0.3;
+        d_desc_m1.upload_async(&[d1], stream)?;
+        ptx.moe_topk_mxfp4_col_sparse_down(
+            d_desc_m1.as_device_ptr(),
+            d_mid_f32,
+            d_mid_msk,
+            d_tmp_down.as_device_ptr(),
+            2,
+            dl,
+            fe,
+            stream,
+        )?;
+        let mut got_m1 = vec![0.0f32; 2 * dl];
+        d_tmp_down.download_at_async(0, &mut got_m1, stream)?;
+        stream.synchronize()?;
+        let mut ref_m1 = vec![0.0f32; 2 * dl];
+        for h in 0..2 {
+            let mut row = vec![0.0f32; dl];
+            let _ = cm_dn.sparse_matvec_into(&mid_host[h * fe..(h + 1) * fe], &mut row)?;
+            for i in 0..dl {
+                ref_m1[h * dl + i] = row[i] * d1.weights[h];
+            }
+        }
+        check_sparse_vec(
+            &format!("wave_a12_m1_col_sparse_down[z={zero_pct}]"),
+            &got_m1,
+            &ref_m1,
+            zero_pct,
+            1e-4,
+        )?;
+
+        let mut g4 = NcMoeGroup4Desc::default();
+        g4.up_ptr = d_up_soa.as_device_ptr();
+        g4.down_ptr = d_dn_col.as_device_ptr();
+        g4.m_cnt = 4;
+        g4.mid_base = 0;
+        for m in 0..4 {
+            g4.tok_ids[m] = m as i32;
+            g4.slot_ids[m] = (m & 1) as i32;
+            g4.weights[m] = 0.25 + 0.1 * (m as f32);
+        }
+        d_desc_g4.upload_async(&[g4], stream)?;
+        d_tmp_down.memset_zero_async(0, 8 * dl * 4, stream)?;
+        ptx.moe_grouped4_mxfp4_col_sparse_down_devcount(
+            d_desc_g4.as_device_ptr(),
+            d_mid_f32,
+            d_mid_msk,
+            d_tmp_down.as_device_ptr(),
+            d_nd.as_device_ptr(),
+            1,
+            2,
+            dl,
+            fe,
+            stream,
+        )?;
+        let mut got_g4 = vec![0.0f32; 8 * dl];
+        d_tmp_down.download_at_async(0, &mut got_g4, stream)?;
+        stream.synchronize()?;
+        let mut ref_g4 = vec![0.0f32; 8 * dl];
+        for m in 0..4 {
+            let mut row = vec![0.0f32; dl];
+            let _ = cm_dn.sparse_matvec_into(&mid_host[m * fe..(m + 1) * fe], &mut row)?;
+            let dst_slot = (g4.tok_ids[m] as usize) * 2 + (g4.slot_ids[m] as usize);
+            for i in 0..dl {
+                ref_g4[dst_slot * dl + i] = row[i] * g4.weights[m];
+            }
+        }
+        check_sparse_vec(
+            &format!("wave_a12_g4_col_sparse_down_devcount[z={zero_pct}]"),
+            &got_g4,
+            &ref_g4,
+            zero_pct,
+            1e-4,
+        )?;
+
+        let mut g8 = NcMoeGroup8Desc::default();
+        g8.up_ptr = d_up_soa.as_device_ptr();
+        g8.down_ptr = d_dn_col.as_device_ptr();
+        g8.m_cnt = 7;
+        g8.mid_base = 0;
+        for m in 0..7 {
+            g8.tok_ids[m] = m as i32;
+            g8.slot_ids[m] = (m & 1) as i32;
+            g8.weights[m] = 0.2 + 0.08 * (m as f32);
+        }
+        d_desc_g8.upload_async(&[g8], stream)?;
+        d_tmp_down.memset_zero_async(0, 14 * dl * 4, stream)?;
+        ptx.moe_grouped8_mxfp4_col_sparse_down_devcount(
+            d_desc_g8.as_device_ptr(),
+            d_mid_f32,
+            d_mid_msk,
+            d_tmp_down.as_device_ptr(),
+            d_nd.as_device_ptr(),
+            1,
+            2,
+            dl,
+            fe,
+            stream,
+        )?;
+        let mut got_g8 = vec![0.0f32; 14 * dl];
+        d_tmp_down.download_at_async(0, &mut got_g8, stream)?;
+        stream.synchronize()?;
+        let mut ref_g8 = vec![0.0f32; 14 * dl];
+        for m in 0..7 {
+            let mut row = vec![0.0f32; dl];
+            let _ = cm_dn.sparse_matvec_into(&mid_host[m * fe..(m + 1) * fe], &mut row)?;
+            let dst_slot = (g8.tok_ids[m] as usize) * 2 + (g8.slot_ids[m] as usize);
+            for i in 0..dl {
+                ref_g8[dst_slot * dl + i] = row[i] * g8.weights[m];
+            }
+        }
+        check_sparse_vec(
+            &format!("wave_a12_g8_col_sparse_down_devcount[z={zero_pct}]"),
+            &got_g8,
+            &ref_g8,
+            zero_pct,
+            1e-4,
+        )?;
+    }
+
+    let z_m8 = rng.vec_f32(8 * dl, 0.5);
+    let d_z = ctx.alloc_bytes(8 * dl * 4)?;
+    let d_z_q8 = ctx.alloc_bytes(8 * (dl / 32) * NC_BLOCK_Q8_1_BYTES)?;
+    d_z.upload_async(&z_m8, stream)?;
+    ptx.quantize_q8_1(d_z.as_device_ptr(), d_z_q8.as_device_ptr(), 8, dl, stream)?;
+    let up_r4_mat = Mxfp4R4Matrix::from_row_major(&up_raw, fe, dl)?;
+
+    let mut g8_q8 = NcMoeGroup8Desc::default();
+    g8_q8.up_ptr = d_up_soa.as_device_ptr();
+    g8_q8.down_ptr = d_dn_col.as_device_ptr();
+    g8_q8.m_cnt = 6;
+    g8_q8.mid_base = 0;
+    for m in 0..6 {
+        g8_q8.tok_ids[m] = m as i32;
+        g8_q8.slot_ids[m] = 0;
+        g8_q8.weights[m] = 0.5;
+    }
+    d_desc_g8.upload_async(&[g8_q8], stream)?;
+    let d_mid_q8 = ctx.alloc_bytes(8 * nb_fe * NC_BLOCK_Q8_1_BYTES)?;
+    ptx.moe_grouped8_mxfp4_up_relu2_q8(
+        d_desc_g8.as_device_ptr(),
+        d_z_q8.as_device_ptr(),
+        d_mid_q8.as_device_ptr(),
+        1,
+        fe,
+        dl,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        true,
+        stream,
+    )?;
+    d_tmp_down.memset_zero_async(0, 6 * dl * 4, stream)?;
+    ptx.moe_grouped8_mxfp4_col_down_q8_det(
+        d_desc_g8.as_device_ptr(),
+        d_mid_q8.as_device_ptr(),
+        d_tmp_down.as_device_ptr(),
+        1,
+        1,
+        dl,
+        fe,
+        stream,
+    )?;
+    let mut got_g8_q8 = vec![0.0f32; 6 * dl];
+    d_tmp_down.download_at_async(0, &mut got_g8_q8, stream)?;
+    ptx.moe_grouped8_mxfp4_up_relu2_sparse(
+        d_desc_g8.as_device_ptr(),
+        d_z_q8.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        1,
+        fe,
+        dl,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        true,
+        stream,
+    )?;
+    d_tmp_down.memset_zero_async(0, 6 * dl * 4, stream)?;
+    ptx.moe_grouped8_mxfp4_col_sparse_down(
+        d_desc_g8.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        d_tmp_down.as_device_ptr(),
+        1,
+        1,
+        dl,
+        fe,
+        stream,
+    )?;
+    let mut got_g8_sp = vec![0.0f32; 6 * dl];
+    d_tmp_down.download_at_async(0, &mut got_g8_sp, stream)?;
+    stream.synchronize()?;
+
+    let mut d1_chain = NcMoeTopKDesc::default();
+    d1_chain.n_hits = 1;
+    d1_chain.up_ptrs[0] = d_up_soa.as_device_ptr();
+    d1_chain.down_ptrs[0] = d_dn_col.as_device_ptr();
+    d1_chain.weights[0] = 0.5;
+    d_desc_m1.upload_async(&[d1_chain], stream)?;
+    ptx.moe_topk_mxfp4_up_relu2_sparse(
+        d_desc_m1.as_device_ptr(),
+        d_z_q8.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        1,
+        fe,
+        dl,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        true,
+        stream,
+    )?;
+    ptx.moe_topk_mxfp4_col_sparse_down(
+        d_desc_m1.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        d_tmp_down.as_device_ptr(),
+        1,
+        dl,
+        fe,
+        stream,
+    )?;
+    let mut got_m1_soa_chain = vec![0.0f32; dl];
+    d_tmp_down.download_at_async(0, &mut got_m1_soa_chain, stream)?;
+    d1_chain.up_ptrs[0] = d_up_raw.as_device_ptr();
+    d_desc_m1.upload_async(&[d1_chain], stream)?;
+    ptx.moe_topk_mxfp4_up_relu2_sparse(
+        d_desc_m1.as_device_ptr(),
+        d_z_q8.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        1,
+        fe,
+        dl,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        false,
+        stream,
+    )?;
+    ptx.moe_topk_mxfp4_col_sparse_down(
+        d_desc_m1.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        d_tmp_down.as_device_ptr(),
+        1,
+        dl,
+        fe,
+        stream,
+    )?;
+    let mut got_m1_raw_chain = vec![0.0f32; dl];
+    d_tmp_down.download_at_async(0, &mut got_m1_raw_chain, stream)?;
+
+    let mut g4_chain = NcMoeGroup4Desc::default();
+    g4_chain.up_ptr = d_up_soa.as_device_ptr();
+    g4_chain.down_ptr = d_dn_col.as_device_ptr();
+    g4_chain.m_cnt = 4;
+    g4_chain.mid_base = 0;
+    for m in 0..4 {
+        g4_chain.tok_ids[m] = m as i32;
+        g4_chain.slot_ids[m] = 0;
+        g4_chain.weights[m] = 0.5;
+    }
+    d_desc_g4.upload_async(&[g4_chain], stream)?;
+    ptx.moe_grouped4_mxfp4_up_relu2_sparse_devcount(
+        d_desc_g4.as_device_ptr(),
+        d_z_q8.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        d_nd.as_device_ptr(),
+        1,
+        fe,
+        dl,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        true,
+        stream,
+    )?;
+    d_tmp_down.memset_zero_async(0, 4 * dl * 4, stream)?;
+    ptx.moe_grouped4_mxfp4_col_sparse_down(
+        d_desc_g4.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        d_tmp_down.as_device_ptr(),
+        1,
+        1,
+        dl,
+        fe,
+        stream,
+    )?;
+    let mut got_g4_soa_chain = vec![0.0f32; 4 * dl];
+    d_tmp_down.download_at_async(0, &mut got_g4_soa_chain, stream)?;
+    g4_chain.up_ptr = d_up_raw.as_device_ptr();
+    d_desc_g4.upload_async(&[g4_chain], stream)?;
+    ptx.moe_grouped4_mxfp4_up_relu2_sparse(
+        d_desc_g4.as_device_ptr(),
+        d_z_q8.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        1,
+        fe,
+        dl,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        false,
+        stream,
+    )?;
+    d_tmp_down.memset_zero_async(0, 4 * dl * 4, stream)?;
+    ptx.moe_grouped4_mxfp4_col_sparse_down_devcount(
+        d_desc_g4.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        d_tmp_down.as_device_ptr(),
+        d_nd.as_device_ptr(),
+        1,
+        1,
+        dl,
+        fe,
+        stream,
+    )?;
+    let mut got_g4_raw_chain = vec![0.0f32; 4 * dl];
+    d_tmp_down.download_at_async(0, &mut got_g4_raw_chain, stream)?;
+
+    g8_q8.up_ptr = d_up_raw.as_device_ptr();
+    d_desc_g8.upload_async(&[g8_q8], stream)?;
+    ptx.moe_grouped8_mxfp4_up_relu2_sparse_devcount(
+        d_desc_g8.as_device_ptr(),
+        d_z_q8.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        d_nd.as_device_ptr(),
+        1,
+        fe,
+        dl,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        false,
+        stream,
+    )?;
+    d_tmp_down.memset_zero_async(0, 6 * dl * 4, stream)?;
+    ptx.moe_grouped8_mxfp4_col_sparse_down_devcount(
+        d_desc_g8.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        d_tmp_down.as_device_ptr(),
+        d_nd.as_device_ptr(),
+        1,
+        1,
+        dl,
+        fe,
+        stream,
+    )?;
+    let mut got_g8_raw_chain = vec![0.0f32; 6 * dl];
+    d_tmp_down.download_at_async(0, &mut got_g8_raw_chain, stream)?;
+    stream.synchronize()?;
+
+    let mut ref_g8_chain = vec![0.0f32; 6 * dl];
+    let mut z_q8_buf = vec![BlockQ8_1::default(); dl / 32];
+    let mut mid_cpu = vec![0.0f32; fe];
+    let mut dn_cpu = vec![0.0f32; dl];
+    for m in 0..6 {
+        quantize_row_q8_1_scalar(&z_m8[m * dl..(m + 1) * dl], &mut z_q8_buf)?;
+        up_r4_mat.matvec_q8_1(&z_q8_buf, &mut mid_cpu)?;
+        for v in &mut mid_cpu {
+            *v = relu2_tanh_clamp_f32(*v, NEMOCHONK_RELU2_TANH_CLAMP);
+        }
+        let _ = cm_dn.sparse_matvec_into(&mid_cpu, &mut dn_cpu)?;
+        for i in 0..dl {
+            ref_g8_chain[m * dl + i] = dn_cpu[i] * 0.5;
+        }
+    }
+    check_rel_l2("wave_a12_m1_soa_sparse_chain_vs_cpu", &got_m1_soa_chain, &ref_g8_chain[..dl], 3e-3)?;
+    check_rel_l2("wave_a12_m1_raw_sparse_chain_vs_cpu", &got_m1_raw_chain, &ref_g8_chain[..dl], 3e-3)?;
+    check_rel_l2("wave_a12_g4_soa_sparse_chain_vs_cpu", &got_g4_soa_chain, &ref_g8_chain[..4 * dl], 3e-3)?;
+    check_rel_l2("wave_a12_g4_raw_sparse_chain_vs_cpu", &got_g4_raw_chain, &ref_g8_chain[..4 * dl], 3e-3)?;
+    check_rel_l2("wave_a12_g8_soa_sparse_chain_vs_cpu", &got_g8_sp, &ref_g8_chain, 3e-3)?;
+    check_rel_l2("wave_a12_g8_raw_sparse_chain_vs_cpu", &got_g8_raw_chain, &ref_g8_chain, 3e-3)?;
+    check_rel_l2("wave_a12_g8_col_down_q8_det_vs_cpu", &got_g8_q8, &ref_g8_chain, 2e-2)?;
+
+    let co_toks = [0i32, 2, 3, 5, 7];
+    let co_wts = [0.6f32, 0.4, 0.5, 0.3, 0.7];
+    let d_co_toks = ctx.alloc_bytes(co_toks.len() * 4)?;
+    let d_co_wts = ctx.alloc_bytes(co_wts.len() * 4)?;
+    let d_co_y = ctx.alloc_bytes(8 * dl * 4)?;
+    d_co_toks.upload_async(&co_toks, stream)?;
+    d_co_wts.upload_async(&co_wts, stream)?;
+    let init_y = rng.vec_f32(8 * dl, 0.2);
+    d_co_y.upload_async(&init_y, stream)?;
+    ptx.moe_coexec_r4_up_relu2_sparse(
+        d_up_r4.as_device_ptr(),
+        d_z_q8.as_device_ptr(),
+        d_co_toks.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        co_toks.len(),
+        fe,
+        dl,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        stream,
+    )?;
+    ptx.moe_coexec_col_sparse_down_det(
+        d_dn_col.as_device_ptr(),
+        d_mid_f32,
+        d_mid_msk,
+        d_co_wts.as_device_ptr(),
+        d_co_toks.as_device_ptr(),
+        d_co_y.as_device_ptr(),
+        co_toks.len(),
+        dl,
+        fe,
+        true,
+        stream,
+    )?;
+    let mut got_co = vec![0.0f32; 8 * dl];
+    d_co_y.download_async(&mut got_co, stream)?;
+    stream.synchronize()?;
+    let mut ref_co = init_y;
+    for (idx, &t) in co_toks.iter().enumerate() {
+        let tu = t as usize;
+        quantize_row_q8_1_scalar(&z_m8[tu * dl..(tu + 1) * dl], &mut z_q8_buf)?;
+        up_r4_mat.matvec_q8_1(&z_q8_buf, &mut mid_cpu)?;
+        for v in &mut mid_cpu {
+            *v = relu2_tanh_clamp_f32(*v, NEMOCHONK_RELU2_TANH_CLAMP);
+        }
+        let _ = cm_dn.sparse_matvec_into(&mid_cpu, &mut dn_cpu)?;
+        for i in 0..dl {
+            ref_co[tu * dl + i] += dn_cpu[i] * co_wts[idx];
+        }
+    }
+    check_rel_l2("wave_a12_coexec_r4_col_sparse_down_add", &got_co, &ref_co, 3e-3)?;
+
+    let g_d = 128usize;
+    let g_h = 2usize;
+    let g_dk = 64usize;
+    let g_dv = 32usize;
+    let g_r = 2usize;
+    let g_dconv = 4usize;
+    let g_inner = g_h * g_dv;
+    let g_q = g_h * g_dk;
+    let g_k = g_r * g_h * g_dk;
+    let g_v = g_r * g_h * g_dv;
+    let g_ch = g_q + g_k + g_v;
+    let mut g_cfg = NemoChonkConfig::official_nano_95b();
+    g_cfg.n_layer = 1;
+    g_cfg.n_layer_nextn = 0;
+    g_cfg.n_embd = g_d;
+    g_cfg.ssm_group_count = g_h;
+    g_cfg.ssm_time_step_rank = g_h;
+    g_cfg.ssm_state_size = g_dk;
+    g_cfg.ssm_inner_size = g_inner;
+    g_cfg.ssm_num_householder = g_r;
+    g_cfg.ssm_conv_kernel = g_dconv;
+    g_cfg.ssm_decay_min = -20.0;
+    g_cfg.n_head_kv_per_layer = vec![0];
+    g_cfg.feed_forward_length = vec![0];
+    g_cfg.expert_feed_forward_length = vec![0];
+    let gw = GdpCpuWeights {
+        attn_q: rng.bf16_matrix(g_q, g_d, 0.08),
+        attn_k: rng.bf16_matrix(g_k, g_d, 0.08),
+        attn_v: rng.bf16_matrix(g_v, g_d, 0.08),
+        attn_output: rng.bf16_matrix(g_d, g_inner, 0.08),
+        attn_gate: rng.bf16_matrix(g_inner, g_d, 0.08),
+        ssm_conv1d: rng.vec_f32(g_dconv * g_ch, 0.15),
+        ssm_alpha: rng.bf16_matrix(g_h, g_d, 0.08),
+        ssm_beta: rng.bf16_matrix(g_r * g_h, g_d, 0.08),
+        ssm_a: vec![-0.4, -0.6],
+        ssm_dt_bias: vec![0.15, -0.05],
+        ssm_norm: rng.vec_f32(g_inner, 0.5),
+    };
+    let mut g_cpu_st = GdpLayerState::new(g_h, g_dk, g_dv, g_dconv, g_ch)?;
+    let d_gwq = ctx.alloc_bytes(gw.attn_q.raw.len())?;
+    let d_gwk = ctx.alloc_bytes(gw.attn_k.raw.len())?;
+    let d_gwv = ctx.alloc_bytes(gw.attn_v.raw.len())?;
+    let d_gwo = ctx.alloc_bytes(gw.attn_output.raw.len())?;
+    let d_gwg = ctx.alloc_bytes(gw.attn_gate.raw.len())?;
+    let d_gwa = ctx.alloc_bytes(gw.ssm_alpha.raw.len())?;
+    let d_gwb = ctx.alloc_bytes(gw.ssm_beta.raw.len())?;
+    let d_gcw = ctx.alloc_bytes(gw.ssm_conv1d.len() * 4)?;
+    let d_gsa = ctx.alloc_bytes(gw.ssm_a.len() * 4)?;
+    let d_gdt = ctx.alloc_bytes(gw.ssm_dt_bias.len() * 4)?;
+    let d_gsn = ctx.alloc_bytes(gw.ssm_norm.len() * 4)?;
+    d_gwq.upload_async(&gw.attn_q.raw, stream)?;
+    d_gwk.upload_async(&gw.attn_k.raw, stream)?;
+    d_gwv.upload_async(&gw.attn_v.raw, stream)?;
+    d_gwo.upload_async(&gw.attn_output.raw, stream)?;
+    d_gwg.upload_async(&gw.attn_gate.raw, stream)?;
+    d_gwa.upload_async(&gw.ssm_alpha.raw, stream)?;
+    d_gwb.upload_async(&gw.ssm_beta.raw, stream)?;
+    d_gcw.upload_async(&gw.ssm_conv1d, stream)?;
+    d_gsa.upload_async(&gw.ssm_a, stream)?;
+    d_gdt.upload_async(&gw.ssm_dt_bias, stream)?;
+    d_gsn.upload_async(&gw.ssm_norm, stream)?;
+    let d_gcst = ctx.alloc_bytes((g_dconv - 1) * g_ch * 4)?;
+    let d_gsst = ctx.alloc_bytes(g_h * g_dv * g_dk * 4)?;
+    d_gcst.memset_zero_async(0, d_gcst.bytes(), stream)?;
+    d_gsst.memset_zero_async(0, d_gsst.bytes(), stream)?;
+    let d_gx = ctx.alloc_bytes(g_d * 4)?;
+    let d_gq = ctx.alloc_bytes(g_q * 4)?;
+    let d_gk = ctx.alloc_bytes(g_k * 4)?;
+    let d_gv = ctx.alloc_bytes(g_v * 4)?;
+    let d_gmix = ctx.alloc_bytes(g_ch * 4)?;
+    let d_ga = ctx.alloc_bytes(g_h * 4)?;
+    let d_gb = ctx.alloc_bytes(g_r * g_h * 4)?;
+    let d_gg = ctx.alloc_bytes(g_inner * 4)?;
+    let d_ggo = ctx.alloc_bytes(g_inner * 4)?;
+    let d_gout = ctx.alloc_bytes(g_d * 4)?;
+    for step in 0..3usize {
+        let x = rng.vec_f32(g_d, 0.35);
+        let mut cpu_o = vec![0.0f32; g_d];
+        gdp_step_cpu(&g_cfg, &gw, &mut g_cpu_st, &x, &mut cpu_o)?;
+        d_gx.upload_async(&x, stream)?;
+        ptx.gemv_bf16(d_gwq.as_device_ptr(), d_gx.as_device_ptr(), d_gq.as_device_ptr(), 1, g_q, g_d, stream)?;
+        ptx.gemv_bf16(d_gwk.as_device_ptr(), d_gx.as_device_ptr(), d_gk.as_device_ptr(), 1, g_k, g_d, stream)?;
+        ptx.gemv_bf16(d_gwv.as_device_ptr(), d_gx.as_device_ptr(), d_gv.as_device_ptr(), 1, g_v, g_d, stream)?;
+        ptx.gemv_bf16(d_gwa.as_device_ptr(), d_gx.as_device_ptr(), d_ga.as_device_ptr(), 1, g_h, g_d, stream)?;
+        ptx.gemv_bf16(d_gwb.as_device_ptr(), d_gx.as_device_ptr(), d_gb.as_device_ptr(), 1, g_r * g_h, g_d, stream)?;
+        ptx.gemv_bf16(d_gwg.as_device_ptr(), d_gx.as_device_ptr(), d_gg.as_device_ptr(), 1, g_inner, g_d, stream)?;
+        ptx.gdp_conv1d_silu(
+            d_gq.as_device_ptr(),
+            d_gk.as_device_ptr(),
+            d_gv.as_device_ptr(),
+            d_gcw.as_device_ptr(),
+            d_gcst.as_device_ptr(),
+            d_gmix.as_device_ptr(),
+            0,
+            1,
+            1,
+            g_q,
+            g_k,
+            g_v,
+            stream,
+        )?;
+        ptx.gdp_step_fused(
+            d_gmix.as_device_ptr(),
+            d_ga.as_device_ptr(),
+            d_gb.as_device_ptr(),
+            d_gdt.as_device_ptr(),
+            d_gsa.as_device_ptr(),
+            d_gg.as_device_ptr(),
+            d_gsn.as_device_ptr(),
+            d_gsst.as_device_ptr(),
+            d_ggo.as_device_ptr(),
+            0,
+            1,
+            1,
+            g_h,
+            g_dk,
+            g_dv,
+            g_r,
+            g_cfg.ssm_decay_min,
+            NEMOCHONK_DEFAULT_L2_EPS,
+            g_cfg.rms_eps,
+            stream,
+        )?;
+        ptx.gemv_bf16(d_gwo.as_device_ptr(), d_ggo.as_device_ptr(), d_gout.as_device_ptr(), 1, g_d, g_inner, stream)?;
+        let mut gpu_o = vec![0.0f32; g_d];
+        d_gout.download_async(&mut gpu_o, stream)?;
+        stream.synchronize()?;
+        check_rel_l2(&format!("wave_a12_gdp_generic_inv_dv[step={step}]"), &gpu_o, &cpu_o, 5e-4)?;
+    }
+
+    Ok(())
+}
+
+fn test_wave_a12_legacy_ab_toggle() -> Result<(), String> {
+    let cpu_model = build_synthetic_e2e_model()?;
+    let legacy_cfg = NemoChonkRuntimeConfig {
+        deterministic: true,
+        vcache_max_swaps: 0,
+        cpu_threads: 2,
+        max_context: 64,
+        max_slots: 2,
+        mtp_draft_depth: 0,
+        kv_quant: NemoChonkKvQuant::F16,
+        use_cuda_graphs: false,
+        sparse_wdown: false,
+        ..NemoChonkRuntimeConfig::default()
+    };
+    let sparse_cfg = NemoChonkRuntimeConfig {
+        sparse_wdown: true,
+        ..legacy_cfg.clone()
+    };
+    let mut legacy_rt = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, legacy_cfg)?;
+    let mut sparse_rt = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, sparse_cfg)?;
+    let _ = legacy_rt.set_vcache_swaps_frozen(true);
+    let _ = sparse_rt.set_vcache_swaps_frozen(true);
+    let mut cpu_st = NemoChonkState::new(&cpu_model.cfg, 64)?;
+    for (step, &tok) in [3u32, 11, 29, 7].iter().enumerate() {
+        let cpu_res = forward_token_cpu_with_opts(
+            &cpu_model,
+            &mut cpu_st,
+            tok,
+            CpuMoePrecision::ExactF32,
+            None,
+        )?;
+        let leg_res = legacy_rt.forward_token_with_trace(0, tok, false)?;
+        let sp_res = sparse_rt.forward_token_with_trace(0, tok, false)?;
+        check_rel_l2(
+            &format!("wave_a12_ab_legacy_vs_cpu[step={step}]"),
+            &leg_res.logits,
+            &cpu_res.logits,
+            2.5e-2,
+        )?;
+        check_rel_l2(
+            &format!("wave_a12_ab_sparse_vs_cpu[step={step}]"),
+            &sp_res.logits,
+            &cpu_res.logits,
+            2.5e-2,
+        )?;
+        check_rel_l2(
+            &format!("wave_a12_ab_sparse_vs_legacy[step={step}]"),
+            &sp_res.logits,
+            &leg_res.logits,
+            2.5e-2,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     validate_smem_caps()?;
     let info = {
@@ -4534,6 +5486,7 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
         test_wave_a9_compact_logits_z(&ctx, &ptx, &stream)?;
         test_wave_a9_steer_moe_router(&ctx, &ptx, &stream)?;
         test_wave_a10_hist1024(&ctx, &ptx, &stream)?;
+        test_wave_a12_sparse_wdown(&ctx, &ptx, &cublas, &stream)?;
         stream.synchronize()?;
         info
     };
@@ -4541,9 +5494,10 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     test_synthetic_e2e_lora_gpu_vs_cpu()?;
     test_layer_major_span_vs_chunk()?;
     test_whole_graph_vs_eager()?;
+    test_wave_a12_legacy_ab_toggle()?;
 
     println!(
-        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+wave_a4_q4k_shortlist_cache_prior_grouped4_coexec_span+wave_a9_engram_gate_inject+wave_a9_compact_logits_z+wave_a9_steer_moe_router+wave_a10_hist1024+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify+layer_major_span_vs_chunk+whole_graph_vs_eager",
+        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+wave_a4_q4k_shortlist_cache_prior_grouped4_coexec_span+wave_a9_engram_gate_inject+wave_a9_compact_logits_z+wave_a9_steer_moe_router+wave_a10_hist1024+wave_a12_sparse_wdown+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify+layer_major_span_vs_chunk+whole_graph_vs_eager+wave_a12_ab_toggle",
         info.name, info.cc_major, info.cc_minor, info.sms
     );
     Ok(())

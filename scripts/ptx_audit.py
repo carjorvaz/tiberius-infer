@@ -178,6 +178,15 @@ class SassUrStats:
     def uniform_inst_pct(self) -> float:
         return (100.0 * self.uniform_insts / self.total_insts) if self.total_insts > 0 else 0.0
 
+    @property
+    def occupancy_pct(self) -> float:
+        regs = self.regs_ptxas if self.regs_ptxas > 0 else self.r_used
+        if regs <= 0:
+            return 100.0
+        regs_aligned = ((regs + 7) // 8) * 8
+        warps_per_smsp = min(8, 512 // max(8, regs_aligned))
+        return (100.0 * (4 * warps_per_smsp)) / 32.0
+
 
 @dataclass
 class AuditFinding:
@@ -1376,6 +1385,7 @@ def audit_ptx_sass_ur(
                             "regs_ptxas": k.regs_ptxas,
                             "ur_used": k.ur_used,
                             "uniform_inst_pct": round(k.uniform_inst_pct, 2),
+                            "occupancy_pct": round(k.occupancy_pct, 2),
                             "uniform_insts": k.uniform_insts,
                             "total_insts": k.total_insts,
                             "spill_stores": k.spill_stores,
@@ -1572,6 +1582,44 @@ def run_self_test() -> int:
         )
         rep_war_ok = audit_ptx_file(war_fixed_ok)
         assert rep_war_ok.ok, f"expected disjoint-slot / indexed / tid0-guarded PTX to pass: {rep_war_ok.errors}"
+
+        ptx88_ok = root / "ti_ptxgen_88.ptx"
+        ptx88_ok.write_text(
+            ".version 8.8\n"
+            ".target sm_75\n"
+            ".address_size 64\n"
+            ".visible .entry k_ptxgen_demo(.param .u64 p0) {\n"
+            "  .reg .u32 %r<4>;\n"
+            "  .reg .u64 %rd<2>;\n"
+            "  ld.param.u64 %rd0, [p0];\n"
+            "  ld.acquire.gpu.global.u32 %r0, [%rd0];\n"
+            "  st.release.gpu.global.u32 [%rd0], %r0;\n"
+            "  atom.acq_rel.gpu.global.add.u32 %r1, [%rd0], 1;\n"
+            "  bar.warp.sync 0xffffffff;\n"
+            "  ret;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_ptx88 = audit_ptx_file(ptx88_ok)
+        assert rep_ptx88.ok, f"expected PTX 8.8 sm_75 acquire/release/warp-sync to pass: {rep_ptx88.errors}"
+        occ_demo = SassUrStats(
+            name="k_occ",
+            r_used=64,
+            ur_used=8,
+            total_insts=100,
+            uniform_insts=25,
+            regs_ptxas=64,
+        )
+        assert occ_demo.occupancy_pct == 100.0, occ_demo.occupancy_pct
+        occ_low = SassUrStats(
+            name="k_occ_low",
+            r_used=255,
+            ur_used=12,
+            total_insts=100,
+            uniform_insts=20,
+            regs_ptxas=255,
+        )
+        assert occ_low.occupancy_pct == 25.0, occ_low.occupancy_pct
 
         war_vec_bad = root / "war_vec_bad.ptx"
         war_vec_bad.write_text(
@@ -1885,11 +1933,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for rep in ur_reports:
                 pname = Path(rep["path"]).name
                 print(f"=== SASS UR/R report: {pname} ({len(rep['kernels'])} kernels) ===")
-                print(f"{'kernel':<56} {'R':>4} {'UR':>4} {'uni%':>6} {'stB':>5} {'ldB':>5}")
+                print(f"{'kernel':<56} {'R':>4} {'UR':>4} {'uni%':>6} {'occ%':>6} {'stB':>5} {'ldB':>5}")
                 for k in rep["kernels"]:
                     print(
                         f"{k['name']:<56} {k['regs_ptxas']:>4} {k['ur_used']:>4} "
-                        f"{k['uniform_inst_pct']:>6.1f} {k['spill_stores']:>5} {k['spill_loads']:>5}"
+                        f"{k['uniform_inst_pct']:>6.1f} {k['occupancy_pct']:>6.1f} {k['spill_stores']:>5} {k['spill_loads']:>5}"
                     )
 
     if args.audit_sources is not None:

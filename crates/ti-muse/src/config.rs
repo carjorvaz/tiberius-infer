@@ -1,4 +1,39 @@
+use std::path::PathBuf;
+
 use ti_format::gguf::{GgmlType, GgufArray, GgufModel, GgufValue};
+
+pub const MUSE_LORA_MAX_RANK: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MuseLoraTarget {
+    AttnQ,
+    AttnK,
+    AttnV,
+    AttnGate,
+    AttnOutput,
+    FfnGate,
+    FfnUp,
+    FfnDown,
+}
+
+pub fn parse_muse_lora_target(base_name: &str) -> Option<(usize, MuseLoraTarget)> {
+    let rest = base_name.strip_prefix("blk.")?;
+    let dot = rest.find('.')?;
+    let layer_idx = rest[..dot].parse::<usize>().ok()?;
+    let tail = &rest[dot + 1..];
+    let target = match tail {
+        "attn_q.weight" | "attn_q" => MuseLoraTarget::AttnQ,
+        "attn_k.weight" | "attn_k" => MuseLoraTarget::AttnK,
+        "attn_v.weight" | "attn_v" => MuseLoraTarget::AttnV,
+        "attn_gate.weight" | "attn_gate" => MuseLoraTarget::AttnGate,
+        "attn_output.weight" | "attn_output" => MuseLoraTarget::AttnOutput,
+        "ffn_gate.weight" | "ffn_gate" => MuseLoraTarget::FfnGate,
+        "ffn_up.weight" | "ffn_up" => MuseLoraTarget::FfnUp,
+        "ffn_down.weight" | "ffn_down" => MuseLoraTarget::FfnDown,
+        _ => return None,
+    };
+    Some((layer_idx, target))
+}
 
 pub const MUSE_DEFAULT_LAYERS: usize = 52;
 pub const MUSE_DEFAULT_HIDDEN: usize = 6656;
@@ -762,6 +797,8 @@ pub struct MuseRuntimeConfig {
     pub enable_cuda_graphs: bool,
     pub deterministic: bool,
     pub hist1024_sampling: bool,
+    pub lora_path: Option<PathBuf>,
+    pub enable_ptxgen: bool,
 }
 
 impl Default for MuseRuntimeConfig {
@@ -777,6 +814,8 @@ impl Default for MuseRuntimeConfig {
             enable_cuda_graphs: true,
             deterministic: false,
             hist1024_sampling: false,
+            lora_path: None,
+            enable_ptxgen: false,
         }
     }
 }
@@ -799,16 +838,44 @@ impl MuseRuntimeConfig {
         }
     }
 
+    pub fn parse_ptxgen_env_with<F>(mut get: F) -> Result<bool, String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let Some(raw) = get("TI_PTXGEN") else {
+            return Ok(false);
+        };
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "" | "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid TI_PTXGEN={raw:?} (expected 1|0|true|false|on|off)"
+            )),
+        }
+    }
+
     pub fn hist1024_from_env() -> Result<bool, String> {
         Self::parse_hist1024_env_with(|k| std::env::var(k).ok())
     }
 
-    pub fn from_env_with<F>(get: F) -> Result<Self, String>
+    pub fn ptxgen_from_env() -> Result<bool, String> {
+        Self::parse_ptxgen_env_with(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_env_with<F>(mut get: F) -> Result<Self, String>
     where
         F: FnMut(&str) -> Option<String>,
     {
         let mut cfg = Self::default();
-        cfg.hist1024_sampling = Self::parse_hist1024_env_with(get)?;
+        cfg.hist1024_sampling = Self::parse_hist1024_env_with(&mut get)?;
+        cfg.enable_ptxgen = Self::parse_ptxgen_env_with(&mut get)?;
+        if let Some(raw) = get("TI_MUSE_LORA") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.lora_path = Some(PathBuf::from(trimmed));
+            }
+        }
         Ok(cfg)
     }
 

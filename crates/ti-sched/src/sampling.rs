@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 pub const COMPACT_LOGITS_DEFAULT_CAP: usize = 4096;
 pub const COMPACT_LOGITS_WITH_Z_MARGIN_SCALE: f32 = 12.0;
+pub const CONTRASTIVE_BETA_MAX: f32 = 10.0;
+pub const CONTRASTIVE_PROB_FLOOR: f32 = 1e-6;
 
 #[derive(Clone, Debug)]
 pub struct SamplingParams {
@@ -14,6 +16,7 @@ pub struct SamplingParams {
     pub repetition_penalty: f32,
     pub presence_penalty: f32,
     pub frequency_penalty: f32,
+    pub contrastive_beta: f32,
 }
 
 impl Default for SamplingParams {
@@ -28,6 +31,7 @@ impl Default for SamplingParams {
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
+            contrastive_beta: 0.0,
         }
     }
 }
@@ -50,6 +54,11 @@ impl SamplingParams {
     #[inline]
     pub fn has_penalties(&self) -> bool {
         self.has_repetition_penalty() || self.has_presence_or_frequency_penalty()
+    }
+
+    #[inline]
+    pub fn has_contrastive_beta(&self) -> bool {
+        self.contrastive_beta.is_finite() && self.contrastive_beta > 0.0
     }
 }
 
@@ -1310,8 +1319,165 @@ pub fn specinfer_verify_step(
     params: &SamplingParams,
     rng_state: &mut u64,
 ) -> (bool, i32) {
-    let p_vec = compute_target_probs(target_logits, params);
+    let p_vec = if params.has_contrastive_beta() {
+        let adjusted =
+            apply_contrastive_draft_candidate(target_logits, draft, params.contrastive_beta);
+        compute_target_probs(&adjusted, params)
+    } else {
+        compute_target_probs(target_logits, params)
+    };
     specinfer_verify_step_probs(&p_vec, draft, rng_state)
+}
+
+pub fn apply_contrastive_logits_in_place(
+    target_logits: &mut [f32],
+    draft_logits: &[f32],
+    beta: f32,
+) {
+    if !beta.is_finite() || beta <= 0.0 || target_logits.is_empty() || draft_logits.is_empty() {
+        return;
+    }
+    let n = target_logits.len().min(draft_logits.len());
+    for i in 0..n {
+        let t = target_logits[i];
+        let d = draft_logits[i];
+        if t.is_finite() && d.is_finite() {
+            target_logits[i] = t - beta * d;
+        }
+    }
+}
+
+pub fn apply_contrastive_logits(
+    target_logits: &[f32],
+    draft_logits: &[f32],
+    beta: f32,
+) -> Vec<f32> {
+    let mut out = target_logits.to_vec();
+    apply_contrastive_logits_in_place(&mut out, draft_logits, beta);
+    out
+}
+
+pub fn apply_contrastive_draft_candidate_in_place(
+    target_logits: &mut [f32],
+    draft: &DraftCandidate,
+    beta: f32,
+) {
+    if !beta.is_finite() || beta <= 0.0 || target_logits.is_empty() {
+        return;
+    }
+    let vocab = target_logits.len();
+    let mut valid_count = 0usize;
+    let mut min_q = f32::INFINITY;
+    for &(id, q) in &draft.q_dist {
+        if id >= 0 && (id as usize) < vocab && q.is_finite() && q > 0.0 {
+            valid_count += 1;
+            if q < min_q {
+                min_q = q;
+            }
+        }
+    }
+    if valid_count >= 2 {
+        let floor_ln = min_q.max(CONTRASTIVE_PROB_FLOOR).ln();
+        for &(id, q) in &draft.q_dist {
+            if id >= 0 && (id as usize) < vocab && q.is_finite() && q > 0.0 {
+                let idx = id as usize;
+                let t = target_logits[idx];
+                if t.is_finite() {
+                    let rel_log_q = (q.max(CONTRASTIVE_PROB_FLOOR).ln() - floor_ln).max(0.0);
+                    target_logits[idx] = t - beta * rel_log_q;
+                }
+            }
+        }
+    } else if valid_count == 1 {
+        for &(id, q) in &draft.q_dist {
+            if id >= 0 && (id as usize) < vocab && q.is_finite() && q > 0.0 {
+                let idx = id as usize;
+                let t = target_logits[idx];
+                if t.is_finite() {
+                    target_logits[idx] = t - beta * q.min(1.0);
+                }
+                break;
+            }
+        }
+    } else if draft.token_id >= 0 && (draft.token_id as usize) < vocab {
+        let idx = draft.token_id as usize;
+        let t = target_logits[idx];
+        if t.is_finite() {
+            target_logits[idx] = t - beta;
+        }
+    }
+}
+
+pub fn apply_contrastive_draft_candidate(
+    target_logits: &[f32],
+    draft: &DraftCandidate,
+    beta: f32,
+) -> Vec<f32> {
+    let mut out = target_logits.to_vec();
+    apply_contrastive_draft_candidate_in_place(&mut out, draft, beta);
+    out
+}
+
+pub fn apply_contrastive_draft_candidate_compact(
+    compact: &[(usize, f32)],
+    draft: &DraftCandidate,
+    beta: f32,
+) -> Vec<(usize, f32)> {
+    if !beta.is_finite() || beta <= 0.0 || compact.is_empty() {
+        return compact.to_vec();
+    }
+    let mut valid_count = 0usize;
+    let mut min_q = f32::INFINITY;
+    for &(id, q) in &draft.q_dist {
+        if id >= 0 && q.is_finite() && q > 0.0 {
+            valid_count += 1;
+            if q < min_q {
+                min_q = q;
+            }
+        }
+    }
+    let floor_ln = min_q.max(CONTRASTIVE_PROB_FLOOR).ln();
+    let mut out = compact.to_vec();
+    for (tok_id, logit) in &mut out {
+        if !logit.is_finite() {
+            continue;
+        }
+        let tid_i32 = *tok_id as i32;
+        if valid_count >= 2 {
+            if let Some(&(_, q)) = draft
+                .q_dist
+                .iter()
+                .find(|&&(qid, qv)| qid == tid_i32 && qv.is_finite() && qv > 0.0)
+            {
+                let rel_log_q = (q.max(CONTRASTIVE_PROB_FLOOR).ln() - floor_ln).max(0.0);
+                *logit -= beta * rel_log_q;
+            }
+        } else if valid_count == 1 {
+            if let Some(&(_, q)) = draft
+                .q_dist
+                .iter()
+                .find(|&&(qid, qv)| qid == tid_i32 && qv.is_finite() && qv > 0.0)
+            {
+                *logit -= beta * q.min(1.0);
+            }
+        } else if tid_i32 == draft.token_id {
+            *logit -= beta;
+        }
+    }
+    out
+}
+
+pub fn sample_token_contrastive(
+    target_logits: &[f32],
+    draft_logits: &[f32],
+    params: &SamplingParams,
+    rng_state: &mut u64,
+) -> i32 {
+    if !params.has_contrastive_beta() {
+        return sample_token(target_logits, params, rng_state);
+    }
+    let adjusted = apply_contrastive_logits(target_logits, draft_logits, params.contrastive_beta);
+    sample_token(&adjusted, params, rng_state)
 }
 
 #[derive(Clone, Debug)]
@@ -1405,6 +1571,91 @@ impl StepLogits {
                         extra_gen,
                         params,
                         *sum_exp_all,
+                    )
+                }
+            },
+        }
+    }
+    #[inline]
+    pub(crate) fn sample_contrastive(
+        &self,
+        row_idx: usize,
+        tracker: &PenaltyTracker,
+        extra_gen: &[i32],
+        params: &SamplingParams,
+        draft: &DraftCandidate,
+        rng_state: &mut u64,
+    ) -> i32 {
+        if !params.has_contrastive_beta() {
+            return self.sample(row_idx, tracker, extra_gen, params, rng_state);
+        }
+        let beta = params.contrastive_beta;
+        match self {
+            Self::Flat { data, vocab } => {
+                let row = &data[row_idx * *vocab..(row_idx + 1) * *vocab];
+                let adj = apply_contrastive_draft_candidate(row, draft, beta);
+                sample_token_with_entropy_and_tracker(&adj, tracker, extra_gen, params, rng_state).0
+            }
+            Self::Rows(rows) => match &rows[row_idx] {
+                LogitRow::Full(v) => {
+                    let adj = apply_contrastive_draft_candidate(v, draft, beta);
+                    sample_token_with_entropy_and_tracker(
+                        &adj, tracker, extra_gen, params, rng_state,
+                    )
+                    .0
+                }
+                LogitRow::Compact(c) => {
+                    let adj = apply_contrastive_draft_candidate_compact(c, draft, beta);
+                    sample_token_compact_with_entropy_and_tracker(
+                        &adj, tracker, extra_gen, params, 0.0, rng_state,
+                    )
+                    .0
+                }
+                LogitRow::CompactWithZ { pairs, .. } => {
+                    let adj = apply_contrastive_draft_candidate_compact(pairs, draft, beta);
+                    sample_token_compact_with_entropy_and_tracker(
+                        &adj, tracker, extra_gen, params, 0.0, rng_state,
+                    )
+                    .0
+                }
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn compute_probs_contrastive(
+        &self,
+        row_idx: usize,
+        tracker: &PenaltyTracker,
+        extra_gen: &[i32],
+        params: &SamplingParams,
+        draft: &DraftCandidate,
+    ) -> Vec<(usize, f64)> {
+        if !params.has_contrastive_beta() {
+            return self.compute_probs(row_idx, tracker, extra_gen, params);
+        }
+        let beta = params.contrastive_beta;
+        match self {
+            Self::Flat { data, vocab } => {
+                let row = &data[row_idx * *vocab..(row_idx + 1) * *vocab];
+                let adj = apply_contrastive_draft_candidate(row, draft, beta);
+                compute_target_probs_with_tracker(&adj, tracker, extra_gen, params)
+            }
+            Self::Rows(rows) => match &rows[row_idx] {
+                LogitRow::Full(v) => {
+                    let adj = apply_contrastive_draft_candidate(v, draft, beta);
+                    compute_target_probs_with_tracker(&adj, tracker, extra_gen, params)
+                }
+                LogitRow::Compact(c) => {
+                    let adj = apply_contrastive_draft_candidate_compact(c, draft, beta);
+                    compute_target_probs_compact_with_z_and_tracker(
+                        &adj, tracker, extra_gen, params, 0.0,
+                    )
+                }
+                LogitRow::CompactWithZ { pairs, .. } => {
+                    let adj = apply_contrastive_draft_candidate_compact(pairs, draft, beta);
+                    compute_target_probs_compact_with_z_and_tracker(
+                        &adj, tracker, extra_gen, params, 0.0,
                     )
                 }
             },

@@ -2072,6 +2072,7 @@ pub struct NemoChonkRuntimeConfig {
     pub router_steer_path: Option<PathBuf>,
     pub router_steer_strength: f32,
     pub hist1024_sampling: bool,
+    pub sparse_wdown: bool,
 }
 
 impl Default for NemoChonkRuntimeConfig {
@@ -2109,6 +2110,7 @@ impl Default for NemoChonkRuntimeConfig {
             router_steer_path: None,
             router_steer_strength: ROUTER_STEER_DEFAULT_STRENGTH,
             hist1024_sampling: false,
+            sparse_wdown: false,
         }
     }
 }
@@ -2259,6 +2261,9 @@ impl NemoChonkRuntimeConfig {
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_HIST1024")) {
             cfg.hist1024_sampling = parse_env_bool("TI_NEMOCHONK_HIST1024", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_SPARSE_WDOWN")) {
+            cfg.sparse_wdown = parse_env_bool("TI_NEMOCHONK_SPARSE_WDOWN", &v)?;
         }
         cfg.validate()?;
         Ok(cfg)

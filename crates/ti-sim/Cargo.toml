@@ -22,6 +22,7 @@ ti-kv = { path = "../ti-kv" }
 ti-moe = { path = "../ti-moe" }
 ti-muse = { path = "../ti-muse" }
 ti-nemochonk = { path = "../ti-nemochonk" }
+ti-ptxgen = { path = "../ti-ptxgen" }
 ti-qwen4 = { path = "../ti-qwen4" }
 ti-roofline = { path = "../ti-roofline" }
 ti-sched = { path = "../ti-sched" }

@@ -11,6 +11,7 @@ ti-cuda = { path = "../ti-cuda" }
 ti-format = { path = "../ti-format" }
 ti-kv = { path = "../ti-kv" }
 ti-moe = { path = "../ti-moe" }
+ti-ptxgen = { path = "../ti-ptxgen" }
 ti-sched = { path = "../ti-sched" }
 
 [[bin]]

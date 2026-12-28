@@ -36,6 +36,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += think_radix::run_hermes_polish_swa_gap_and_think_guard_dst(seed, is_heavy)?;
         checks += think_radix::run_wave12_passage_loop_and_think_eos_retry_dst(seed, is_heavy)?;
         checks += spec_verify::run_wave14_bayesian_draft_moe_cost_and_bandit_dst(seed)?;
+        checks += spec_verify::run_wave_a12_contrastive_decoding_dst(seed)?;
         let (bspec_checks, bspec_hash) =
             spec_verify::run_wave8a_batched_spec_c2_to_c4_dst(seed, ticks)?;
         checks += bspec_checks;

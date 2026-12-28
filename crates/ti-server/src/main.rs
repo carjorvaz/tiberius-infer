@@ -36,7 +36,9 @@ use ti_nemochonk::config::{
 };
 use ti_qwen4::config::{Qwen4KvQuant, Qwen4RuntimeConfig, MAX_DFLASH2_K};
 use ti_qwen4::runtime::{Qwen4Engine, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
-use ti_sched::{MockModelRunner, SchedulerConfig, DEFAULT_THINK_WRAP_FRAC};
+use ti_sched::{
+    MockModelRunner, SchedulerConfig, CONTRASTIVE_BETA_MAX, DEFAULT_THINK_WRAP_FRAC,
+};
 use ti_server::dsv41_runner::Dsv41ModelRunner;
 use ti_server::glm53_runner::Glm53ModelRunner;
 use ti_server::http::{
@@ -118,10 +120,11 @@ fn print_help() {
            --mtp-shortlist <N>         NemoChonk MTP-3 draft-only contiguous prefix shortlist vocab (0=full, or >=64)\n\
            --layer-major-prefill       Enable NemoChonk / DeepSeek-V4.1 layer-major span prefill\n\
            --miss-coexec               Enable NemoChonk PCIe+CPU MoE miss co-execution for m >= 2 (opt-in)\n\
-           --lora <PATH>               Optional live r<=8 GGUF LoRA adapter (NemoChonk / DeepSeek-V4.1)\n\
+           --lora <PATH>               Optional live GGUF LoRA adapter (NemoChonk / DeepSeek-V4.1 r<=8; Muse-Glimmer r<=32)\n\
            --lora-alias <NAME>         Served model alias enabling LoRA (default: <model-id>-uncensored)\n\
            --lora-default-scale <F32>  Default LoRA scale for --lora-alias requests (default: 1.0, range 0.0..=2.0)\n\
            --lora-include-experts      Attempt loading 3D routed-expert LoRA tensors (DeepSeek-V4.1; default: skip)\n\
+           --contrastive-beta <F32>    Default free drafter contrastive decoding beta (default: 0.0, range 0.0..=10.0)\n\
            --decensor-basis <PATH>     Optional live half-space ortho_proj GGUF basis (DeepSeek-V4.1 / NemoChonk / Muse / Hy4.1-flash)\n\
            --decensor-alias <NAME>     Served model alias enabling --decensor-basis (default: <model-id>-decensored)\n\
            --decensor-default-strength <F32>  Default decensor strength for --decensor-alias (default: 1.0, range 0.0..=2.0)\n\
@@ -407,6 +410,7 @@ fn run() -> Result<(), (i32, String)> {
     let mut lora_alias: Option<String> = None;
     let mut lora_default_scale: f32 = 1.0;
     let mut lora_include_experts = false;
+    let mut contrastive_beta: f32 = 0.0;
     let mut decensor_basis_path: Option<PathBuf> = None;
     let mut decensor_alias: Option<String> = None;
     let mut decensor_default_strength: Option<f32> = None;
@@ -795,6 +799,19 @@ fn run() -> Result<(), (i32, String)> {
             }
             "--lora-include-experts" => {
                 lora_include_experts = true;
+            }
+            "--contrastive-beta" => {
+                let raw = parse_finite_f32(&args, &mut i, "--contrastive-beta")
+                    .map_err(|e| (2, e))?;
+                if !raw.is_finite() || !(0.0..=CONTRASTIVE_BETA_MAX).contains(&raw) {
+                    return Err((
+                        2,
+                        format!(
+                            "--contrastive-beta must be finite and within 0.0..={CONTRASTIVE_BETA_MAX}"
+                        ),
+                    ));
+                }
+                contrastive_beta = if raw == 0.0 { 0.0 } else { raw };
             }
             "--decensor-basis" => {
                 decensor_basis_path = Some(PathBuf::from(
@@ -1382,7 +1399,7 @@ fn run() -> Result<(), (i32, String)> {
             if lora_path.is_some() {
                 return Err((
                     2,
-                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf), DeepSeek-V4.1 (--gguf), and Muse-Glimmer (--muse-gguf)".to_string(),
                 ));
             }
             let hy4_slots = max_slots.unwrap_or(16);
@@ -1423,6 +1440,9 @@ fn run() -> Result<(), (i32, String)> {
             eprintln!(
                 "[ti-server] listening in --mock mode | think_wrap={think_wrap_frac:.2} | queue={MAX_ENGINE_QUEUE} | http://{addr}"
             );
+            if contrastive_beta > 0.0 {
+                engine.set_default_contrastive_beta(contrastive_beta);
+            }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
@@ -1484,7 +1504,7 @@ fn run() -> Result<(), (i32, String)> {
             if lora_path.is_some() {
                 return Err((
                     2,
-                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf), DeepSeek-V4.1 (--gguf), and Muse-Glimmer (--muse-gguf)".to_string(),
                 ));
             }
             if let Some(ep) = expert_profile.or_else(|| record_expert_profile.clone()) {
@@ -1574,6 +1594,9 @@ fn run() -> Result<(), (i32, String)> {
                 think_wrap_frac,
             )
             .map_err(|e| (1, e))?;
+            if contrastive_beta > 0.0 {
+                engine.set_default_contrastive_beta(contrastive_beta);
+            }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
@@ -1775,6 +1798,9 @@ fn run() -> Result<(), (i32, String)> {
                 steer_cfg,
             )
             .map_err(|e| (1, e))?;
+            if contrastive_beta > 0.0 {
+                engine.set_default_contrastive_beta(contrastive_beta);
+            }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
@@ -1812,7 +1838,7 @@ fn run() -> Result<(), (i32, String)> {
             if lora_path.is_some() {
                 return Err((
                     2,
-                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf), DeepSeek-V4.1 (--gguf), and Muse-Glimmer (--muse-gguf)".to_string(),
                 ));
             }
             if let Some(ep) = expert_profile {
@@ -1929,6 +1955,9 @@ fn run() -> Result<(), (i32, String)> {
                 think_wrap_frac,
             )
             .map_err(|e| (1, e))?;
+            if contrastive_beta > 0.0 {
+                engine.set_default_contrastive_beta(contrastive_beta);
+            }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
@@ -2264,19 +2293,25 @@ fn run() -> Result<(), (i32, String)> {
                 steer_cfg,
             )
             .map_err(|e| (1, e))?;
+            if contrastive_beta > 0.0 {
+                engine.set_default_contrastive_beta(contrastive_beta);
+            }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
             Ok(())
         }
         ResolvedModelTarget::MuseGguf(gp) => {
-            if lora_path.is_some() {
+            if lora_include_experts {
                 return Err((
                     2,
-                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                    "--lora-include-experts is only supported for MoE models (DeepSeek-V4.1)".to_string(),
                 ));
             }
             let mut rt_cfg = MuseRuntimeConfig::from_env().map_err(|e| (2, e))?;
+            if let Some(lp) = lora_path.clone() {
+                rt_cfg.lora_path = Some(lp);
+            }
             rt_cfg.host_stage_token_embd = match std::env::var("TI_MUSE_HOST_EMBD") {
                 Ok(raw) => {
                     let s = raw.trim().to_ascii_lowercase();
@@ -2351,6 +2386,22 @@ fn run() -> Result<(), (i32, String)> {
             let muse_embd_gpu = runner.rt.is_token_embd_gpu();
             let chunk = prefill_chunk.unwrap_or(1024).max(16);
             let model_id = model_id_override.unwrap_or_else(|| "muse-glimmer-30b".to_string());
+            let lora_cfg = if runner.rt.has_lora() {
+                let alias = lora_alias.unwrap_or_else(|| format!("{model_id}-uncensored"));
+                if alias == model_id {
+                    return Err((
+                        2,
+                        format!("--lora-alias '{alias}' must differ from base model id '{model_id}'"),
+                    ));
+                }
+                Some(ServerLoraConfig {
+                    alias,
+                    adapter_hash: runner.rt.lora_hash(),
+                    default_scale: lora_default_scale,
+                })
+            } else {
+                None
+            };
             let proj_cfg = if runner.rt.has_ortho_proj() {
                 let def_strength = decensor_default_strength.unwrap_or_else(|| {
                     loaded_decensor_basis
@@ -2360,7 +2411,7 @@ fn run() -> Result<(), (i32, String)> {
                 });
                 Some(build_server_proj_config(
                     &model_id,
-                    None,
+                    lora_cfg.as_ref(),
                     runner.rt.ortho_proj_hash(),
                     runner.rt.ortho_proj_mode(),
                     decensor_alias,
@@ -2370,6 +2421,18 @@ fn run() -> Result<(), (i32, String)> {
             } else {
                 None
             };
+            let lora_label = lora_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (pairs={}, scale={:.3}, vram={:.2}MiB)",
+                        c.alias,
+                        runner.rt.lora_pair_count(),
+                        c.default_scale,
+                        runner.rt.lora_vram_bytes() as f64 / (1024.0 * 1024.0)
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
             let decensor_label = proj_cfg
                 .as_ref()
                 .map(|c| {
@@ -2385,9 +2448,10 @@ fn run() -> Result<(), (i32, String)> {
                 .unwrap_or_else(|| "off".to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded Muse-Glimmer {} | model={} | decensor={} | dialect={:?} | gpu={} | embd_gpu={} | cublas={} | dflash2={} (n_max={}) | graphs={} | startup_ms={} | vram={:.2} GiB | slots={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded Muse-Glimmer {} | model={} | lora={} | decensor={} | dialect={:?} | gpu={} | embd_gpu={} | cublas={} | dflash2={} (n_max={}) | graphs={} | startup_ms={} | vram={:.2} GiB | slots={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
+                lora_label,
                 decensor_label,
                 tok.dialect,
                 tel.gpu_active,
@@ -2424,10 +2488,13 @@ fn run() -> Result<(), (i32, String)> {
                     total_vram_bytes,
                 },
                 think_wrap_frac,
-                None,
+                lora_cfg,
                 proj_cfg,
             )
             .map_err(|e| (1, e))?;
+            if contrastive_beta > 0.0 {
+                engine.set_default_contrastive_beta(contrastive_beta);
+            }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
@@ -2437,7 +2504,7 @@ fn run() -> Result<(), (i32, String)> {
             if lora_path.is_some() {
                 return Err((
                     2,
-                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf), DeepSeek-V4.1 (--gguf), and Muse-Glimmer (--muse-gguf)".to_string(),
                 ));
             }
             let mut rt_cfg = Inkling2RuntimeConfig::from_env()
@@ -2530,6 +2597,9 @@ fn run() -> Result<(), (i32, String)> {
                 think_wrap_frac,
             )
             .map_err(|e| (1, e))?;
+            if contrastive_beta > 0.0 {
+                engine.set_default_contrastive_beta(contrastive_beta);
+            }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
@@ -2542,7 +2612,7 @@ fn run() -> Result<(), (i32, String)> {
             if lora_path.is_some() {
                 return Err((
                     2,
-                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf), DeepSeek-V4.1 (--gguf), and Muse-Glimmer (--muse-gguf)".to_string(),
                 ));
             }
             if cli_draft_mode == CliDraftMode::Dfly21 && hy4_dfly21_path.is_none() {
@@ -2734,6 +2804,9 @@ fn run() -> Result<(), (i32, String)> {
                 steer_cfg,
             )
             .map_err(|e| (1, e))?;
+            if contrastive_beta > 0.0 {
+                engine.set_default_contrastive_beta(contrastive_beta);
+            }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
@@ -2743,7 +2816,7 @@ fn run() -> Result<(), (i32, String)> {
             if lora_path.is_some() {
                 return Err((
                     2,
-                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf), DeepSeek-V4.1 (--gguf), and Muse-Glimmer (--muse-gguf)".to_string(),
                 ));
             }
             let draft_mode = match cli_draft_mode {
@@ -2840,6 +2913,9 @@ fn run() -> Result<(), (i32, String)> {
                 think_wrap_frac,
             )
             .map_err(|e| (1, e))?;
+            if contrastive_beta > 0.0 {
+                engine.set_default_contrastive_beta(contrastive_beta);
+            }
             let res = serve(listener, engine, Arc::clone(&stop));
             stop.store(true, Ordering::SeqCst);
             res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;

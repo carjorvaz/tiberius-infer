@@ -1,7 +1,8 @@
 use std::io;
 use std::path::PathBuf;
-use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
+use ti_format::gguf::{GgmlType, GgufArray, GgufModel, GgufValue};
 use ti_format::router_steer::{validate_steer_strength, ROUTER_STEER_DEFAULT_STRENGTH};
+use ti_format::sha256::Sha256;
 
 use ti_moe::dax_throttle::DaxCachePriorConfig;
 use ti_moe::thermal::{
@@ -13,7 +14,239 @@ use crate::cpu_iq::repack_r4::{
     DEFAULT_R4_DAX_CAP_MIB, DEFAULT_R4_MAX_MIB, DEFAULT_R4_MAX_REPACK_NT, DEFAULT_R4_MIN_HITS,
     DEFAULT_R4_ZONE_A_RESERVE_MIB,
 };
+use crate::quants::{bf16_to_f32, dequantize_row_q8_0, f16_to_f32};
 use crate::vcache::{VcacheMode, DEFAULT_MIN_SLOTS_PER_LAYER, DSV41_VRAM_HARD_CAP_BYTES};
+
+pub const DSV41_NON_BOS_GUARD_BIAS_PENALTY: f32 = -10_000.0;
+pub const DSV41_NON_BOS_GUARD_PAIRS: [(usize, usize); 22] = [
+    (15, 355),
+    (16, 3),
+    (18, 147),
+    (20, 180),
+    (21, 320),
+    (22, 121),
+    (23, 268),
+    (24, 339),
+    (25, 244),
+    (26, 170),
+    (27, 223),
+    (28, 7),
+    (29, 18),
+    (29, 243),
+    (30, 50),
+    (31, 370),
+    (33, 332),
+    (34, 344),
+    (35, 282),
+    (35, 316),
+    (35, 364),
+    (37, 290),
+];
+pub const DSV41_1214_NON_BOS_GUARD_KNOWN_SHA256S: &[[u8; 32]] = &[];
+
+#[inline]
+pub fn dsv41_is_non_bos_guarded_pair(layer_idx: usize, expert_id: usize) -> bool {
+    DSV41_NON_BOS_GUARD_PAIRS
+        .binary_search(&(layer_idx, expert_id))
+        .is_ok()
+}
+
+#[inline]
+pub fn dsv41_layer_has_non_bos_guard(layer_idx: usize) -> bool {
+    DSV41_NON_BOS_GUARD_PAIRS
+        .iter()
+        .any(|&(il, _)| il == layer_idx)
+}
+
+pub fn build_non_bos_guarded_bias(layer_idx: usize, orig_bias: &[f32]) -> Option<Vec<f32>> {
+    if !dsv41_layer_has_non_bos_guard(layer_idx) {
+        return None;
+    }
+    let mut guarded = orig_bias.to_vec();
+    let mut any_applied = false;
+    for &(il, eid) in &DSV41_NON_BOS_GUARD_PAIRS {
+        if il == layer_idx && eid < guarded.len() {
+            guarded[eid] = DSV41_NON_BOS_GUARD_BIAS_PENALTY;
+            any_applied = true;
+        }
+    }
+    if any_applied {
+        Some(guarded)
+    } else {
+        None
+    }
+}
+
+pub fn dsv41_non_bos_guard_split_runs(positions: &[i32]) -> Vec<(usize, usize, bool)> {
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < positions.len() {
+        let non_bos = positions[i] != 0;
+        let mut j = i + 1;
+        while j < positions.len() && (positions[j] != 0) == non_bos {
+            j += 1;
+        }
+        runs.push((i, j - i, non_bos));
+        i = j;
+    }
+    runs
+}
+
+#[inline]
+fn canonical_bf16_bits(v: f32) -> u16 {
+    if v == 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7fff + lsb);
+    (rounded >> 16) as u16
+}
+
+pub fn compute_dsv41_non_bos_guard_gate_row_sha256(
+    layer_rows: &[(usize, usize, &[f32])],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"ti-dsv41-non-bos-guard-v1");
+    for &(il, eid, row) in layer_rows {
+        h.update(&(il as u32).to_le_bytes());
+        h.update(&(eid as u32).to_le_bytes());
+        h.update(&(row.len() as u32).to_le_bytes());
+        for &v in row {
+            h.update(&canonical_bf16_bits(v).to_le_bytes());
+        }
+    }
+    h.finalize()
+}
+
+pub fn compute_dsv41_non_bos_guard_gguf_sha256(
+    model: &GgufModel,
+    cfg: &Dsv41Config,
+) -> Result<[u8; 32], String> {
+    if cfg.block_count != 40 || cfg.n_expert != 384 || cfg.n_embd == 0 {
+        return Err(format!(
+            "dsv41 non_bos_guard shape mismatch: layers={} experts={} embd={}",
+            cfg.block_count, cfg.n_expert, cfg.n_embd
+        ));
+    }
+    let d = cfg.n_embd;
+    let mut h = Sha256::new();
+    h.update(b"ti-dsv41-non-bos-guard-v1");
+    let mut row_f32 = vec![0.0f32; d];
+    for &(il, eid) in &DSV41_NON_BOS_GUARD_PAIRS {
+        let tname = format!("blk.{il}.ffn_gate_inp.weight");
+        let info = model
+            .tensor_info(&tname)
+            .ok_or_else(|| format!("missing tensor {tname} for non_bos_guard hash"))?;
+        let raw = model
+            .tensor_bytes(&tname)
+            .ok_or_else(|| format!("tensor {tname} not mmap-backed for non_bos_guard hash"))?;
+        let rb = info
+            .ggml_type
+            .nbytes(d)
+            .map_err(|e| format!("{tname} row_bytes: {e}"))?;
+        let start = eid
+            .checked_mul(rb)
+            .ok_or_else(|| format!("{tname} row offset overflow"))?;
+        let end = start
+            .checked_add(rb)
+            .ok_or_else(|| format!("{tname} row end overflow"))?;
+        if end > raw.len() {
+            return Err(format!(
+                "{tname} expert {eid} out of bounds (end={end} > len={})",
+                raw.len()
+            ));
+        }
+        let slice = &raw[start..end];
+        match info.ggml_type {
+            GgmlType::F32 => {
+                for j in 0..d {
+                    row_f32[j] = f32::from_le_bytes([
+                        slice[4 * j],
+                        slice[4 * j + 1],
+                        slice[4 * j + 2],
+                        slice[4 * j + 3],
+                    ]);
+                }
+            }
+            GgmlType::BF16 => {
+                for j in 0..d {
+                    row_f32[j] =
+                        bf16_to_f32(u16::from_le_bytes([slice[2 * j], slice[2 * j + 1]]));
+                }
+            }
+            GgmlType::F16 => {
+                for j in 0..d {
+                    row_f32[j] = f16_to_f32(u16::from_le_bytes([slice[2 * j], slice[2 * j + 1]]));
+                }
+            }
+            GgmlType::Q8_0 => {
+                dequantize_row_q8_0(slice, &mut row_f32);
+            }
+            other => {
+                return Err(format!(
+                    "{tname} unsupported dtype {other:?} for non_bos_guard hash"
+                ));
+            }
+        }
+        h.update(&(il as u32).to_le_bytes());
+        h.update(&(eid as u32).to_le_bytes());
+        h.update(&(d as u32).to_le_bytes());
+        for &v in &row_f32 {
+            h.update(&canonical_bf16_bits(v).to_le_bytes());
+        }
+    }
+    Ok(h.finalize())
+}
+
+pub fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
+    let s = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
+    if s.len() != 64 {
+        return Err(format!(
+            "invalid SHA-256 hex length {} (expected 64 hex chars)",
+            s.len()
+        ));
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[2 * i])
+            .ok_or_else(|| format!("invalid hex char at offset {}", 2 * i))?;
+        let lo = hex_nibble(bytes[2 * i + 1])
+            .ok_or_else(|| format!("invalid hex char at offset {}", 2 * i + 1))?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dsv41NonBosGuardPolicy {
+    pub enabled: bool,
+    pub expected_sha256: Option<[u8; 32]>,
+}
+
+impl Dsv41NonBosGuardPolicy {
+    #[inline]
+    pub fn is_checkpoint_authorized(self, computed_sha256: [u8; 32]) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(exp) = self.expected_sha256 {
+            return computed_sha256 == exp;
+        }
+        DSV41_1214_NON_BOS_GUARD_KNOWN_SHA256S.contains(&computed_sha256)
+    }
+}
 
 pub const DSV41_VRAM_HARD_CAP_MIN_MIB: usize = 16_384;
 pub const DSV41_VRAM_HARD_CAP_MAX_MIB: usize = 21_350;
@@ -544,6 +777,9 @@ pub struct Dsv41RuntimeConfig {
     pub pf20_d2d: bool,
     pub ddio_mailbox: bool,
     pub hist1024_sampling: bool,
+    pub non_bos_guard: bool,
+    pub non_bos_guard_sha256: Option<[u8; 32]>,
+    pub enable_ptxgen: bool,
 }
 
 impl Default for Dsv41RuntimeConfig {
@@ -643,6 +879,9 @@ impl Default for Dsv41RuntimeConfig {
             pf20_d2d: false,
             ddio_mailbox: false,
             hist1024_sampling: false,
+            non_bos_guard: false,
+            non_bos_guard_sha256: None,
+            enable_ptxgen: false,
         }
     }
 }
@@ -1047,6 +1286,15 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_HIST1024") {
             cfg.hist1024_sampling = parse_env_bool("TI_DSV41_HIST1024", &v)?;
         }
+        if let Some(v) = get_ne("TI_DSV41_NON_BOS_GUARD") {
+            cfg.non_bos_guard = parse_env_bool("TI_DSV41_NON_BOS_GUARD", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_NON_BOS_GUARD_SHA256") {
+            cfg.non_bos_guard_sha256 = Some(parse_sha256_hex(&v)?);
+        }
+        if let Some(v) = get_ne("TI_PTXGEN") {
+            cfg.enable_ptxgen = parse_env_bool("TI_PTXGEN", &v)?;
+        }
 
         cfg.validate()?;
         Ok(cfg)
@@ -1250,5 +1498,13 @@ impl Dsv41RuntimeConfig {
         self.vram_cap_mib
             .map(|mib| mib.min(DSV41_VRAM_HARD_CAP_MAX_MIB).saturating_mul(1024 * 1024))
             .unwrap_or(DSV41_VRAM_HARD_CAP_BYTES)
+    }
+
+    #[inline]
+    pub const fn non_bos_guard_policy(&self) -> Dsv41NonBosGuardPolicy {
+        Dsv41NonBosGuardPolicy {
+            enabled: self.non_bos_guard,
+            expected_sha256: self.non_bos_guard_sha256,
+        }
     }
 }

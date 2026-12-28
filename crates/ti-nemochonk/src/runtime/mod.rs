@@ -1348,6 +1348,7 @@ impl NemoChonkRuntime {
             rt_cfg.trunk_q4k_head,
             dax_cfg,
             rt_cfg.hugetlb_1g,
+            rt_cfg.sparse_wdown,
             pool.as_ref(),
         )?;
         if let Some(ref adapter) = lora_adapter {
@@ -1424,8 +1425,15 @@ impl NemoChonkRuntime {
         )?;
 
         let vram_cap_bytes = rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
-        let (weights, token_embd, arena) =
-            upload_gpu_from_cpu_model(&ctx, &ptx, &stream, cpu_model, &vcache, vram_cap_bytes)?;
+        let (weights, token_embd, arena) = upload_gpu_from_cpu_model(
+            &ctx,
+            &ptx,
+            &stream,
+            cpu_model,
+            &vcache,
+            vram_cap_bytes,
+            rt_cfg.sparse_wdown,
+        )?;
 
         let (decode_swaps, prefill_swaps) = resolve_vcache_swap_budgets(&rt_cfg, false)?;
         Self::finish_gpu_init(
@@ -1582,6 +1590,7 @@ impl NemoChonkRuntime {
                 &weights,
                 true,
                 rt_cfg.miss_coexec,
+                rt_cfg.sparse_wdown,
                 &mut vram_used,
                 vram_cap_bytes,
             )?
@@ -2783,6 +2792,7 @@ impl NemoChonkRuntime {
                     &g.weights,
                     true,
                     self.rt_cfg.miss_coexec,
+                    self.rt_cfg.sparse_wdown,
                     &mut next_vram,
                     vram_cap_bytes,
                 )?;

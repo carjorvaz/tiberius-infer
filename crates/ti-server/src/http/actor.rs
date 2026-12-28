@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,7 +12,8 @@ use ti_format::router_steer::{validate_steer_strength, RouterSteerSpace};
 use ti_sched::{
     AtomicPromptProgressTable, EngineMetrics, FinishReason, ModelRunner, Priority, PromptProgress,
     RequestAdapter, RequestOptions, RequestSubmission, SamplingParams, Scheduler, SchedulerConfig,
-    SharedPromptProgress, StepDelta, StepEvent, DEFAULT_STEP_CHANNEL_CAP, DEFAULT_THINK_WRAP_FRAC,
+    SharedPromptProgress, StepDelta, StepEvent, CONTRASTIVE_BETA_MAX, DEFAULT_STEP_CHANNEL_CAP,
+    DEFAULT_THINK_WRAP_FRAC,
 };
 
 use crate::telemetry::{
@@ -1084,6 +1085,7 @@ pub struct EngineHandle {
     pub proj_cfg: Option<ServerOrthoProjConfig>,
     pub engram_cfg: Option<ServerEngramConfig>,
     pub steer_cfg: Option<ServerRouterSteerConfig>,
+    default_contrastive_beta: AtomicU32,
     failed_errors: Arc<Mutex<FailedRequestErrors>>,
     pub(super) shutdown_flag: Arc<AtomicBool>,
     worker_thread: thread::Thread,
@@ -1712,6 +1714,7 @@ impl EngineHandle {
             proj_cfg,
             engram_cfg,
             steer_cfg,
+            default_contrastive_beta: AtomicU32::new(0.0f32.to_bits()),
             failed_errors,
             shutdown_flag,
             worker_thread,
@@ -1735,6 +1738,20 @@ impl EngineHandle {
 
     pub fn prompt_progress(&self, req_id: u64) -> Option<PromptProgress> {
         self.prompt_progress.get(req_id)
+    }
+
+    pub fn set_default_contrastive_beta(&self, beta: f32) {
+        let clamped = if beta.is_finite() && beta > 0.0 {
+            beta.min(CONTRASTIVE_BETA_MAX)
+        } else {
+            0.0
+        };
+        self.default_contrastive_beta
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn default_contrastive_beta(&self) -> f32 {
+        f32::from_bits(self.default_contrastive_beta.load(Ordering::Relaxed))
     }
 
     pub fn encode_chat_prompt_cached(

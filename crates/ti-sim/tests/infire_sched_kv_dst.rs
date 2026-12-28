@@ -2024,6 +2024,7 @@ fn run_penalty_f64_diff_seed(seed: u64) -> Result<u64, SimFailure> {
             repetition_penalty: rep,
             presence_penalty: pres,
             frequency_penalty: freq,
+            ..Default::default()
         };
         check_invariant(
             SUITE,
@@ -2235,6 +2236,7 @@ fn run_penalty_f64_diff_seed(seed: u64) -> Result<u64, SimFailure> {
             repetition_penalty: rep,
             presence_penalty: pres,
             frequency_penalty: freq,
+            ..Default::default()
         };
         let split_at = gen_part.len() / 2;
         let base_gen = &gen_part[..split_at];

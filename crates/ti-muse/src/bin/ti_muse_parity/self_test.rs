@@ -12,9 +12,9 @@ use ti_muse::ptx::{
     MUSE_LOGITS_TOPK_MAX,
 };
 use ti_muse::quants::{
-    apply_rope_neox_inplace, apply_rope_norm_inplace, dequantize_row_any, f16_to_f32, gemv_any_f32,
-    quantize_row_q4_0, quantize_row_q4_k, quantize_row_q8_0, rmsnorm, rmsnorm_no_weight,
-    sigmoid_f32, silu_f32, softmax_inplace,
+    apply_rope_neox_inplace, apply_rope_norm_inplace, dequantize_row_any, f16_to_f32, f32_to_f16,
+    gemv_any_f32, quantize_row_q4_0, quantize_row_q4_k, quantize_row_q8_0, rmsnorm,
+    rmsnorm_no_weight, sigmoid_f32, silu_f32, softmax_inplace,
 };
 use ti_muse::runtime::gpu_weights::{MuseGemmCtx, MuseGpuMatrix};
 use ti_muse::runtime::{MuseRuntime, PREFILL_CHUNK_MAX};
@@ -2531,6 +2531,433 @@ fn write_synthetic_target_and_dflash2(
     Ok(())
 }
 
+fn test_wave_a12_ptxgen_and_lora(ctx: &CudaContext, stream: &CudaStream) -> Result<(), String> {
+    let ptx_gen = MusePtx::load_with_ptxgen(ctx, true)?;
+    let ptx_leg = MusePtx::load_with_ptxgen(ctx, false)?;
+    if !ptx_gen.ptxgen_active() {
+        return Err("MusePtx::load_with_ptxgen(true) did not activate ti-ptxgen".to_string());
+    }
+    if ptx_leg.ptxgen_active() {
+        return Err("MusePtx::load_with_ptxgen(false) unexpectedly activated ti-ptxgen".to_string());
+    }
+
+    let mut rng = Lcg::new(1212);
+    let k = 512usize;
+    let n = 64usize;
+    let m_max = 8usize;
+    let x_f32: Vec<f32> = (0..m_max * k).map(|_| rng.next_f32(1.0)).collect();
+    let d_x = ctx.alloc_bytes(x_f32.len() * 4)?;
+    let d_xq8 = ctx.alloc_bytes(m_max * (k / 32) * MUSE_BLOCK_Q8_1_BYTES)?;
+    d_x.upload_async(&x_f32, stream)?;
+    ptx_leg.quantize_q8_1(d_x.as_device_ptr(), d_xq8.as_device_ptr(), m_max, k, stream)?;
+
+    let w_q4k = synth_quant_matrix(&mut rng, GgmlType::Q4_K, n, k)?;
+    let w_q5k = synth_quant_matrix(&mut rng, GgmlType::Q5_K, n, k)?;
+    let w_q6k = synth_quant_matrix(&mut rng, GgmlType::Q6_K, n, k)?;
+    let mut w_q80 = vec![0u8; n * GgmlType::Q8_0.nbytes(k).map_err(|e| e.to_string())?];
+    let q80_rb = GgmlType::Q8_0.nbytes(k).map_err(|e| e.to_string())?;
+    for r in 0..n {
+        let row: Vec<f32> = (0..k).map(|_| rng.next_f32(0.5)).collect();
+        quantize_row_q8_0(&row, &mut w_q80[r * q80_rb..(r + 1) * q80_rb])?;
+    }
+
+    let d_wq4k = ctx.alloc_bytes(w_q4k.len())?;
+    let d_wq5k = ctx.alloc_bytes(w_q5k.len())?;
+    let d_wq6k = ctx.alloc_bytes(w_q6k.len())?;
+    let d_wq80 = ctx.alloc_bytes(w_q80.len())?;
+    d_wq4k.upload_async(&w_q4k, stream)?;
+    d_wq5k.upload_async(&w_q5k, stream)?;
+    d_wq6k.upload_async(&w_q6k, stream)?;
+    d_wq80.upload_async(&w_q80, stream)?;
+
+    let d_y_gen = ctx.alloc_bytes(m_max * n * 4)?;
+    let d_y_leg = ctx.alloc_bytes(m_max * n * 4)?;
+    let mut got_gen = vec![0.0f32; m_max * n];
+    let mut got_leg = vec![0.0f32; m_max * n];
+
+    ptx_gen.gemv_q4_k_q8_1_m1(d_wq4k.as_device_ptr(), d_xq8.as_device_ptr(), d_y_gen.as_device_ptr(), n, k, stream)?;
+    ptx_leg.gemv_q4_k_q8_1_m1(d_wq4k.as_device_ptr(), d_xq8.as_device_ptr(), d_y_leg.as_device_ptr(), n, k, stream)?;
+    d_y_gen.download_at_async(0, &mut got_gen[..n], stream)?;
+    d_y_leg.download_at_async(0, &mut got_leg[..n], stream)?;
+    stream.synchronize()?;
+    check_finite("ptxgen_q4k_m1", &got_gen[..n])?;
+    if rel_l2(&got_gen[..n], &got_leg[..n]) > 1e-4 {
+        return Err(format!("ptxgen q4_k m=1 drift rel_l2={:.3e}", rel_l2(&got_gen[..n], &got_leg[..n])));
+    }
+
+    for &m in &[1usize, 4, 8] {
+        ptx_gen.ptxgen_gemv_q4_k_q8_1_mt(d_wq4k.as_device_ptr(), d_xq8.as_device_ptr(), d_y_gen.as_device_ptr(), m, n, k, stream)?;
+        ptx_leg.gemv_q4_k_q8_1(d_wq4k.as_device_ptr(), d_xq8.as_device_ptr(), d_y_leg.as_device_ptr(), m, n, k, stream)?;
+        d_y_gen.download_at_async(0, &mut got_gen[..m * n], stream)?;
+        d_y_leg.download_at_async(0, &mut got_leg[..m * n], stream)?;
+        stream.synchronize()?;
+        if rel_l2(&got_gen[..m * n], &got_leg[..m * n]) > 1e-4 {
+            return Err(format!(
+                "ptxgen q4_k mt(m={m}) drift rel_l2={:.3e}",
+                rel_l2(&got_gen[..m * n], &got_leg[..m * n])
+            ));
+        }
+    }
+
+    ptx_gen.gemv_q5_k_q8_1(d_wq5k.as_device_ptr(), d_xq8.as_device_ptr(), d_y_gen.as_device_ptr(), 1, n, k, stream)?;
+    ptx_leg.gemv_q5_k_q8_1(d_wq5k.as_device_ptr(), d_xq8.as_device_ptr(), d_y_leg.as_device_ptr(), 1, n, k, stream)?;
+    d_y_gen.download_at_async(0, &mut got_gen[..n], stream)?;
+    d_y_leg.download_at_async(0, &mut got_leg[..n], stream)?;
+    stream.synchronize()?;
+    if rel_l2(&got_gen[..n], &got_leg[..n]) > 1e-4 {
+        return Err(format!("ptxgen q5_k m=1 drift rel_l2={:.3e}", rel_l2(&got_gen[..n], &got_leg[..n])));
+    }
+
+    ptx_gen.gemv_q6_k_q8_1(d_wq6k.as_device_ptr(), d_xq8.as_device_ptr(), d_y_gen.as_device_ptr(), 1, n, k, stream)?;
+    ptx_leg.gemv_q6_k_q8_1(d_wq6k.as_device_ptr(), d_xq8.as_device_ptr(), d_y_leg.as_device_ptr(), 1, n, k, stream)?;
+    d_y_gen.download_at_async(0, &mut got_gen[..n], stream)?;
+    d_y_leg.download_at_async(0, &mut got_leg[..n], stream)?;
+    stream.synchronize()?;
+    if rel_l2(&got_gen[..n], &got_leg[..n]) > 1e-4 {
+        return Err(format!("ptxgen q6_k m=1 drift rel_l2={:.3e}", rel_l2(&got_gen[..n], &got_leg[..n])));
+    }
+
+    ptx_gen.gemv_q8_0_q8_1(d_wq80.as_device_ptr(), d_xq8.as_device_ptr(), d_y_gen.as_device_ptr(), 1, n, k, stream)?;
+    ptx_leg.gemv_q8_0_q8_1(d_wq80.as_device_ptr(), d_xq8.as_device_ptr(), d_y_leg.as_device_ptr(), 1, n, k, stream)?;
+    d_y_gen.download_at_async(0, &mut got_gen[..n], stream)?;
+    d_y_leg.download_at_async(0, &mut got_leg[..n], stream)?;
+    stream.synchronize()?;
+    if rel_l2(&got_gen[..n], &got_leg[..n]) > 1e-4 {
+        return Err(format!("ptxgen q8_0 m=1 drift rel_l2={:.3e}", rel_l2(&got_gen[..n], &got_leg[..n])));
+    }
+
+    let nq = 64usize;
+    let nk = 32usize;
+    let nv = 32usize;
+    let ng = 64usize;
+    let w_q = synth_quant_matrix(&mut rng, GgmlType::Q4_K, nq, k)?;
+    let w_k = synth_quant_matrix(&mut rng, GgmlType::Q4_K, nk, k)?;
+    let w_v = synth_quant_matrix(&mut rng, GgmlType::Q4_K, nv, k)?;
+    let w_g = synth_quant_matrix(&mut rng, GgmlType::Q4_K, ng, k)?;
+    let d_wq = ctx.alloc_bytes(w_q.len())?;
+    let d_wk = ctx.alloc_bytes(w_k.len())?;
+    let d_wv = ctx.alloc_bytes(w_v.len())?;
+    let d_wg = ctx.alloc_bytes(w_g.len())?;
+    d_wq.upload_async(&w_q, stream)?;
+    d_wk.upload_async(&w_k, stream)?;
+    d_wv.upload_async(&w_v, stream)?;
+    d_wg.upload_async(&w_g, stream)?;
+    let d_yq = ctx.alloc_bytes(4 * nq * 4)?;
+    let d_yk = ctx.alloc_bytes(4 * nk * 4)?;
+    let d_yv = ctx.alloc_bytes(4 * nv * 4)?;
+    let d_yg = ctx.alloc_bytes(4 * ng * 4)?;
+    let d_yref = ctx.alloc_bytes(4 * nq * 4)?;
+    for &m in &[1usize, 4] {
+        ptx_gen.ptxgen_hfused_qkvg_q4_k(
+            d_wq.as_device_ptr(),
+            d_wk.as_device_ptr(),
+            d_wv.as_device_ptr(),
+            d_wg.as_device_ptr(),
+            d_xq8.as_device_ptr(),
+            d_yq.as_device_ptr(),
+            d_yk.as_device_ptr(),
+            d_yv.as_device_ptr(),
+            d_yg.as_device_ptr(),
+            nq,
+            nk,
+            nv,
+            ng,
+            m,
+            k,
+            stream,
+        )?;
+        let branches: [(&str, u64, u64, usize); 4] = [
+            ("q", d_wq.as_device_ptr(), d_yq.as_device_ptr(), nq),
+            ("k", d_wk.as_device_ptr(), d_yk.as_device_ptr(), nk),
+            ("v", d_wv.as_device_ptr(), d_yv.as_device_ptr(), nv),
+            ("g", d_wg.as_device_ptr(), d_yg.as_device_ptr(), ng),
+        ];
+        for (lbl, wp, yp, bn) in branches {
+            ptx_leg.gemv_q4_k_q8_1(wp, d_xq8.as_device_ptr(), d_yref.as_device_ptr(), m, bn, k, stream)?;
+            let mut y_got = vec![0.0f32; m * bn];
+            let mut y_exp = vec![0.0f32; m * bn];
+            let buf_y = match lbl {
+                "q" => &d_yq,
+                "k" => &d_yk,
+                "v" => &d_yv,
+                _ => &d_yg,
+            };
+            let _ = yp;
+            buf_y.download_at_async(0, &mut y_got, stream)?;
+            d_yref.download_at_async(0, &mut y_exp, stream)?;
+            stream.synchronize()?;
+            if rel_l2(&y_got, &y_exp) > 1e-4 {
+                return Err(format!(
+                    "ptxgen hfused_qkvg branch={lbl} m={m} drift rel_l2={:.3e}",
+                    rel_l2(&y_got, &y_exp)
+                ));
+            }
+        }
+    }
+
+    let d_mid_f32_gen = ctx.alloc_bytes(4 * nq * 4)?;
+    let d_mid_f32_leg = ctx.alloc_bytes(4 * nq * 4)?;
+    let d_mid_q8_gen = ctx.alloc_bytes(4 * (nq / 32) * MUSE_BLOCK_Q8_1_BYTES)?;
+    let d_mid_q8_leg = ctx.alloc_bytes(4 * (nq / 32) * MUSE_BLOCK_Q8_1_BYTES)?;
+    for &m in &[1usize, 4] {
+        ptx_gen.ptxgen_gate_up_swiglu_q8_q4_k(
+            d_wq.as_device_ptr(),
+            d_wg.as_device_ptr(),
+            d_xq8.as_device_ptr(),
+            d_mid_f32_gen.as_device_ptr(),
+            d_mid_q8_gen.as_device_ptr(),
+            m,
+            nq,
+            k,
+            stream,
+        )?;
+        ptx_leg.gemv_q4_k_q8_1(d_wq.as_device_ptr(), d_xq8.as_device_ptr(), d_yq.as_device_ptr(), m, nq, k, stream)?;
+        ptx_leg.gemv_q4_k_q8_1(d_wg.as_device_ptr(), d_xq8.as_device_ptr(), d_yg.as_device_ptr(), m, nq, k, stream)?;
+        ptx_leg.swiglu_q8_1(
+            d_yq.as_device_ptr(),
+            d_yg.as_device_ptr(),
+            d_mid_f32_leg.as_device_ptr(),
+            d_mid_q8_leg.as_device_ptr(),
+            m,
+            nq,
+            stream,
+        )?;
+        let mut g_f = vec![0.0f32; m * nq];
+        let mut l_f = vec![0.0f32; m * nq];
+        d_mid_f32_gen.download_at_async(0, &mut g_f, stream)?;
+        d_mid_f32_leg.download_at_async(0, &mut l_f, stream)?;
+        stream.synchronize()?;
+        if rel_l2(&g_f, &l_f) > 5e-4 {
+            return Err(format!(
+                "ptxgen gate_up_swiglu m={m} rel_l2={:.3e} > 5e-4",
+                rel_l2(&g_f, &l_f)
+            ));
+        }
+    }
+
+    let drn_m = 2usize;
+    let drn_n = 256usize;
+    let drn_eps = 1e-5f32;
+    let w_down = synth_quant_matrix(&mut rng, GgmlType::Q4_K, drn_n, k)?;
+    let h_init: Vec<f32> = (0..drn_m * drn_n).map(|_| rng.next_f32(1.0)).collect();
+    let norm_w: Vec<f32> = (0..drn_n).map(|_| 0.8 + rng.next_f32(0.3)).collect();
+    let d_wdown = ctx.alloc_bytes(w_down.len())?;
+    let d_h_io = ctx.alloc_bytes(h_init.len() * 4)?;
+    let d_nw = ctx.alloc_bytes(norm_w.len() * 4)?;
+    let d_drn_f32 = ctx.alloc_bytes(h_init.len() * 4)?;
+    let d_drn_q8 = ctx.alloc_bytes(drn_m * (drn_n / 32) * MUSE_BLOCK_Q8_1_BYTES)?;
+    let d_down_ref = ctx.alloc_bytes(h_init.len() * 4)?;
+    d_wdown.upload_async(&w_down, stream)?;
+    d_h_io.upload_async(&h_init, stream)?;
+    d_nw.upload_async(&norm_w, stream)?;
+    ptx_gen.ptxgen_down_res_norm_q8_q4_k(
+        d_wdown.as_device_ptr(),
+        d_xq8.as_device_ptr(),
+        d_h_io.as_device_ptr(),
+        d_nw.as_device_ptr(),
+        d_drn_f32.as_device_ptr(),
+        d_drn_q8.as_device_ptr(),
+        drn_m,
+        drn_n,
+        k,
+        drn_eps,
+        stream,
+    )?;
+    ptx_leg.gemv_q4_k_q8_1(
+        d_wdown.as_device_ptr(),
+        d_xq8.as_device_ptr(),
+        d_down_ref.as_device_ptr(),
+        drn_m,
+        drn_n,
+        k,
+        stream,
+    )?;
+    let mut h_got = vec![0.0f32; drn_m * drn_n];
+    let mut out_got = vec![0.0f32; drn_m * drn_n];
+    let mut down_leg = vec![0.0f32; drn_m * drn_n];
+    d_h_io.download_async(&mut h_got, stream)?;
+    d_drn_f32.download_async(&mut out_got, stream)?;
+    d_down_ref.download_async(&mut down_leg, stream)?;
+    stream.synchronize()?;
+    let mut h_ref = vec![0.0f32; drn_m * drn_n];
+    let mut out_ref = vec![0.0f32; drn_m * drn_n];
+    for r in 0..drn_m {
+        for c in 0..drn_n {
+            h_ref[r * drn_n + c] = h_init[r * drn_n + c] + down_leg[r * drn_n + c];
+        }
+        rmsnorm(
+            &h_ref[r * drn_n..(r + 1) * drn_n],
+            &norm_w,
+            drn_eps,
+            &mut out_ref[r * drn_n..(r + 1) * drn_n],
+        )?;
+    }
+    if rel_l2(&h_got, &h_ref) > 5e-4 || rel_l2(&out_got, &out_ref) > 5e-4 {
+        return Err(format!(
+            "ptxgen down_res_norm drift: h={:.3e}, out={:.3e}",
+            rel_l2(&h_got, &h_ref),
+            rel_l2(&out_got, &out_ref)
+        ));
+    }
+
+    let mk_layers = 5usize;
+    let mk_tiles = 8usize;
+    let mk_d = 1024usize;
+    let mk_state_init: Vec<f32> = (0..mk_d).map(|i| (i as f32) * 0.25 - 17.5).collect();
+    let d_mk_state = ctx.alloc_bytes(mk_d * 4)?;
+    let d_mk_ready = ctx.alloc_bytes(mk_tiles * 4)?;
+    let d_mk_bar = ctx.alloc_bytes(4)?;
+    let d_mk_cred = ctx.alloc_bytes(4)?;
+    d_mk_state.upload_async(&mk_state_init, stream)?;
+    d_mk_ready.upload_async(&vec![0u32; mk_tiles], stream)?;
+    d_mk_bar.upload_async(&[0u32], stream)?;
+    d_mk_cred.upload_async(&[0u32], stream)?;
+    ptx_gen.ptxgen_dflash2_persistent(
+        d_mk_state.as_device_ptr(),
+        d_mk_ready.as_device_ptr(),
+        d_mk_bar.as_device_ptr(),
+        d_mk_cred.as_device_ptr(),
+        mk_layers,
+        mk_tiles,
+        mk_d,
+        stream,
+    )?;
+    let mut mk_state_out = vec![0.0f32; mk_d];
+    let mut mk_ready_out = vec![0u32; mk_tiles];
+    let mut mk_bar_out = [0u32; 1];
+    let mut mk_cred_out = [0u32; 1];
+    d_mk_state.download_async(&mut mk_state_out, stream)?;
+    d_mk_ready.download_async(&mut mk_ready_out, stream)?;
+    d_mk_bar.download_async(&mut mk_bar_out, stream)?;
+    d_mk_cred.download_async(&mut mk_cred_out, stream)?;
+    stream.synchronize()?;
+    for (i, (&a, &b)) in mk_state_out.iter().zip(mk_state_init.iter()).enumerate() {
+        if a.to_bits() != b.to_bits() {
+            return Err(format!("ptxgen dflash2_persistent state mismatch at {i}"));
+        }
+    }
+    if mk_ready_out.iter().any(|&v| v != mk_layers as u32)
+        || mk_bar_out[0] != (mk_layers as u32) * 68
+        || mk_cred_out[0] != mk_layers as u32
+    {
+        return Err(format!(
+            "ptxgen dflash2_persistent counters mismatch: ready={mk_ready_out:?} bar={} cred={}",
+            mk_bar_out[0], mk_cred_out[0]
+        ));
+    }
+
+    let lm = 4usize;
+    let lk = 512usize;
+    let ln = 256usize;
+    let lrank = 32usize;
+    let lx: Vec<f32> = (0..lm * lk).map(|_| rng.next_f32(1.0)).collect();
+    let la_f16: Vec<u16> = (0..lrank * lk).map(|_| f32_to_f16(rng.next_f32(0.25))).collect();
+    let lb_f16: Vec<u16> = (0..ln * lrank).map(|_| f32_to_f16(rng.next_f32(0.25))).collect();
+    let ly_init: Vec<f32> = (0..lm * ln).map(|_| rng.next_f32(2.0)).collect();
+    let zero_scales = [0.0f32; 4];
+    let mixed_scales = [0.0f32, 0.625f32, 1.0f32, 0.0f32];
+
+    let mut ly_ref = ly_init.clone();
+    for r in 0..lm {
+        let sc = mixed_scales[r] as f64;
+        if sc == 0.0 {
+            continue;
+        }
+        let mut h = [0.0f64; 32];
+        for ri in 0..lrank {
+            let mut acc = 0.0f64;
+            for c in 0..lk {
+                acc += (lx[r * lk + c] as f64) * (f16_to_f32(la_f16[ri * lk + c]) as f64);
+            }
+            h[ri] = acc;
+        }
+        for o in 0..ln {
+            let mut delta = 0.0f64;
+            for ri in 0..lrank {
+                delta += h[ri] * (f16_to_f32(lb_f16[o * lrank + ri]) as f64);
+            }
+            ly_ref[r * ln + o] = ((ly_init[r * ln + o] as f64) + sc * delta) as f32;
+        }
+    }
+
+    let d_lx = ctx.alloc_bytes(lx.len() * 4)?;
+    let d_la = ctx.alloc_bytes(la_f16.len() * 2)?;
+    let d_lb = ctx.alloc_bytes(lb_f16.len() * 2)?;
+    let d_ly = ctx.alloc_bytes(ly_init.len() * 4)?;
+    let d_lsc = ctx.alloc_bytes(lm * 4)?;
+    d_lx.upload_async(&lx, stream)?;
+    d_la.upload_async(&la_f16, stream)?;
+    d_lb.upload_async(&lb_f16, stream)?;
+
+    for (label, ptx_inst) in [("ptxgen", &ptx_gen), ("legacy", &ptx_leg)] {
+        d_ly.upload_async(&ly_init, stream)?;
+        d_lsc.upload_async(&zero_scales, stream)?;
+        ptx_inst.lora_low_rank_add_f16_r32(
+            d_lx.as_device_ptr(),
+            d_la.as_device_ptr(),
+            d_lb.as_device_ptr(),
+            d_ly.as_device_ptr(),
+            d_lsc.as_device_ptr(),
+            lm,
+            ln,
+            lk,
+            lrank,
+            0.0,
+            stream,
+        )?;
+        let mut got_zero = vec![0.0f32; lm * ln];
+        d_ly.download_async(&mut got_zero, stream)?;
+        stream.synchronize()?;
+        for (i, (&g, &e)) in got_zero.iter().zip(ly_init.iter()).enumerate() {
+            if g.to_bits() != e.to_bits() {
+                return Err(format!(
+                    "lora r=32 {label} scale=0.0 not bit-exact at {i}: got={g:#x?} exp={e:#x?}",
+                    g = g.to_bits(),
+                    e = e.to_bits()
+                ));
+            }
+        }
+
+        d_ly.upload_async(&ly_init, stream)?;
+        d_lsc.upload_async(&mixed_scales, stream)?;
+        ptx_inst.lora_low_rank_add_f16_r32(
+            d_lx.as_device_ptr(),
+            d_la.as_device_ptr(),
+            d_lb.as_device_ptr(),
+            d_ly.as_device_ptr(),
+            d_lsc.as_device_ptr(),
+            lm,
+            ln,
+            lk,
+            lrank,
+            0.0,
+            stream,
+        )?;
+        let mut got_mix = vec![0.0f32; lm * ln];
+        d_ly.download_async(&mut got_mix, stream)?;
+        stream.synchronize()?;
+        for r in [0usize, 3] {
+            for c in 0..ln {
+                let idx = r * ln + c;
+                if got_mix[idx].to_bits() != ly_init[idx].to_bits() {
+                    return Err(format!(
+                        "lora r=32 {label} mixed row={r} scale=0.0 mutated at col={c}"
+                    ));
+                }
+            }
+        }
+        let err = rel_l2(&got_mix, &ly_ref);
+        let ma = max_abs(&got_mix, &ly_ref);
+        if err > 1e-4 || ma > 1e-3 {
+            return Err(format!(
+                "lora r=32 {label} vs pure-f64 mismatch: rel_l2={err:.3e}, max_abs={ma:.3e}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 pub fn run_gpu_kernel_self_test(device_ordinal: i32) -> Result<(), String> {
     {
         let ctx = CudaContext::new(device_ordinal)?;
@@ -2551,6 +2978,9 @@ pub fn run_gpu_kernel_self_test(device_ordinal: i32) -> Result<(), String> {
 
         test_dflash2_kernels(&ctx, &ptx, &stream)?;
         eprintln!("[self-test] DFlash-2 conv + topk + Q4_0 selector path PASS");
+
+        test_wave_a12_ptxgen_and_lora(&ctx, &stream)?;
+        eprintln!("[self-test] Wave A12 ti-ptxgen (Q4_K/Q5_K/Q6_K/Q8_0 + hfused QKVG + SwiGLU + DownResNorm + DFlash2 persistent) + r=32 LoRA PASS");
 
         stream.synchronize()?;
     }

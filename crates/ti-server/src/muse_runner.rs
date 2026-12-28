@@ -102,6 +102,10 @@ impl ModelRunner for MuseModelRunner {
         self.rt.allocate_seq_with_adapter(prompt_tokens, adapter_key)
     }
 
+    fn set_batch_lora_scales(&mut self, row_lora_scales: &[f32]) {
+        self.rt.set_batch_lora_scales(row_lora_scales);
+    }
+
     fn set_batch_proj_scales(&mut self, row_proj_scales: &[f32]) {
         self.rt.set_batch_proj_scales(row_proj_scales);
     }

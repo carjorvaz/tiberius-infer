@@ -301,6 +301,16 @@ pub const NEMOCHONK_K_GEMV_F32_SMALL_N_BATCHED_F32: &str = "k_nc_gemv_f32_small_
 pub const NEMOCHONK_K_BF16_TO_F16: &str = "k_nc_bf16_to_f16";
 pub const NEMOCHONK_K_Q8_0_TO_F16: &str = "k_nc_q8_0_to_f16";
 pub const NEMOCHONK_K_DEQUANT_Q4_K_F16: &str = "k_nc_dequant_q4_k_f16";
+pub const NEMOCHONK_K_RELU2_BUILD_MASK_F32: &str = "k_nc_relu2_build_mask_f32";
+pub const NEMOCHONK_K_GEMV_COL_Q8_0_SPARSE_F32: &str = "k_nc_gemv_col_q8_0_sparse_f32";
+pub const NEMOCHONK_K_GEMV_COL_Q8_0_SPARSE_M8_F32: &str = "k_nc_gemv_col_q8_0_sparse_m8_f32";
+pub const NEMOCHONK_K_GEMV_COL_Q4_K_SPARSE_F32: &str = "k_nc_gemv_col_q4_k_sparse_f32";
+pub const NEMOCHONK_K_GEMV_COL_Q4_K_SPARSE_M8_F32: &str = "k_nc_gemv_col_q4_k_sparse_m8_f32";
+pub const NEMOCHONK_K_GEMV_COL_BF16_SPARSE_F32: &str = "k_nc_gemv_col_bf16_sparse_f32";
+pub const NEMOCHONK_K_GEMV_COL_BF16_SPARSE_M8_F32: &str = "k_nc_gemv_col_bf16_sparse_m8_f32";
+pub const NEMOCHONK_K_DEQUANT_Q8_0_COL_F16: &str = "k_nc_dequant_q8_0_col_f16";
+pub const NEMOCHONK_K_DEQUANT_Q4_K_COL_F16: &str = "k_nc_dequant_q4_k_col_f16";
+pub const NEMOCHONK_K_DEQUANT_BF16_COL_F16: &str = "k_nc_dequant_bf16_col_f16";
 pub const NEMOCHONK_K_LM_HEAD_SHORTLIST_Q8_0: &str = "k_nc_lm_head_shortlist_q8_0";
 pub const NEMOCHONK_K_LM_HEAD_SHORTLIST_Q4_K: &str = "k_nc_lm_head_shortlist_q4_k";
 pub const NEMOCHONK_K_LM_HEAD_SHORTLIST_BF16: &str = "k_nc_lm_head_shortlist_bf16";
@@ -392,6 +402,41 @@ pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_DOWN_DET_DEVCOUNT: &str =
     "k_nc_moe_grouped4_mxfp4_soa16_down_det_devcount";
 pub const NEMOCHONK_K_MOE_COEXEC_R4_UP_RELU2_Q8: &str = "k_nc_moe_coexec_r4_up_relu2_q8";
 pub const NEMOCHONK_K_MOE_COEXEC_COL_DOWN_DET: &str = "k_nc_moe_coexec_col_down_det";
+pub const NEMOCHONK_K_REPACK_MXFP4_COL_MAJOR: &str = "k_nc_repack_mxfp4_col_major";
+pub const NEMOCHONK_K_MOE_TOPK_MXFP4_UP_RELU2_SPARSE: &str =
+    "k_nc_moe_topk_mxfp4_up_relu2_sparse";
+pub const NEMOCHONK_K_MOE_TOPK_MXFP4_SOA16_UP_RELU2_SPARSE: &str =
+    "k_nc_moe_topk_mxfp4_soa16_up_relu2_sparse";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_SPARSE: &str =
+    "k_nc_moe_grouped4_mxfp4_up_relu2_sparse";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_SPARSE_DEVCOUNT: &str =
+    "k_nc_moe_grouped4_mxfp4_up_relu2_sparse_devcount";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_SPARSE: &str =
+    "k_nc_moe_grouped4_mxfp4_soa16_up_relu2_sparse";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_SPARSE_DEVCOUNT: &str =
+    "k_nc_moe_grouped4_mxfp4_soa16_up_relu2_sparse_devcount";
+pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_UP_RELU2_SPARSE: &str =
+    "k_nc_moe_grouped8_mxfp4_up_relu2_sparse";
+pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_UP_RELU2_SPARSE_DEVCOUNT: &str =
+    "k_nc_moe_grouped8_mxfp4_up_relu2_sparse_devcount";
+pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_UP_RELU2_SPARSE: &str =
+    "k_nc_moe_grouped8_mxfp4_soa16_up_relu2_sparse";
+pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_UP_RELU2_SPARSE_DEVCOUNT: &str =
+    "k_nc_moe_grouped8_mxfp4_soa16_up_relu2_sparse_devcount";
+pub const NEMOCHONK_K_MOE_COEXEC_R4_UP_RELU2_SPARSE: &str = "k_nc_moe_coexec_r4_up_relu2_sparse";
+pub const NEMOCHONK_K_MOE_TOPK_MXFP4_COL_SPARSE_DOWN: &str = "k_nc_moe_topk_mxfp4_col_sparse_down";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_COL_SPARSE_DOWN: &str =
+    "k_nc_moe_grouped4_mxfp4_col_sparse_down";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_COL_SPARSE_DOWN_DEVCOUNT: &str =
+    "k_nc_moe_grouped4_mxfp4_col_sparse_down_devcount";
+pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_COL_SPARSE_DOWN: &str =
+    "k_nc_moe_grouped8_mxfp4_col_sparse_down";
+pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_COL_SPARSE_DOWN_DEVCOUNT: &str =
+    "k_nc_moe_grouped8_mxfp4_col_sparse_down_devcount";
+pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_COL_DOWN_Q8_DET: &str =
+    "k_nc_moe_grouped8_mxfp4_col_down_q8_det";
+pub const NEMOCHONK_K_MOE_COEXEC_COL_SPARSE_DOWN_DET: &str =
+    "k_nc_moe_coexec_col_sparse_down_det";
 pub const NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32: &str = "k_nc_moe_reduce_routed_norm_f32";
 pub const NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_FROM_DESC_F32: &str =
     "k_nc_moe_reduce_routed_norm_from_desc_f32";
@@ -453,6 +498,16 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_BF16_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_Q8_0_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_DEQUANT_Q4_K_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_RELU2_BUILD_MASK_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_COL_Q8_0_SPARSE_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_COL_Q8_0_SPARSE_M8_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_COL_Q4_K_SPARSE_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_COL_Q4_K_SPARSE_M8_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_COL_BF16_SPARSE_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_COL_BF16_SPARSE_M8_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_DEQUANT_Q8_0_COL_F16, static_smem_bytes: 1_184, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_DEQUANT_Q4_K_COL_F16, static_smem_bytes: 1_312, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_DEQUANT_BF16_COL_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LM_HEAD_SHORTLIST_Q8_0, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LM_HEAD_SHORTLIST_Q4_K, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LM_HEAD_SHORTLIST_BF16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
@@ -524,6 +579,25 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_DOWN_DET_DEVCOUNT, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_COEXEC_R4_UP_RELU2_Q8, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_COEXEC_COL_DOWN_DET, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_REPACK_MXFP4_COL_MAJOR, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_TOPK_MXFP4_UP_RELU2_SPARSE, static_smem_bytes: 128, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_TOPK_MXFP4_SOA16_UP_RELU2_SPARSE, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_SPARSE, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_SPARSE_DEVCOUNT, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_SPARSE, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_SPARSE_DEVCOUNT, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_UP_RELU2_SPARSE, static_smem_bytes: 1_024, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_UP_RELU2_SPARSE_DEVCOUNT, static_smem_bytes: 1_024, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_UP_RELU2_SPARSE, static_smem_bytes: 4_096, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_UP_RELU2_SPARSE_DEVCOUNT, static_smem_bytes: 4_096, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_COEXEC_R4_UP_RELU2_SPARSE, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_TOPK_MXFP4_COL_SPARSE_DOWN, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_COL_SPARSE_DOWN, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_COL_SPARSE_DOWN_DEVCOUNT, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_COL_SPARSE_DOWN, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_COL_SPARSE_DOWN_DEVCOUNT, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_COL_DOWN_Q8_DET, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_COEXEC_COL_SPARSE_DOWN_DET, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_FROM_DESC_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_BATCHED_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
@@ -682,6 +756,16 @@ pub struct NemoChonkPtx {
     pub bf16_to_f16: CudaFunction,
     pub q8_0_to_f16: CudaFunction,
     pub dequant_q4_k_f16: CudaFunction,
+    pub relu2_build_mask_f32: CudaFunction,
+    pub gemv_col_q8_0_sparse_f32: CudaFunction,
+    pub gemv_col_q8_0_sparse_m8_f32: CudaFunction,
+    pub gemv_col_q4_k_sparse_f32: CudaFunction,
+    pub gemv_col_q4_k_sparse_m8_f32: CudaFunction,
+    pub gemv_col_bf16_sparse_f32: CudaFunction,
+    pub gemv_col_bf16_sparse_m8_f32: CudaFunction,
+    pub dequant_q8_0_col_f16: CudaFunction,
+    pub dequant_q4_k_col_f16: CudaFunction,
+    pub dequant_bf16_col_f16: CudaFunction,
     pub lm_head_shortlist_q8_0: CudaFunction,
     pub lm_head_shortlist_q4_k: CudaFunction,
     pub lm_head_shortlist_bf16: CudaFunction,
@@ -753,6 +837,25 @@ pub struct NemoChonkPtx {
     pub moe_grouped4_mxfp4_soa16_down_det_devcount: CudaFunction,
     pub moe_coexec_r4_up_relu2_q8: CudaFunction,
     pub moe_coexec_col_down_det: CudaFunction,
+    pub repack_mxfp4_col_major: CudaFunction,
+    pub moe_topk_mxfp4_up_relu2_sparse: CudaFunction,
+    pub moe_topk_mxfp4_soa16_up_relu2_sparse: CudaFunction,
+    pub moe_grouped4_mxfp4_up_relu2_sparse: CudaFunction,
+    pub moe_grouped4_mxfp4_up_relu2_sparse_devcount: CudaFunction,
+    pub moe_grouped4_mxfp4_soa16_up_relu2_sparse: CudaFunction,
+    pub moe_grouped4_mxfp4_soa16_up_relu2_sparse_devcount: CudaFunction,
+    pub moe_grouped8_mxfp4_up_relu2_sparse: CudaFunction,
+    pub moe_grouped8_mxfp4_up_relu2_sparse_devcount: CudaFunction,
+    pub moe_grouped8_mxfp4_soa16_up_relu2_sparse: CudaFunction,
+    pub moe_grouped8_mxfp4_soa16_up_relu2_sparse_devcount: CudaFunction,
+    pub moe_coexec_r4_up_relu2_sparse: CudaFunction,
+    pub moe_topk_mxfp4_col_sparse_down: CudaFunction,
+    pub moe_grouped4_mxfp4_col_sparse_down: CudaFunction,
+    pub moe_grouped4_mxfp4_col_sparse_down_devcount: CudaFunction,
+    pub moe_grouped8_mxfp4_col_sparse_down: CudaFunction,
+    pub moe_grouped8_mxfp4_col_sparse_down_devcount: CudaFunction,
+    pub moe_grouped8_mxfp4_col_down_q8_det: CudaFunction,
+    pub moe_coexec_col_sparse_down_det: CudaFunction,
     pub moe_reduce_routed_norm_f32: CudaFunction,
     pub moe_reduce_routed_norm_from_desc_f32: CudaFunction,
     pub moe_reduce_routed_norm_batched_f32: CudaFunction,
@@ -820,6 +923,19 @@ impl NemoChonkPtx {
         let bf16_to_f16 = module.function(NEMOCHONK_K_BF16_TO_F16)?;
         let q8_0_to_f16 = module.function(NEMOCHONK_K_Q8_0_TO_F16)?;
         let dequant_q4_k_f16 = module.function(NEMOCHONK_K_DEQUANT_Q4_K_F16)?;
+        let relu2_build_mask_f32 = module.function(NEMOCHONK_K_RELU2_BUILD_MASK_F32)?;
+        let gemv_col_q8_0_sparse_f32 = module.function(NEMOCHONK_K_GEMV_COL_Q8_0_SPARSE_F32)?;
+        let gemv_col_q8_0_sparse_m8_f32 =
+            module.function(NEMOCHONK_K_GEMV_COL_Q8_0_SPARSE_M8_F32)?;
+        let gemv_col_q4_k_sparse_f32 = module.function(NEMOCHONK_K_GEMV_COL_Q4_K_SPARSE_F32)?;
+        let gemv_col_q4_k_sparse_m8_f32 =
+            module.function(NEMOCHONK_K_GEMV_COL_Q4_K_SPARSE_M8_F32)?;
+        let gemv_col_bf16_sparse_f32 = module.function(NEMOCHONK_K_GEMV_COL_BF16_SPARSE_F32)?;
+        let gemv_col_bf16_sparse_m8_f32 =
+            module.function(NEMOCHONK_K_GEMV_COL_BF16_SPARSE_M8_F32)?;
+        let dequant_q8_0_col_f16 = module.function(NEMOCHONK_K_DEQUANT_Q8_0_COL_F16)?;
+        let dequant_q4_k_col_f16 = module.function(NEMOCHONK_K_DEQUANT_Q4_K_COL_F16)?;
+        let dequant_bf16_col_f16 = module.function(NEMOCHONK_K_DEQUANT_BF16_COL_F16)?;
         let lm_head_shortlist_q8_0 = module.function(NEMOCHONK_K_LM_HEAD_SHORTLIST_Q8_0)?;
         let lm_head_shortlist_q4_k = module.function(NEMOCHONK_K_LM_HEAD_SHORTLIST_Q4_K)?;
         let lm_head_shortlist_bf16 = module.function(NEMOCHONK_K_LM_HEAD_SHORTLIST_BF16)?;
@@ -923,6 +1039,43 @@ impl NemoChonkPtx {
         let moe_coexec_r4_up_relu2_q8 =
             module.function(NEMOCHONK_K_MOE_COEXEC_R4_UP_RELU2_Q8)?;
         let moe_coexec_col_down_det = module.function(NEMOCHONK_K_MOE_COEXEC_COL_DOWN_DET)?;
+        let repack_mxfp4_col_major = module.function(NEMOCHONK_K_REPACK_MXFP4_COL_MAJOR)?;
+        let moe_topk_mxfp4_up_relu2_sparse =
+            module.function(NEMOCHONK_K_MOE_TOPK_MXFP4_UP_RELU2_SPARSE)?;
+        let moe_topk_mxfp4_soa16_up_relu2_sparse =
+            module.function(NEMOCHONK_K_MOE_TOPK_MXFP4_SOA16_UP_RELU2_SPARSE)?;
+        let moe_grouped4_mxfp4_up_relu2_sparse =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_SPARSE)?;
+        let moe_grouped4_mxfp4_up_relu2_sparse_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_SPARSE_DEVCOUNT)?;
+        let moe_grouped4_mxfp4_soa16_up_relu2_sparse =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_SPARSE)?;
+        let moe_grouped4_mxfp4_soa16_up_relu2_sparse_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_SPARSE_DEVCOUNT)?;
+        let moe_grouped8_mxfp4_up_relu2_sparse =
+            module.function(NEMOCHONK_K_MOE_GROUPED8_MXFP4_UP_RELU2_SPARSE)?;
+        let moe_grouped8_mxfp4_up_relu2_sparse_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED8_MXFP4_UP_RELU2_SPARSE_DEVCOUNT)?;
+        let moe_grouped8_mxfp4_soa16_up_relu2_sparse =
+            module.function(NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_UP_RELU2_SPARSE)?;
+        let moe_grouped8_mxfp4_soa16_up_relu2_sparse_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_UP_RELU2_SPARSE_DEVCOUNT)?;
+        let moe_coexec_r4_up_relu2_sparse =
+            module.function(NEMOCHONK_K_MOE_COEXEC_R4_UP_RELU2_SPARSE)?;
+        let moe_topk_mxfp4_col_sparse_down =
+            module.function(NEMOCHONK_K_MOE_TOPK_MXFP4_COL_SPARSE_DOWN)?;
+        let moe_grouped4_mxfp4_col_sparse_down =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_COL_SPARSE_DOWN)?;
+        let moe_grouped4_mxfp4_col_sparse_down_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_COL_SPARSE_DOWN_DEVCOUNT)?;
+        let moe_grouped8_mxfp4_col_sparse_down =
+            module.function(NEMOCHONK_K_MOE_GROUPED8_MXFP4_COL_SPARSE_DOWN)?;
+        let moe_grouped8_mxfp4_col_sparse_down_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED8_MXFP4_COL_SPARSE_DOWN_DEVCOUNT)?;
+        let moe_grouped8_mxfp4_col_down_q8_det =
+            module.function(NEMOCHONK_K_MOE_GROUPED8_MXFP4_COL_DOWN_Q8_DET)?;
+        let moe_coexec_col_sparse_down_det =
+            module.function(NEMOCHONK_K_MOE_COEXEC_COL_SPARSE_DOWN_DET)?;
         let moe_reduce_routed_norm_f32 =
             module.function(NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32)?;
         let moe_reduce_routed_norm_from_desc_f32 =
@@ -986,6 +1139,16 @@ impl NemoChonkPtx {
             bf16_to_f16,
             q8_0_to_f16,
             dequant_q4_k_f16,
+            relu2_build_mask_f32,
+            gemv_col_q8_0_sparse_f32,
+            gemv_col_q8_0_sparse_m8_f32,
+            gemv_col_q4_k_sparse_f32,
+            gemv_col_q4_k_sparse_m8_f32,
+            gemv_col_bf16_sparse_f32,
+            gemv_col_bf16_sparse_m8_f32,
+            dequant_q8_0_col_f16,
+            dequant_q4_k_col_f16,
+            dequant_bf16_col_f16,
             lm_head_shortlist_q8_0,
             lm_head_shortlist_q4_k,
             lm_head_shortlist_bf16,
@@ -1057,6 +1220,25 @@ impl NemoChonkPtx {
             moe_grouped4_mxfp4_soa16_down_det_devcount,
             moe_coexec_r4_up_relu2_q8,
             moe_coexec_col_down_det,
+            repack_mxfp4_col_major,
+            moe_topk_mxfp4_up_relu2_sparse,
+            moe_topk_mxfp4_soa16_up_relu2_sparse,
+            moe_grouped4_mxfp4_up_relu2_sparse,
+            moe_grouped4_mxfp4_up_relu2_sparse_devcount,
+            moe_grouped4_mxfp4_soa16_up_relu2_sparse,
+            moe_grouped4_mxfp4_soa16_up_relu2_sparse_devcount,
+            moe_grouped8_mxfp4_up_relu2_sparse,
+            moe_grouped8_mxfp4_up_relu2_sparse_devcount,
+            moe_grouped8_mxfp4_soa16_up_relu2_sparse,
+            moe_grouped8_mxfp4_soa16_up_relu2_sparse_devcount,
+            moe_coexec_r4_up_relu2_sparse,
+            moe_topk_mxfp4_col_sparse_down,
+            moe_grouped4_mxfp4_col_sparse_down,
+            moe_grouped4_mxfp4_col_sparse_down_devcount,
+            moe_grouped8_mxfp4_col_sparse_down,
+            moe_grouped8_mxfp4_col_sparse_down_devcount,
+            moe_grouped8_mxfp4_col_down_q8_det,
+            moe_coexec_col_sparse_down_det,
             moe_reduce_routed_norm_f32,
             moe_reduce_routed_norm_from_desc_f32,
             moe_reduce_routed_norm_batched_f32,
@@ -3698,6 +3880,7 @@ impl NemoChonkPtx {
         let mut dk_i = to_i32(dk, "dk")?;
         let mut dv_i = to_i32(dv, "dv")?;
         let mut r_i = to_i32(r_steps, "r_steps")?;
+        let mut inv_dv_f = 1.0f32 / (dv as f32);
         let mut params = [
             &mut qkv_p as *mut u64 as *mut c_void,
             &mut a_p as *mut u64 as *mut c_void,
@@ -3718,6 +3901,7 @@ impl NemoChonkPtx {
             &mut dm_f as *mut f32 as *mut c_void,
             &mut l2_f as *mut f32 as *mut c_void,
             &mut rms_f as *mut f32 as *mut c_void,
+            &mut inv_dv_f as *mut f32 as *mut c_void,
         ];
         // SAFETY: Parameter types match k_nc_gdp_step_generic ABI and dk/dv/r bounds are checked above.
         unsafe {
@@ -3938,6 +4122,7 @@ impl NemoChonkPtx {
         let mut dk_i = to_i32(dk, "dk")?;
         let mut dv_i = to_i32(dv, "dv")?;
         let mut r_i = to_i32(r_steps, "r_steps")?;
+        let mut inv_dv_f = 1.0f32 / (dv as f32);
         let mut params = [
             &mut qkv_p as *mut u64 as *mut c_void,
             &mut a_p as *mut u64 as *mut c_void,
@@ -3960,6 +4145,7 @@ impl NemoChonkPtx {
             &mut dm_f as *mut f32 as *mut c_void,
             &mut l2_f as *mut f32 as *mut c_void,
             &mut rms_f as *mut f32 as *mut c_void,
+            &mut inv_dv_f as *mut f32 as *mut c_void,
         ];
         // SAFETY: Parameter types match k_nc_gdp_step_generic_ragged ABI and bounds are checked above.
         unsafe {
@@ -8001,6 +8187,1476 @@ impl NemoChonkPtx {
                 stream,
                 &mut params,
             )
+        }
+    }
+
+    pub fn repack_mxfp4_col_major(
+        &self,
+        src_raw: CUdeviceptr,
+        dst_col: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!(
+                "repack_mxfp4_col_major requires k % 32 == 0, got n={n} k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 32)?;
+        let grid_y = to_u32_nonzero(k / 32, "nb_cols")?;
+        let mut s_p = src_raw;
+        let mut d_p = dst_col;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_repack_mxfp4_col_major ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.repack_mxfp4_col_major
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn relu2_build_mask_f32(
+        &self,
+        x_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        union_mask: CUdeviceptr,
+        sum_y_sub: CUdeviceptr,
+        m: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("relu2_build_mask_f32 requires k % 32 == 0, got k={k}"));
+        }
+        let grid_x = div_ceil_u32(k / 32, 8)?;
+        let mut x_p = x_f32;
+        let mut mm_p = mid_mask;
+        let mut um_p = union_mask;
+        let mut sy_p = sum_y_sub;
+        let mut m_i = to_i32(m, "m")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut um_p as *mut u64 as *mut c_void,
+            &mut sy_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_relu2_build_mask_f32 ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.relu2_build_mask_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_col_q8_0_sparse_f32(
+        &self,
+        w_col: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        union_mask: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if m > 8 || k % 32 != 0 {
+            return Err(format!(
+                "gemv_col_q8_0_sparse_f32 requires m in 1..=8 and k % 32 == 0, got m={m} k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 32)?;
+        let mut w_p = w_col;
+        let mut x_p = x_f32;
+        let mut u_p = union_mask;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut u_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        if m <= 4 {
+            // SAFETY: Parameter layout matches k_nc_gemv_col_q8_0_sparse_f32 ABI with m <= 4 and k % 32 == 0.
+            unsafe {
+                self.gemv_col_q8_0_sparse_f32
+                    .launch((grid_x, 1, 1), (32, 1, 1), 0, stream, &mut params)
+            }
+        } else {
+            // SAFETY: Parameter layout matches k_nc_gemv_col_q8_0_sparse_m8_f32 ABI with m <= 8 and k % 32 == 0.
+            unsafe {
+                self.gemv_col_q8_0_sparse_m8_f32
+                    .launch((grid_x, 1, 1), (32, 1, 1), 0, stream, &mut params)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_col_q4_k_sparse_f32(
+        &self,
+        w_col: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        union_mask: CUdeviceptr,
+        sum_y_sub: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if m > 8 || k % 256 != 0 {
+            return Err(format!(
+                "gemv_col_q4_k_sparse_f32 requires m in 1..=8 and k % 256 == 0, got m={m} k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 64)?;
+        let mut w_p = w_col;
+        let mut x_p = x_f32;
+        let mut u_p = union_mask;
+        let mut s_p = sum_y_sub;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut u_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        if m <= 4 {
+            // SAFETY: Parameter layout matches k_nc_gemv_col_q4_k_sparse_f32 ABI with m <= 4 and k % 256 == 0.
+            unsafe {
+                self.gemv_col_q4_k_sparse_f32
+                    .launch((grid_x, 1, 1), (32, 1, 1), 0, stream, &mut params)
+            }
+        } else {
+            // SAFETY: Parameter layout matches k_nc_gemv_col_q4_k_sparse_m8_f32 ABI with m <= 8 and k % 256 == 0.
+            unsafe {
+                self.gemv_col_q4_k_sparse_m8_f32
+                    .launch((grid_x, 1, 1), (32, 1, 1), 0, stream, &mut params)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_col_bf16_sparse_f32(
+        &self,
+        w_col: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        union_mask: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if m > 8 || k % 32 != 0 {
+            return Err(format!(
+                "gemv_col_bf16_sparse_f32 requires m in 1..=8 and k % 32 == 0, got m={m} k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 64)?;
+        let mut w_p = w_col;
+        let mut x_p = x_f32;
+        let mut u_p = union_mask;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut u_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        if m <= 4 {
+            // SAFETY: Parameter layout matches k_nc_gemv_col_bf16_sparse_f32 ABI with m <= 4 and k % 32 == 0.
+            unsafe {
+                self.gemv_col_bf16_sparse_f32
+                    .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut params)
+            }
+        } else {
+            // SAFETY: Parameter layout matches k_nc_gemv_col_bf16_sparse_m8_f32 ABI with m <= 8 and k % 32 == 0.
+            unsafe {
+                self.gemv_col_bf16_sparse_m8_f32
+                    .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut params)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_q8_0_col_f16(
+        &self,
+        w_col: CUdeviceptr,
+        dst_f16: CUdeviceptr,
+        row_start: usize,
+        tn: usize,
+        total_n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if tn == 0 || total_n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 || row_start.saturating_add(tn) > total_n {
+            return Err(format!(
+                "dequant_q8_0_col_f16 invalid args row_start={row_start} tn={tn} total_n={total_n} k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(tn, 32)?;
+        let grid_y = to_u32_nonzero(k / 32, "nb_cols")?;
+        let mut w_p = w_col;
+        let mut d_p = dst_f16;
+        let mut rs_i = to_i32(row_start, "row_start")?;
+        let mut tn_i = to_i32(tn, "tn")?;
+        let mut n_i = to_i32(total_n, "total_n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut rs_i as *mut i32 as *mut c_void,
+            &mut tn_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_dequant_q8_0_col_f16 ABI and bounds are checked above.
+        unsafe {
+            self.dequant_q8_0_col_f16
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_q4_k_col_f16(
+        &self,
+        w_col: CUdeviceptr,
+        dst_f16: CUdeviceptr,
+        row_start: usize,
+        tn: usize,
+        total_n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if tn == 0 || total_n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 || row_start.saturating_add(tn) > total_n {
+            return Err(format!(
+                "dequant_q4_k_col_f16 invalid args row_start={row_start} tn={tn} total_n={total_n} k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(tn, 32)?;
+        let grid_y = to_u32_nonzero(k / 32, "nb32")?;
+        let mut w_p = w_col;
+        let mut d_p = dst_f16;
+        let mut rs_i = to_i32(row_start, "row_start")?;
+        let mut tn_i = to_i32(tn, "tn")?;
+        let mut n_i = to_i32(total_n, "total_n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut rs_i as *mut i32 as *mut c_void,
+            &mut tn_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_dequant_q4_k_col_f16 ABI and bounds are checked above.
+        unsafe {
+            self.dequant_q4_k_col_f16
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_bf16_col_f16(
+        &self,
+        w_col: CUdeviceptr,
+        dst_f16_kn: CUdeviceptr,
+        row_start: usize,
+        tn: usize,
+        total_n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if tn == 0 || total_n == 0 || k == 0 {
+            return Ok(());
+        }
+        if row_start.saturating_add(tn) > total_n {
+            return Err(format!(
+                "dequant_bf16_col_f16 invalid args row_start={row_start} tn={tn} total_n={total_n} k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(tn, 256)?;
+        let grid_y = to_u32_nonzero(k.min(256), "k_grid")?;
+        let mut w_p = w_col;
+        let mut d_p = dst_f16_kn;
+        let mut rs_i = to_i32(row_start, "row_start")?;
+        let mut tn_i = to_i32(tn, "tn")?;
+        let mut n_i = to_i32(total_n, "total_n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut rs_i as *mut i32 as *mut c_void,
+            &mut tn_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_dequant_bf16_col_f16 ABI and bounds are checked above.
+        unsafe {
+            self.dequant_bf16_col_f16
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_col_q8_0_tc_1pass(
+        &self,
+        cublas: &CublasHandle,
+        w_col: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        x_f16_stage: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("gemm_col_q8_0_tc_1pass requires k % 32 == 0, got {k}"));
+        }
+        let x_elems = m
+            .checked_mul(k)
+            .ok_or_else(|| "gemm_col_q8_0_tc_1pass x_elems overflow".to_string())?;
+        self.f32_to_f16(x_f32, x_f16_stage, x_elems as u64, stream)?;
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
+        let raw_tile = (eff_stage / k).min(n);
+        let tile_n = if raw_tile >= 32 && raw_tile < n {
+            raw_tile & !31usize
+        } else if raw_tile >= 16 && raw_tile < n {
+            raw_tile & !15usize
+        } else {
+            raw_tile
+        };
+        if tile_n == 0 {
+            return Err(format!(
+                "gemm_col_q8_0_tc_1pass w_stage_elems={w_stage_elems} cannot hold 1 row of k={k}"
+            ));
+        }
+        let mut row0 = 0usize;
+        while row0 < n {
+            let tn = tile_n.min(n - row0);
+            self.dequant_q8_0_col_f16(w_col, w_f16_stage, row0, tn, n, k, stream)?;
+            if tn == n {
+                cublas.gemm_f16_tn_f32(w_f16_stage, x_f16_stage, y_f32, m, n, k, stream)?;
+            } else {
+                cublas.gemm_strided_batched_f16_in(
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    tn,
+                    m,
+                    k,
+                    1.0,
+                    w_f16_stage,
+                    k,
+                    0,
+                    x_f16_stage,
+                    k,
+                    0,
+                    0.0,
+                    y_f32 + (row0 * 4) as u64,
+                    CUDA_R_32F,
+                    n,
+                    0,
+                    1,
+                    stream,
+                )?;
+            }
+            row0 += tn;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_col_q4_k_tc_1pass(
+        &self,
+        cublas: &CublasHandle,
+        w_col: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        x_f16_stage: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("gemm_col_q4_k_tc_1pass requires k % 256 == 0, got {k}"));
+        }
+        let x_elems = m
+            .checked_mul(k)
+            .ok_or_else(|| "gemm_col_q4_k_tc_1pass x_elems overflow".to_string())?;
+        self.f32_to_f16(x_f32, x_f16_stage, x_elems as u64, stream)?;
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
+        let raw_tile = (eff_stage / k).min(n);
+        let tile_n = if raw_tile >= 32 && raw_tile < n {
+            raw_tile & !31usize
+        } else if raw_tile >= 16 && raw_tile < n {
+            raw_tile & !15usize
+        } else {
+            raw_tile
+        };
+        if tile_n == 0 {
+            return Err(format!(
+                "gemm_col_q4_k_tc_1pass w_stage_elems={w_stage_elems} cannot hold 1 row of k={k}"
+            ));
+        }
+        let mut row0 = 0usize;
+        while row0 < n {
+            let tn = tile_n.min(n - row0);
+            self.dequant_q4_k_col_f16(w_col, w_f16_stage, row0, tn, n, k, stream)?;
+            if tn == n {
+                cublas.gemm_f16_tn_f32(w_f16_stage, x_f16_stage, y_f32, m, n, k, stream)?;
+            } else {
+                cublas.gemm_strided_batched_f16_in(
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    tn,
+                    m,
+                    k,
+                    1.0,
+                    w_f16_stage,
+                    k,
+                    0,
+                    x_f16_stage,
+                    k,
+                    0,
+                    0.0,
+                    y_f32 + (row0 * 4) as u64,
+                    CUDA_R_32F,
+                    n,
+                    0,
+                    1,
+                    stream,
+                )?;
+            }
+            row0 += tn;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_col_bf16_tc_split2_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w_col: CUdeviceptr,
+        x_f16_hi: CUdeviceptr,
+        x_f16_lo: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
+        let raw_tile = (eff_stage / k).min(n);
+        let tile_n = if raw_tile >= 16 && raw_tile < n {
+            raw_tile & !15usize
+        } else {
+            raw_tile
+        };
+        if tile_n == 0 {
+            return Err(format!(
+                "gemm_col_bf16_tc_split2 w_stage_elems={w_stage_elems} cannot hold 1 row of k={k}"
+            ));
+        }
+        let mut row0 = 0usize;
+        while row0 < n {
+            let tn = tile_n.min(n - row0);
+            if row0 == 0 && tn == n {
+                let n_elems = n
+                    .checked_mul(k)
+                    .ok_or_else(|| "gemm_col_bf16_tc n_elems overflow".to_string())?;
+                self.bf16_to_f16(w_col, w_f16_stage, n_elems as u64, stream)?;
+            } else {
+                self.dequant_bf16_col_f16(w_col, w_f16_stage, row0, tn, n, k, stream)?;
+            }
+            let y_tile = y_f32 + (row0 * 4) as u64;
+            cublas.gemm_strided_batched_f16_in(
+                CUBLAS_OP_N,
+                CUBLAS_OP_N,
+                tn,
+                m,
+                k,
+                8.0,
+                w_f16_stage,
+                tn,
+                0,
+                x_f16_hi,
+                k,
+                0,
+                0.0,
+                y_tile,
+                CUDA_R_32F,
+                n,
+                0,
+                1,
+                stream,
+            )?;
+            cublas.gemm_strided_batched_f16_in(
+                CUBLAS_OP_N,
+                CUBLAS_OP_N,
+                tn,
+                m,
+                k,
+                8.0 / 2048.0,
+                w_f16_stage,
+                tn,
+                0,
+                x_f16_lo,
+                k,
+                0,
+                1.0,
+                y_tile,
+                CUDA_R_32F,
+                n,
+                0,
+                1,
+                stream,
+            )?;
+            row0 += tn;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_col_bf16_tc(
+        &self,
+        cublas: &CublasHandle,
+        w_col: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        x_f16_stage: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let x_elems = m
+            .checked_mul(k)
+            .ok_or_else(|| "gemm_col_bf16_tc x_elems overflow".to_string())?;
+        let x_lo_reserve = x_elems.saturating_add(7) & !7usize;
+        let max_x_lo = w_stage_elems / 2;
+        let raw_m_step =
+            if x_lo_reserve <= max_x_lo && w_stage_elems >= x_lo_reserve.saturating_add(k) {
+                m
+            } else {
+                (max_x_lo / k).min(m)
+            };
+        let m_step = if raw_m_step >= 16 && raw_m_step < m {
+            raw_m_step & !15usize
+        } else {
+            raw_m_step
+        };
+        if m_step > 0 {
+            let mut m0 = 0usize;
+            let mut can_split2 = true;
+            while m0 < m {
+                let mc = m_step.min(m - m0);
+                let sub_x_elems = mc
+                    .checked_mul(k)
+                    .ok_or_else(|| "gemm_col_bf16_tc sub_x_elems overflow".to_string())?;
+                let sub_reserve = sub_x_elems.saturating_add(7) & !7usize;
+                if w_stage_elems < sub_reserve.saturating_add(k) {
+                    can_split2 = false;
+                    break;
+                }
+                let w_sub_elems = (w_stage_elems - sub_reserve) & !7usize;
+                if w_sub_elems < k {
+                    can_split2 = false;
+                    break;
+                }
+                let x_lo_ptr = w_f16_stage + (w_sub_elems * 2) as u64;
+                let x_off = m0
+                    .checked_mul(k)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| "gemm_col_bf16_tc x offset overflow".to_string())?;
+                let y_off = m0
+                    .checked_mul(n)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| "gemm_col_bf16_tc y offset overflow".to_string())?;
+                self.f32_to_f16_split2(
+                    x_f32 + x_off as u64,
+                    x_f16_stage,
+                    x_lo_ptr,
+                    sub_x_elems as u64,
+                    stream,
+                )?;
+                self.gemm_col_bf16_tc_split2_from_f16_x(
+                    cublas,
+                    w_col,
+                    x_f16_stage,
+                    x_lo_ptr,
+                    w_f16_stage,
+                    y_f32 + y_off as u64,
+                    mc,
+                    n,
+                    k,
+                    w_sub_elems,
+                    stream,
+                )?;
+                m0 += mc;
+            }
+            if can_split2 {
+                return Ok(());
+            }
+        }
+        self.f32_to_f16(x_f32, x_f16_stage, x_elems as u64, stream)?;
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
+        let raw_tile = (eff_stage / k).min(n);
+        let tile_n = if raw_tile >= 16 && raw_tile < n {
+            raw_tile & !15usize
+        } else {
+            raw_tile
+        };
+        if tile_n == 0 {
+            return Err(format!(
+                "gemm_col_bf16_tc w_stage_elems={w_stage_elems} cannot hold 1 row of k={k}"
+            ));
+        }
+        let mut row0 = 0usize;
+        while row0 < n {
+            let tn = tile_n.min(n - row0);
+            if row0 == 0 && tn == n {
+                let n_elems = n
+                    .checked_mul(k)
+                    .ok_or_else(|| "gemm_col_bf16_tc n_elems overflow".to_string())?;
+                self.bf16_to_f16(w_col, w_f16_stage, n_elems as u64, stream)?;
+            } else {
+                self.dequant_bf16_col_f16(w_col, w_f16_stage, row0, tn, n, k, stream)?;
+            }
+            cublas.gemm_strided_batched_f16_in(
+                CUBLAS_OP_N,
+                CUBLAS_OP_N,
+                tn,
+                m,
+                k,
+                1.0,
+                w_f16_stage,
+                tn,
+                0,
+                x_f16_stage,
+                k,
+                0,
+                0.0,
+                y_f32 + (row0 * 4) as u64,
+                CUDA_R_32F,
+                n,
+                0,
+                1,
+                stream,
+            )?;
+            row0 += tn;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_mxfp4_up_relu2_sparse(
+        &self,
+        desc: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        n_hits: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_hits == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        if n_hits > NC_MOE_TOPK_MAX {
+            return Err(format!(
+                "moe_topk_mxfp4_up_relu2_sparse n_hits={n_hits} exceeds {NC_MOE_TOPK_MAX}"
+            ));
+        }
+        let mut d_p = desc;
+        let mut x_p = x_q8_1;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        if soa16 {
+            if fe % 128 != 0 || dl % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_topk up sparse requires fe % 128 == 0 and dl % 256 == 0, got fe={fe} dl={dl}"
+                ));
+            }
+            let total_tiles = n_hits
+                .checked_mul(fe / 128)
+                .ok_or_else(|| "moe_topk_mxfp4_soa16_up_sparse tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter layout matches k_nc_moe_topk_mxfp4_soa16_up_relu2_sparse ABI.
+            return unsafe {
+                self.moe_topk_mxfp4_soa16_up_relu2_sparse
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "raw moe_topk up sparse requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let grid_x = to_u32_nonzero(fe / 32, "n_q8")?;
+        let grid_y = to_u32_nonzero(n_hits, "n_hits")?;
+        // SAFETY: Parameter layout matches k_nc_moe_topk_mxfp4_up_relu2_sparse ABI.
+        unsafe {
+            self.moe_topk_mxfp4_up_relu2_sparse
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_mxfp4_col_sparse_down(
+        &self,
+        desc: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        tmp_down: CUdeviceptr,
+        n_hits: usize,
+        dl: usize,
+        fe: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_hits == 0 || dl == 0 || fe == 0 {
+            return Ok(());
+        }
+        if n_hits > NC_MOE_TOPK_MAX || fe % 32 != 0 {
+            return Err(format!(
+                "moe_topk_mxfp4_col_sparse_down invalid n_hits={n_hits} fe={fe}"
+            ));
+        }
+        let n_tiles_n = dl.saturating_add(127) / 128;
+        let total_tiles = n_hits
+            .checked_mul(n_tiles_n)
+            .ok_or_else(|| "moe_topk_mxfp4_col_sparse_down tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(544), "grid_x")?;
+        let mut d_p = desc;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut td_p = tmp_down;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut td_p as *mut u64 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_topk_mxfp4_col_sparse_down ABI and fe % 32 == 0.
+        unsafe {
+            self.moe_topk_mxfp4_col_sparse_down
+                .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped4_mxfp4_up_relu2_sparse(
+        &self,
+        descs: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        n_descs: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_descs == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut x_p = x_q8_1;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut nd_i = to_i32(n_descs, "n_descs")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut nd_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        if soa16 {
+            if fe % 128 != 0 || dl % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped4 up sparse requires fe % 128 == 0 and dl % 256 == 0, got fe={fe} dl={dl}"
+                ));
+            }
+            let total_tiles = n_descs
+                .checked_mul(fe / 128)
+                .ok_or_else(|| "moe_grouped4_soa16_up_sparse tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_soa16_up_relu2_sparse ABI.
+            return unsafe {
+                self.moe_grouped4_mxfp4_soa16_up_relu2_sparse
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "raw moe_grouped4 up sparse requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let total_tiles = n_descs
+            .checked_mul(fe / 32)
+            .ok_or_else(|| "moe_grouped4_up_sparse tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_up_relu2_sparse ABI.
+        unsafe {
+            self.moe_grouped4_mxfp4_up_relu2_sparse
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped4_mxfp4_up_relu2_sparse_devcount(
+        &self,
+        descs: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        d_n_descs: CUdeviceptr,
+        max_descs: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if max_descs == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut x_p = x_q8_1;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut nd_p = d_n_descs;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut nd_p as *mut u64 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        if soa16 {
+            if fe % 128 != 0 || dl % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped4_devcount up sparse requires fe % 128 == 0 and dl % 256 == 0, got fe={fe} dl={dl}"
+                ));
+            }
+            let total_tiles = max_descs
+                .checked_mul(fe / 128)
+                .ok_or_else(|| "moe_grouped4_soa16_up_sparse_devcount tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_soa16_up_relu2_sparse_devcount ABI.
+            return unsafe {
+                self.moe_grouped4_mxfp4_soa16_up_relu2_sparse_devcount
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "raw moe_grouped4_devcount up sparse requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let total_tiles = max_descs
+            .checked_mul(fe / 32)
+            .ok_or_else(|| "moe_grouped4_up_sparse_devcount tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_up_relu2_sparse_devcount ABI.
+        unsafe {
+            self.moe_grouped4_mxfp4_up_relu2_sparse_devcount
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped4_mxfp4_col_sparse_down(
+        &self,
+        descs: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        tmp_down: CUdeviceptr,
+        n_descs: usize,
+        top_k: usize,
+        dl: usize,
+        fe: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_descs == 0 || dl == 0 || fe == 0 || top_k == 0 {
+            return Ok(());
+        }
+        if fe % 32 != 0 {
+            return Err(format!(
+                "moe_grouped4_mxfp4_col_sparse_down requires fe % 32 == 0, got fe={fe}"
+            ));
+        }
+        let n_tiles_n = dl.saturating_add(127) / 128;
+        let total_tiles = n_descs
+            .checked_mul(n_tiles_n)
+            .ok_or_else(|| "moe_grouped4_mxfp4_col_sparse_down tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(544), "grid_x")?;
+        let mut d_p = descs;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut td_p = tmp_down;
+        let mut nd_i = to_i32(n_descs, "n_descs")?;
+        let mut tk_i = to_i32(top_k, "top_k")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut td_p as *mut u64 as *mut c_void,
+            &mut nd_i as *mut i32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_col_sparse_down ABI and fe % 32 == 0.
+        unsafe {
+            self.moe_grouped4_mxfp4_col_sparse_down
+                .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped4_mxfp4_col_sparse_down_devcount(
+        &self,
+        descs: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        tmp_down: CUdeviceptr,
+        d_n_descs: CUdeviceptr,
+        max_descs: usize,
+        top_k: usize,
+        dl: usize,
+        fe: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if max_descs == 0 || dl == 0 || fe == 0 || top_k == 0 {
+            return Ok(());
+        }
+        if fe % 32 != 0 {
+            return Err(format!(
+                "moe_grouped4_mxfp4_col_sparse_down_devcount requires fe % 32 == 0, got fe={fe}"
+            ));
+        }
+        let n_tiles_n = dl.saturating_add(127) / 128;
+        let total_tiles = max_descs
+            .checked_mul(n_tiles_n)
+            .ok_or_else(|| "moe_grouped4_col_sparse_down_devcount tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(544), "grid_x")?;
+        let mut d_p = descs;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut td_p = tmp_down;
+        let mut nd_p = d_n_descs;
+        let mut tk_i = to_i32(top_k, "top_k")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut td_p as *mut u64 as *mut c_void,
+            &mut nd_p as *mut u64 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_col_sparse_down_devcount ABI and fe % 32 == 0.
+        unsafe {
+            self.moe_grouped4_mxfp4_col_sparse_down_devcount
+                .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped8_mxfp4_up_relu2_sparse(
+        &self,
+        descs: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        n_descs: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_descs == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut x_p = x_q8_1;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut nd_i = to_i32(n_descs, "n_descs")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut nd_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        if soa16 {
+            if fe % 128 != 0 || dl % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped8 up sparse requires fe % 128 == 0 and dl % 256 == 0, got fe={fe} dl={dl}"
+                ));
+            }
+            let total_tiles = n_descs
+                .checked_mul(fe / 128)
+                .ok_or_else(|| "moe_grouped8_soa16_up_sparse tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter layout matches k_nc_moe_grouped8_mxfp4_soa16_up_relu2_sparse ABI.
+            return unsafe {
+                self.moe_grouped8_mxfp4_soa16_up_relu2_sparse
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "raw moe_grouped8 up sparse requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let total_tiles = n_descs
+            .checked_mul(fe / 32)
+            .ok_or_else(|| "moe_grouped8_up_sparse tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter layout matches k_nc_moe_grouped8_mxfp4_up_relu2_sparse ABI.
+        unsafe {
+            self.moe_grouped8_mxfp4_up_relu2_sparse
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped8_mxfp4_up_relu2_sparse_devcount(
+        &self,
+        descs: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        d_n_descs: CUdeviceptr,
+        max_descs: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if max_descs == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut x_p = x_q8_1;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut nd_p = d_n_descs;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut nd_p as *mut u64 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        if soa16 {
+            if fe % 128 != 0 || dl % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped8_devcount up sparse requires fe % 128 == 0 and dl % 256 == 0, got fe={fe} dl={dl}"
+                ));
+            }
+            let total_tiles = max_descs
+                .checked_mul(fe / 128)
+                .ok_or_else(|| "moe_grouped8_soa16_up_sparse_devcount tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter layout matches k_nc_moe_grouped8_mxfp4_soa16_up_relu2_sparse_devcount ABI.
+            return unsafe {
+                self.moe_grouped8_mxfp4_soa16_up_relu2_sparse_devcount
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "raw moe_grouped8_devcount up sparse requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let total_tiles = max_descs
+            .checked_mul(fe / 32)
+            .ok_or_else(|| "moe_grouped8_up_sparse_devcount tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter layout matches k_nc_moe_grouped8_mxfp4_up_relu2_sparse_devcount ABI.
+        unsafe {
+            self.moe_grouped8_mxfp4_up_relu2_sparse_devcount
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped8_mxfp4_col_sparse_down(
+        &self,
+        descs: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        tmp_down: CUdeviceptr,
+        n_descs: usize,
+        top_k: usize,
+        dl: usize,
+        fe: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_descs == 0 || dl == 0 || fe == 0 || top_k == 0 {
+            return Ok(());
+        }
+        if fe % 32 != 0 {
+            return Err(format!(
+                "moe_grouped8_mxfp4_col_sparse_down requires fe % 32 == 0, got fe={fe}"
+            ));
+        }
+        let n_tiles_n = dl.saturating_add(127) / 128;
+        let total_tiles = n_descs
+            .checked_mul(n_tiles_n)
+            .ok_or_else(|| "moe_grouped8_mxfp4_col_sparse_down tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(544), "grid_x")?;
+        let mut d_p = descs;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut td_p = tmp_down;
+        let mut nd_i = to_i32(n_descs, "n_descs")?;
+        let mut tk_i = to_i32(top_k, "top_k")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut td_p as *mut u64 as *mut c_void,
+            &mut nd_i as *mut i32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_grouped8_mxfp4_col_sparse_down ABI and fe % 32 == 0.
+        unsafe {
+            self.moe_grouped8_mxfp4_col_sparse_down
+                .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped8_mxfp4_col_sparse_down_devcount(
+        &self,
+        descs: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        tmp_down: CUdeviceptr,
+        d_n_descs: CUdeviceptr,
+        max_descs: usize,
+        top_k: usize,
+        dl: usize,
+        fe: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if max_descs == 0 || dl == 0 || fe == 0 || top_k == 0 {
+            return Ok(());
+        }
+        if fe % 32 != 0 {
+            return Err(format!(
+                "moe_grouped8_mxfp4_col_sparse_down_devcount requires fe % 32 == 0, got fe={fe}"
+            ));
+        }
+        let n_tiles_n = dl.saturating_add(127) / 128;
+        let total_tiles = max_descs
+            .checked_mul(n_tiles_n)
+            .ok_or_else(|| "moe_grouped8_col_sparse_down_devcount tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(544), "grid_x")?;
+        let mut d_p = descs;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut td_p = tmp_down;
+        let mut nd_p = d_n_descs;
+        let mut tk_i = to_i32(top_k, "top_k")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut td_p as *mut u64 as *mut c_void,
+            &mut nd_p as *mut u64 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_grouped8_mxfp4_col_sparse_down_devcount ABI and fe % 32 == 0.
+        unsafe {
+            self.moe_grouped8_mxfp4_col_sparse_down_devcount
+                .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped8_mxfp4_col_down_q8_det(
+        &self,
+        descs: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        tmp_down: CUdeviceptr,
+        n_descs: usize,
+        top_k: usize,
+        dl: usize,
+        fe: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_descs == 0 || dl == 0 || fe == 0 || top_k == 0 {
+            return Ok(());
+        }
+        if fe % 32 != 0 {
+            return Err(format!(
+                "moe_grouped8_mxfp4_col_down_q8_det requires fe % 32 == 0, got fe={fe}"
+            ));
+        }
+        let n_tiles_n = dl.saturating_add(127) / 128;
+        let total_tiles = n_descs
+            .checked_mul(n_tiles_n)
+            .ok_or_else(|| "moe_grouped8_mxfp4_col_down_q8_det tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(544), "grid_x")?;
+        let mut d_p = descs;
+        let mut mid_p = mid_q8_1;
+        let mut td_p = tmp_down;
+        let mut nd_i = to_i32(n_descs, "n_descs")?;
+        let mut tk_i = to_i32(top_k, "top_k")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut td_p as *mut u64 as *mut c_void,
+            &mut nd_i as *mut i32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_grouped8_mxfp4_col_down_q8_det ABI and fe % 32 == 0.
+        unsafe {
+            self.moe_grouped8_mxfp4_col_down_q8_det
+                .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_coexec_r4_up_relu2_sparse(
+        &self,
+        w_r4: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        tok_ids: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        m_cnt: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m_cnt == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "moe_coexec_r4_up_relu2_sparse requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let grid_x = to_u32_nonzero(fe / 32, "fe_tiles")?;
+        let mut w_p = w_r4;
+        let mut x_p = x_q8_1;
+        let mut t_p = tok_ids;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut mc_i = to_i32(m_cnt, "m_cnt")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut t_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut mc_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_coexec_r4_up_relu2_sparse ABI and 32-alignment is verified.
+        unsafe {
+            self.moe_coexec_r4_up_relu2_sparse
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_coexec_col_sparse_down_det(
+        &self,
+        w_col: CUdeviceptr,
+        mid_f32: CUdeviceptr,
+        mid_mask: CUdeviceptr,
+        weights: CUdeviceptr,
+        out_tok_ids: CUdeviceptr,
+        y_lat: CUdeviceptr,
+        m_cnt: usize,
+        dl: usize,
+        fe: usize,
+        add_to_dst: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m_cnt == 0 || dl == 0 || fe == 0 {
+            return Ok(());
+        }
+        if fe % 32 != 0 {
+            return Err(format!(
+                "moe_coexec_col_sparse_down_det requires fe % 32 == 0, got fe={fe}"
+            ));
+        }
+        let grid_x = div_ceil_u32(dl, 128)?;
+        let grid_y = div_ceil_u32(m_cnt, 4)?;
+        let mut w_p = w_col;
+        let mut mf_p = mid_f32;
+        let mut mm_p = mid_mask;
+        let mut wt_p = weights;
+        let mut ot_p = out_tok_ids;
+        let mut y_p = y_lat;
+        let mut mc_i = to_i32(m_cnt, "m_cnt")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut add_i = i32::from(add_to_dst);
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut mf_p as *mut u64 as *mut c_void,
+            &mut mm_p as *mut u64 as *mut c_void,
+            &mut wt_p as *mut u64 as *mut c_void,
+            &mut ot_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut mc_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut add_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_coexec_col_sparse_down_det ABI and fe % 32 == 0 is verified.
+        unsafe {
+            self.moe_coexec_col_sparse_down_det
+                .launch((grid_x, grid_y, 1), (64, 1, 1), 0, stream, &mut params)
         }
     }
 }

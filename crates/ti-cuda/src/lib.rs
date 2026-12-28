@@ -8,6 +8,7 @@ pub mod ffi;
 pub mod graph_cache;
 pub mod ortho_proj_ptx;
 pub mod ptx;
+pub mod ptxgen_bridge;
 
 pub use arena::{
     CudaScratchArena, ScratchArenaBuilder, ScratchArenaLayout, ScratchRegion,
@@ -27,6 +28,11 @@ pub use cublaslt::{
 pub use graph_cache::{LruCacheCore, LruGraphCache, DEFAULT_GRAPH_CACHE_CAPACITY};
 pub use ortho_proj_ptx::{
     DeviceOrthoProjLayer, OrthoProjPtx, ORTHO_PROJ_MAX_RANK, ORTHO_PROJ_STATIC_SMEM_BYTES,
+};
+pub use ptxgen_bridge::{
+    audit_and_load_ptx_source, audit_ptxgen_source, emit_and_load_ptxgen_module, fnv1a_64_ptx,
+    load_ptxgen_recipe_module, parse_ptxgen_env_with, ptxgen_enabled_from_env, PtxGenCacheKey,
+    PtxGenModuleCache, DEFAULT_PTXGEN_MODULE_CACHE_CAPACITY, PTXGEN_MAX_BYTES,
 };
 
 use std::ffi::{c_char, c_int, c_void, CString};

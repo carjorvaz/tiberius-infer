@@ -361,11 +361,13 @@ pub struct MuseGpuScratch {
     pub d_hist_out: CudaBuffer,
     pub d_ckpt_tmp: CudaBuffer,
     pub d_proj_scales: CudaBuffer,
+    pub d_lora_scales: CudaBuffer,
     pub h_head_out_pinned: CudaPinnedBuffer,
     pub h_hist_out_pinned: CudaPinnedBuffer,
     pub h_step_in_pinned: CudaPinnedBuffer,
     pub h_full_logits_pinned: CudaPinnedBuffer,
     pub h_proj_scales_pinned: CudaPinnedBuffer,
+    pub h_lora_scales_pinned: CudaPinnedBuffer,
     pub last_inv_temps: [f32; MAX_LOGIT_ROWS],
     pub last_inv_temps_len: usize,
     pub pending_hist_top_ps: [f32; MAX_LOGIT_ROWS],
@@ -376,6 +378,8 @@ pub struct MuseGpuScratch {
     pub last_hist_params_len: usize,
     pub last_proj_scales: [f32; MAX_LOGIT_ROWS],
     pub last_proj_scales_len: usize,
+    pub last_lora_scales: [f32; MAX_LOGIT_ROWS],
+    pub last_lora_scales_len: usize,
     pub d_taps: Option<CudaBuffer>,
     pub d_taps_q8: Option<CudaBuffer>,
     pub d_df_h: Option<CudaBuffer>,
@@ -564,11 +568,13 @@ impl MuseGpuScratch {
         let d_hist_out = alloc_tracked(ctx, hist_out_bytes, vram_used, vram_cap)?;
         let d_ckpt_tmp = alloc_tracked(ctx, m * max_d_qd * 4, vram_used, vram_cap)?;
         let d_proj_scales = alloc_tracked(ctx, m * 4, vram_used, vram_cap)?;
+        let d_lora_scales = alloc_tracked(ctx, m * 4, vram_used, vram_cap)?;
         let h_head_out_pinned = ctx.alloc_pinned_bytes(HEAD_OUT_TOTAL_BYTES)?;
         let h_hist_out_pinned = ctx.alloc_pinned_bytes(hist_out_bytes)?;
         let h_step_in_pinned = ctx.alloc_pinned_bytes(STEP_IN_TOTAL_BYTES)?;
         let h_full_logits_pinned = ctx.alloc_pinned_bytes(vocab.saturating_mul(4).max(4))?;
         let h_proj_scales_pinned = ctx.alloc_pinned_bytes(m * 4)?;
+        let h_lora_scales_pinned = ctx.alloc_pinned_bytes(m * 4)?;
 
         let mut d_taps = None;
         let mut d_taps_q8 = None;
@@ -716,11 +722,13 @@ impl MuseGpuScratch {
             d_hist_out,
             d_ckpt_tmp,
             d_proj_scales,
+            d_lora_scales,
             h_head_out_pinned,
             h_hist_out_pinned,
             h_step_in_pinned,
             h_full_logits_pinned,
             h_proj_scales_pinned,
+            h_lora_scales_pinned,
             last_inv_temps: [f32::NAN; MAX_LOGIT_ROWS],
             last_inv_temps_len: 0,
             pending_hist_top_ps: [1.0f32; MAX_LOGIT_ROWS],
@@ -731,6 +739,8 @@ impl MuseGpuScratch {
             last_hist_params_len: 0,
             last_proj_scales: [f32::NAN; MAX_LOGIT_ROWS],
             last_proj_scales_len: 0,
+            last_lora_scales: [f32::NAN; MAX_LOGIT_ROWS],
+            last_lora_scales_len: 0,
             d_taps,
             d_taps_q8,
             d_df_h,
@@ -996,6 +1006,70 @@ impl MuseGpuScratch {
             stream,
         )
     }
+
+    pub fn upload_lora_scales_pinned(
+        &mut self,
+        row_lora_scales: &[f32],
+        offset: usize,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if m > PREFILL_CHUNK_MAX {
+            return Err(format!(
+                "upload_lora_scales_pinned m={m} exceeds PREFILL_CHUNK_MAX={PREFILL_CHUNK_MAX}"
+            ));
+        }
+        if m <= MAX_LOGIT_ROWS {
+            let mut stage = [0.0f32; MAX_LOGIT_ROWS];
+            for (i, dst) in stage.iter_mut().take(m).enumerate() {
+                *dst = if offset + i < row_lora_scales.len() {
+                    row_lora_scales[offset + i]
+                } else if row_lora_scales.len() == 1 {
+                    row_lora_scales[0]
+                } else {
+                    0.0
+                };
+            }
+            let unchanged = self.last_lora_scales_len >= m
+                && (0..m).all(|i| self.last_lora_scales[i].to_bits() == stage[i].to_bits());
+            if unchanged {
+                return Ok(());
+            }
+            let nbytes = m * 4;
+            let dst = &mut self.h_lora_scales_pinned.as_mut_slice()[..nbytes];
+            for (i, &v) in stage.iter().take(m).enumerate() {
+                dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                self.last_lora_scales[i] = v;
+            }
+            self.last_lora_scales_len = m;
+            return self.d_lora_scales.upload_at_async(
+                0,
+                &self.h_lora_scales_pinned.as_slice()[..nbytes],
+                stream,
+            );
+        }
+        self.last_lora_scales_len = 0;
+        let nbytes = m * 4;
+        let dst = &mut self.h_lora_scales_pinned.as_mut_slice()[..nbytes];
+        for i in 0..m {
+            let v = if offset + i < row_lora_scales.len() {
+                row_lora_scales[offset + i]
+            } else if row_lora_scales.len() == 1 {
+                row_lora_scales[0]
+            } else {
+                0.0
+            };
+            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        self.d_lora_scales.upload_at_async(
+            0,
+            &self.h_lora_scales_pinned.as_slice()[..nbytes],
+            stream,
+        )
+    }
 }
 
 #[inline]
@@ -1048,6 +1122,7 @@ fn kv_bucket_for_splits(swa_splits: usize, full_splits: usize) -> u16 {
 fn run_target_layers_on_stream(
     ptx: &MusePtx,
     ortho_ptx: Option<&OrthoProjPtx>,
+    lora_active: bool,
     weights: &MuseGpuWeights,
     kv_pool: &MuseGpuKvPool,
     scratch: &MuseGpuScratch,
@@ -1109,54 +1184,130 @@ fn run_target_layers_on_stream(
         let qkv_f16_ready = gemm.prefer_f16_tc_prefill
             && m >= 128
             && layer.attn_q.can_use_f16_tc(gemm, m);
-        if qkv_f16_ready {
-            ptx.f32_to_f16(
+        let can_hfused_qkvg = ptx.ptxgen_active()
+            && !qkv_f16_ready
+            && m <= 16
+            && d % 256 == 0
+            && layer.attn_q.ty == GgmlType::Q4_K
+            && layer.attn_k.ty == GgmlType::Q4_K
+            && layer.attn_v.ty == GgmlType::Q4_K
+            && layer.attn_gate.ty == GgmlType::Q4_K;
+        if can_hfused_qkvg {
+            ptx.ptxgen_hfused_qkvg_q4_k(
+                layer.attn_q.as_device_ptr(),
+                layer.attn_k.as_device_ptr(),
+                layer.attn_v.as_device_ptr(),
+                layer.attn_gate.as_device_ptr(),
+                scratch.d_x_q8.as_device_ptr(),
+                scratch.d_q.as_device_ptr(),
+                scratch.d_k.as_device_ptr(),
+                scratch.d_v.as_device_ptr(),
+                scratch.d_attn_gate.as_device_ptr(),
+                qd,
+                kvd,
+                kvd,
+                qd,
+                m,
+                d,
+                stream,
+            )?;
+        } else {
+            if qkv_f16_ready {
+                ptx.f32_to_f16(
+                    scratch.d_norm_f32.as_device_ptr(),
+                    gemm.d_x_f16,
+                    (m.saturating_mul(d)) as u64,
+                    stream,
+                )?;
+            }
+            layer.attn_q.matmul_from_q8_1_ext(
+                ptx,
+                gemm,
                 scratch.d_norm_f32.as_device_ptr(),
-                gemm.d_x_f16,
-                (m.saturating_mul(d)) as u64,
+                scratch.d_x_q8.as_device_ptr(),
+                scratch.d_q.as_device_ptr(),
+                m,
+                qkv_f16_ready,
+                stream,
+            )?;
+            layer.attn_k.matmul_from_q8_1_ext(
+                ptx,
+                gemm,
+                scratch.d_norm_f32.as_device_ptr(),
+                scratch.d_x_q8.as_device_ptr(),
+                scratch.d_k.as_device_ptr(),
+                m,
+                qkv_f16_ready,
+                stream,
+            )?;
+            layer.attn_v.matmul_from_q8_1_ext(
+                ptx,
+                gemm,
+                scratch.d_norm_f32.as_device_ptr(),
+                scratch.d_x_q8.as_device_ptr(),
+                scratch.d_v.as_device_ptr(),
+                m,
+                qkv_f16_ready,
+                stream,
+            )?;
+            layer.attn_gate.matmul_from_q8_1_ext(
+                ptx,
+                gemm,
+                scratch.d_norm_f32.as_device_ptr(),
+                scratch.d_x_q8.as_device_ptr(),
+                scratch.d_attn_gate.as_device_ptr(),
+                m,
+                qkv_f16_ready,
                 stream,
             )?;
         }
-        layer.attn_q.matmul_from_q8_1_ext(
-            ptx,
-            gemm,
-            scratch.d_norm_f32.as_device_ptr(),
-            scratch.d_x_q8.as_device_ptr(),
-            scratch.d_q.as_device_ptr(),
-            m,
-            qkv_f16_ready,
-            stream,
-        )?;
-        layer.attn_k.matmul_from_q8_1_ext(
-            ptx,
-            gemm,
-            scratch.d_norm_f32.as_device_ptr(),
-            scratch.d_x_q8.as_device_ptr(),
-            scratch.d_k.as_device_ptr(),
-            m,
-            qkv_f16_ready,
-            stream,
-        )?;
-        layer.attn_v.matmul_from_q8_1_ext(
-            ptx,
-            gemm,
-            scratch.d_norm_f32.as_device_ptr(),
-            scratch.d_x_q8.as_device_ptr(),
-            scratch.d_v.as_device_ptr(),
-            m,
-            qkv_f16_ready,
-            stream,
-        )?;
-        layer.attn_gate.matmul_from_q8_1_ext(
-            ptx,
-            gemm,
-            scratch.d_norm_f32.as_device_ptr(),
-            scratch.d_x_q8.as_device_ptr(),
-            scratch.d_attn_gate.as_device_ptr(),
-            m,
-            qkv_f16_ready,
-            stream,
-        )?;
+        if lora_active {
+            let ls_ptr = scratch.d_lora_scales.as_device_ptr();
+            if let Some(ref lp) = layer.attn_q_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_q.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+            if let Some(ref lp) = layer.attn_k_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_k.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+            if let Some(ref lp) = layer.attn_v_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_v.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+            if let Some(ref lp) = layer.attn_gate_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_attn_gate.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+        }
 
         ptx.qk_norm_rope_norm_f32(
             scratch.d_q.as_device_ptr(),
@@ -1346,8 +1497,9 @@ fn run_target_layers_on_stream(
             }
         }
 
-        let need_f32_wo =
-            layer.attn_output.ty == GgmlType::F32 || layer.attn_output.can_use_f16_tc(gemm, m);
+        let need_f32_wo = layer.attn_output.ty == GgmlType::F32
+            || layer.attn_output.can_use_f16_tc(gemm, m)
+            || (lora_active && layer.attn_output_lora.is_some());
         ptx.attn_gate_sigmoid_mul_q8_1(
             scratch.d_sdpa.as_device_ptr(),
             scratch.d_attn_gate.as_device_ptr(),
@@ -1371,6 +1523,19 @@ fn run_target_layers_on_stream(
             m,
             stream,
         )?;
+        if lora_active {
+            if let Some(ref lp) = layer.attn_output_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_attn_out.as_device_ptr(),
+                    scratch.d_lora_scales.as_device_ptr(),
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+        }
         ptx.rmsnorm_res_add_f32(
             scratch.d_attn_out.as_device_ptr(),
             layer.post_attention_norm.as_device_ptr(),
@@ -1393,21 +1558,49 @@ fn run_target_layers_on_stream(
             stream,
         )?;
 
-        let need_f32_down =
-            layer.ffn_down.ty == GgmlType::F32 || layer.ffn_down.can_use_f16_tc(gemm, m);
+        let ffn_gu_lora = lora_active
+            && (layer.ffn_gate_lora.is_some() || layer.ffn_up_lora.is_some());
+        let need_f32_down = layer.ffn_down.ty == GgmlType::F32
+            || layer.ffn_down.can_use_f16_tc(gemm, m)
+            || (lora_active && layer.ffn_down_lora.is_some());
+        let can_ptxgen_swiglu = ptx.ptxgen_active()
+            && !ffn_gu_lora
+            && m <= 16
+            && layer.ffn_gate.ty == GgmlType::Q4_K
+            && layer.ffn_up.ty == GgmlType::Q4_K
+            && d % 256 == 0
+            && ff % 32 == 0;
         let can_fused_swiglu_m1 = m == 1
+            && !ffn_gu_lora
             && layer.ffn_gate.ty == GgmlType::Q4_K
             && layer.ffn_up.ty == GgmlType::Q4_K
             && d % 256 == 0
             && ff % 32 == 0;
         let can_fused_swiglu_i8tc = gemm.use_int8_tc
+            && !ffn_gu_lora
             && !(gemm.prefer_f16_tc_prefill && m >= 128 && layer.ffn_gate.can_use_f16_tc(gemm, m))
             && m >= 17
             && layer.ffn_gate.ty == GgmlType::Q4_K
             && layer.ffn_up.ty == GgmlType::Q4_K
             && d % 256 == 0
             && ff % 32 == 0;
-        if can_fused_swiglu_m1 {
+        if can_ptxgen_swiglu {
+            ptx.ptxgen_gate_up_swiglu_q8_q4_k(
+                layer.ffn_gate.as_device_ptr(),
+                layer.ffn_up.as_device_ptr(),
+                scratch.d_x_q8.as_device_ptr(),
+                if need_f32_down {
+                    scratch.d_ffn_mid_f32.as_device_ptr()
+                } else {
+                    0
+                },
+                scratch.d_ffn_mid_q8.as_device_ptr(),
+                m,
+                ff,
+                d,
+                stream,
+            )?;
+        } else if can_fused_swiglu_m1 {
             ptx.gemv_q4_k_swiglu_q8_1_m1(
                 layer.ffn_gate.as_device_ptr(),
                 layer.ffn_up.as_device_ptr(),
@@ -1470,6 +1663,31 @@ fn run_target_layers_on_stream(
                 ffn_f16_ready,
                 stream,
             )?;
+            if ffn_gu_lora {
+                let ls_ptr = scratch.d_lora_scales.as_device_ptr();
+                if let Some(ref lp) = layer.ffn_gate_lora {
+                    lp.apply_f32(
+                        ptx,
+                        scratch.d_norm_f32.as_device_ptr(),
+                        scratch.d_ffn_gate.as_device_ptr(),
+                        ls_ptr,
+                        m,
+                        0.0,
+                        stream,
+                    )?;
+                }
+                if let Some(ref lp) = layer.ffn_up_lora {
+                    lp.apply_f32(
+                        ptx,
+                        scratch.d_norm_f32.as_device_ptr(),
+                        scratch.d_ffn_up.as_device_ptr(),
+                        ls_ptr,
+                        m,
+                        0.0,
+                        stream,
+                    )?;
+                }
+            }
             ptx.swiglu_q8_1(
                 scratch.d_ffn_gate.as_device_ptr(),
                 scratch.d_ffn_up.as_device_ptr(),
@@ -1494,6 +1712,19 @@ fn run_target_layers_on_stream(
             m,
             stream,
         )?;
+        if lora_active {
+            if let Some(ref lp) = layer.ffn_down_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_ffn_mid_f32.as_device_ptr(),
+                    scratch.d_attn_out.as_device_ptr(),
+                    scratch.d_lora_scales.as_device_ptr(),
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+        }
         ptx.rmsnorm_res_add_f32(
             scratch.d_attn_out.as_device_ptr(),
             layer.post_ffw_norm.as_device_ptr(),
@@ -1756,6 +1987,7 @@ fn download_f32_slice(
 fn run_target_layers_with_checkpoints(
     ptx: &MusePtx,
     ortho_ptx: Option<&OrthoProjPtx>,
+    lora_active: bool,
     weights: &MuseGpuWeights,
     kv_pool: &MuseGpuKvPool,
     scratch: &MuseGpuScratch,
@@ -1876,6 +2108,53 @@ fn run_target_layers_with_checkpoints(
             qkv_f16_ready,
             stream,
         )?;
+        if lora_active {
+            let ls_ptr = scratch.d_lora_scales.as_device_ptr();
+            if let Some(ref lp) = layer.attn_q_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_q.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+            if let Some(ref lp) = layer.attn_k_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_k.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+            if let Some(ref lp) = layer.attn_v_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_v.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+            if let Some(ref lp) = layer.attn_gate_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_attn_gate.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+        }
 
         if il == 0 {
             ptx.copy_f32_bulk(
@@ -2016,8 +2295,9 @@ fn run_target_layers_with_checkpoints(
             }
         }
 
-        let need_f32_wo =
-            layer.attn_output.ty == GgmlType::F32 || layer.attn_output.can_use_f16_tc(gemm, m);
+        let need_f32_wo = layer.attn_output.ty == GgmlType::F32
+            || layer.attn_output.can_use_f16_tc(gemm, m)
+            || (lora_active && layer.attn_output_lora.is_some());
         ptx.attn_gate_sigmoid_mul_q8_1(
             scratch.d_sdpa.as_device_ptr(),
             scratch.d_attn_gate.as_device_ptr(),
@@ -2052,6 +2332,19 @@ fn run_target_layers_with_checkpoints(
             m,
             stream,
         )?;
+        if lora_active {
+            if let Some(ref lp) = layer.attn_output_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_attn_out.as_device_ptr(),
+                    scratch.d_lora_scales.as_device_ptr(),
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+        }
         ptx.rmsnorm_res_add_f32(
             scratch.d_attn_out.as_device_ptr(),
             layer.post_attention_norm.as_device_ptr(),
@@ -2084,8 +2377,9 @@ fn run_target_layers_with_checkpoints(
             stream,
         )?;
 
-        let need_f32_down =
-            layer.ffn_down.ty == GgmlType::F32 || layer.ffn_down.can_use_f16_tc(gemm, m);
+        let need_f32_down = layer.ffn_down.ty == GgmlType::F32
+            || layer.ffn_down.can_use_f16_tc(gemm, m)
+            || (lora_active && layer.ffn_down_lora.is_some());
         layer.ffn_gate.matmul_from_q8_1(
             ptx,
             gemm,
@@ -2104,6 +2398,31 @@ fn run_target_layers_with_checkpoints(
             m,
             stream,
         )?;
+        if lora_active {
+            let ls_ptr = scratch.d_lora_scales.as_device_ptr();
+            if let Some(ref lp) = layer.ffn_gate_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_ffn_gate.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+            if let Some(ref lp) = layer.ffn_up_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_norm_f32.as_device_ptr(),
+                    scratch.d_ffn_up.as_device_ptr(),
+                    ls_ptr,
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+        }
         ptx.swiglu_q8_1(
             scratch.d_ffn_gate.as_device_ptr(),
             scratch.d_ffn_up.as_device_ptr(),
@@ -2126,6 +2445,19 @@ fn run_target_layers_with_checkpoints(
             m,
             stream,
         )?;
+        if lora_active {
+            if let Some(ref lp) = layer.ffn_down_lora {
+                lp.apply_f32(
+                    ptx,
+                    scratch.d_ffn_mid_f32.as_device_ptr(),
+                    scratch.d_attn_out.as_device_ptr(),
+                    scratch.d_lora_scales.as_device_ptr(),
+                    m,
+                    0.0,
+                    stream,
+                )?;
+            }
+        }
         ptx.rmsnorm_res_add_f32(
             scratch.d_attn_out.as_device_ptr(),
             layer.post_ffw_norm.as_device_ptr(),
@@ -3079,6 +3411,59 @@ pub fn forward_batch_gpu_with_proj(
     auto_inject_dflash2: bool,
     stream: &CudaStream,
 ) -> Result<MuseGpuBatchOutput, String> {
+    forward_batch_gpu_with_adapters(
+        ptx,
+        ortho_ptx,
+        weights,
+        df_weights,
+        kv_pool,
+        scratch,
+        graphs,
+        cublas,
+        cfg,
+        mode,
+        tokens,
+        positions,
+        slot_ids,
+        logit_rows,
+        row_proj_scales,
+        &[],
+        use_int8_tc,
+        prefer_f16_tc_prefill,
+        head_mode,
+        inv_temps,
+        record_checkpoints,
+        auto_inject_dflash2,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_gpu_with_adapters(
+    ptx: &MusePtx,
+    ortho_ptx: Option<&OrthoProjPtx>,
+    weights: &MuseGpuWeights,
+    df_weights: Option<&DFlash2GpuWeights>,
+    kv_pool: &mut MuseGpuKvPool,
+    scratch: &mut MuseGpuScratch,
+    graphs: &mut MuseDecodeGraphs,
+    cublas: Option<&CublasHandle>,
+    cfg: &MuseConfig,
+    mode: MuseBatchMode,
+    tokens: &[i32],
+    positions: &[i32],
+    slot_ids: &[usize],
+    logit_rows: &[usize],
+    row_proj_scales: &[f32],
+    row_lora_scales: &[f32],
+    use_int8_tc: bool,
+    prefer_f16_tc_prefill: bool,
+    head_mode: MuseHeadMode,
+    inv_temps: &[f32],
+    record_checkpoints: bool,
+    auto_inject_dflash2: bool,
+    stream: &CudaStream,
+) -> Result<MuseGpuBatchOutput, String> {
     if tokens.is_empty() {
         return Ok(MuseGpuBatchOutput {
             logits: Vec::new(),
@@ -3103,6 +3488,8 @@ pub fn forward_batch_gpu_with_proj(
     let vocab = cfg.vocab_size;
     let has_proj = ortho_ptx.is_some() && weights.ortho_proj_active_layers > 0;
     let eff_ortho_ptx = if has_proj { ortho_ptx } else { None };
+    let lora_active =
+        weights.lora_pair_count > 0 && row_lora_scales.iter().any(|&s| s != 0.0);
     let tap_layers: &[usize] = df_weights
         .map(|dw| dw.cfg.target_layers.as_slice())
         .unwrap_or(&[]);
@@ -3159,6 +3546,9 @@ pub fn forward_batch_gpu_with_proj(
                 if has_proj {
                     scratch.upload_proj_scales_pinned(row_proj_scales, chunk_start, chunk_len, stream)?;
                 }
+                if lora_active {
+                    scratch.upload_lora_scales_pinned(row_lora_scales, chunk_start, chunk_len, stream)?;
+                }
                 match &weights.token_embd {
                     TokenEmbdStorage::Gpu {
                         buf,
@@ -3204,6 +3594,7 @@ pub fn forward_batch_gpu_with_proj(
                     run_target_layers_with_checkpoints(
                         ptx,
                         eff_ortho_ptx,
+                        lora_active,
                         weights,
                         kv_pool,
                         scratch,
@@ -3220,6 +3611,7 @@ pub fn forward_batch_gpu_with_proj(
                     run_target_layers_on_stream(
                         ptx,
                         eff_ortho_ptx,
+                        lora_active,
                         weights,
                         kv_pool,
                         scratch,
@@ -3376,6 +3768,9 @@ pub fn forward_batch_gpu_with_proj(
             if has_proj {
                 scratch.upload_proj_scales_pinned(row_proj_scales, 0, m, stream)?;
             }
+            if lora_active {
+                scratch.upload_lora_scales_pinned(row_lora_scales, 0, m, stream)?;
+            }
             let gpu_embd = weights.token_embd.is_gpu();
             if gpu_embd {
                 if use_pinned_in {
@@ -3422,6 +3817,7 @@ pub fn forward_batch_gpu_with_proj(
                         MuseHeadMode::Hist1024 => 2,
                         _ => 0,
                     },
+                    lora_active: u8::from(lora_active),
                 };
                 graphs.run_or_capture(key, stream, |s| {
                     if let TokenEmbdStorage::Gpu {
@@ -3445,6 +3841,7 @@ pub fn forward_batch_gpu_with_proj(
                     run_target_layers_on_stream(
                         ptx,
                         eff_ortho_ptx,
+                        lora_active,
                         weights,
                         kv_pool,
                         scratch,
@@ -3493,6 +3890,7 @@ pub fn forward_batch_gpu_with_proj(
                     run_target_layers_with_checkpoints(
                         ptx,
                         eff_ortho_ptx,
+                        lora_active,
                         weights,
                         kv_pool,
                         scratch,
@@ -3509,6 +3907,7 @@ pub fn forward_batch_gpu_with_proj(
                     run_target_layers_on_stream(
                         ptx,
                         eff_ortho_ptx,
+                        lora_active,
                         weights,
                         kv_pool,
                         scratch,
@@ -3653,6 +4052,9 @@ pub fn forward_batch_gpu_with_proj(
             if has_proj {
                 scratch.upload_proj_scales_pinned(row_proj_scales, 0, m, stream)?;
             }
+            if lora_active {
+                scratch.upload_lora_scales_pinned(row_lora_scales, 0, m, stream)?;
+            }
             if weights.token_embd.is_gpu() {
                 if use_pinned_in {
                     scratch.upload_step_tok_ids_pinned(tokens, stream)?;
@@ -3696,6 +4098,7 @@ pub fn forward_batch_gpu_with_proj(
                         MuseHeadMode::Hist1024 => 2,
                         _ => 0,
                     },
+                    lora_active: u8::from(lora_active),
                 };
                 graphs.run_or_capture(key, stream, |s| {
                     if let TokenEmbdStorage::Gpu {
@@ -3719,6 +4122,7 @@ pub fn forward_batch_gpu_with_proj(
                     run_target_layers_on_stream(
                         ptx,
                         eff_ortho_ptx,
+                        lora_active,
                         weights,
                         kv_pool,
                         scratch,
@@ -3766,6 +4170,7 @@ pub fn forward_batch_gpu_with_proj(
                 run_target_layers_on_stream(
                     ptx,
                     eff_ortho_ptx,
+                    lora_active,
                     weights,
                     kv_pool,
                     scratch,
@@ -3979,6 +4384,7 @@ pub fn extract_layer_residuals_gpu(
             run_target_layers_with_checkpoints(
                 ptx,
                 None,
+                false,
                 weights,
                 kv_pool,
                 scratch,
@@ -3995,6 +4401,7 @@ pub fn extract_layer_residuals_gpu(
             run_target_layers_on_stream(
                 ptx,
                 None,
+                false,
                 weights,
                 kv_pool,
                 scratch,

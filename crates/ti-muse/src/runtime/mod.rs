@@ -9,6 +9,7 @@ use std::time::Instant;
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::{CudaContext, CudaStream, OrthoProjPtx};
 use ti_format::gguf::GgufModel;
+use ti_format::lora::{validate_lora_scale, LoraAdapter};
 use ti_format::ortho_proj::{validate_proj_strength, OrthoProjBasis, OrthoProjMode};
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
 use ti_sched::{
@@ -23,8 +24,8 @@ use crate::dflash2::{
     verify_greedy_draft_block, DFlash2Controller, HybridSpecConfig, HybridSpecController,
 };
 use crate::forward_cpu::{
-    argmax_logits, dflash2_draft_block_cpu, dflash2_inject_cpu, forward_token_cpu,
-    DFlash2CpuModel, DFlash2KvCache, MuseCpuModel, MuseKvCache,
+    argmax_logits, dflash2_draft_block_cpu, dflash2_inject_cpu, forward_token_cpu_with_lora,
+    DFlash2CpuModel, DFlash2KvCache, MuseCpuLora, MuseCpuModel, MuseKvCache,
 };
 use crate::ptx::{MusePtx, MUSE_HIST1024_MAX_CANDS, MUSE_LOGITS_TOPK_MAX};
 
@@ -36,7 +37,7 @@ pub use gpu_exec::{
 };
 use gpu_exec::{
     dflash2_draft_gpu, dflash2_inject_from_taps_gpu, extract_layer_residuals_gpu,
-    forward_batch_gpu_with_proj,
+    forward_batch_gpu_with_adapters,
 };
 use gpu_weights::{
     load_dflash2_gpu_weights_from_gguf, load_muse_gpu_weights_from_gguf, DFlash2GpuWeights,
@@ -164,6 +165,10 @@ pub struct MuseRuntime {
     batch_proj_scales: Vec<f32>,
     default_proj_scale: f32,
     cpu_ortho_proj: Option<(OrthoProjBasis, OrthoProjMode)>,
+    slot_lora_scales: Vec<f32>,
+    batch_lora_scales: Vec<f32>,
+    default_lora_scale: f32,
+    cpu_lora: Option<MuseCpuLora>,
     hybridspec_cfg: HybridSpecConfig,
     slot_hybridspec: Vec<HybridSpecController>,
     slot_df_ctrl: Vec<Option<DFlash2Controller>>,
@@ -306,7 +311,7 @@ impl MuseRuntime {
         let vram_cap_bytes = capped_mib.saturating_mul(1024 * 1024);
 
         let ctx = CudaContext::new(device_ordinal)?;
-        let ptx = MusePtx::load(&ctx)?;
+        let ptx = MusePtx::load_with_ptxgen(&ctx, rt_cfg.enable_ptxgen)?;
         let stream = ctx.new_stream()?;
         let cublas = CublasHandle::new().ok();
 
@@ -316,7 +321,7 @@ impl MuseRuntime {
             .map(|(_, _, dm)| dm.total_bytes.saturating_add(256 * 1024 * 1024))
             .unwrap_or(0);
         let weight_cap_for_embd = vram_cap_bytes.saturating_sub(dflash_reserve);
-        let weights = load_muse_gpu_weights_from_gguf(
+        let mut weights = load_muse_gpu_weights_from_gguf(
             &ctx,
             &stream,
             &gguf,
@@ -326,6 +331,12 @@ impl MuseRuntime {
             &mut vram_used,
             weight_cap_for_embd.max(vram_cap_bytes / 2),
         )?;
+
+        if let Some(ref lp) = rt_cfg.lora_path {
+            let adapter = LoraAdapter::open(lp)?;
+            let _ = weights.attach_lora(&ctx, &stream, &adapter, vram_cap_bytes)?;
+            vram_used = vram_used.saturating_add(weights.lora_vram_bytes);
+        }
 
         let (df_cfg, df_weights) = if let Some((dm, dcfg, dmap)) = dflash_opened {
             let dfw = load_dflash2_gpu_weights_from_gguf(
@@ -382,6 +393,7 @@ impl MuseRuntime {
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
         let slot_adapter_keys = vec![0u64; rt_cfg.max_slots];
         let slot_proj_scales = vec![0.0f32; rt_cfg.max_slots];
+        let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
         let ortho_ptx = OrthoProjPtx::load(&ctx)?;
 
         let inner = GpuRuntimeInner {
@@ -417,6 +429,10 @@ impl MuseRuntime {
             batch_proj_scales: Vec::new(),
             default_proj_scale: 0.0,
             cpu_ortho_proj: None,
+            slot_lora_scales,
+            batch_lora_scales: Vec::new(),
+            default_lora_scale: 0.0,
+            cpu_lora: None,
             hybridspec_cfg,
             slot_hybridspec,
             slot_df_ctrl,
@@ -476,6 +492,13 @@ impl MuseRuntime {
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
         let slot_adapter_keys = vec![0u64; rt_cfg.max_slots];
         let slot_proj_scales = vec![0.0f32; rt_cfg.max_slots];
+        let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
+        let cpu_lora = if let Some(ref lp) = rt_cfg.lora_path {
+            let adapter = LoraAdapter::open(lp)?;
+            Some(MuseCpuLora::from_adapter(&cfg, &adapter)?)
+        } else {
+            None
+        };
         let startup_ms = t_start.elapsed().as_millis() as u64;
 
         let inner = CpuRuntimeInner {
@@ -502,6 +525,10 @@ impl MuseRuntime {
             batch_proj_scales: Vec::new(),
             default_proj_scale: 0.0,
             cpu_ortho_proj: None,
+            slot_lora_scales,
+            batch_lora_scales: Vec::new(),
+            default_lora_scale: 0.0,
+            cpu_lora,
             hybridspec_cfg,
             slot_hybridspec,
             slot_df_ctrl,
@@ -620,6 +647,146 @@ impl MuseRuntime {
 
     pub fn take_step_metrics(&mut self) -> RunnerStepMetrics {
         core::mem::take(&mut self.pending_step_metrics)
+    }
+
+    #[inline]
+    pub fn has_lora(&self) -> bool {
+        self.lora_pair_count() > 0
+    }
+
+    #[inline]
+    pub fn lora_hash(&self) -> u64 {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.lora_hash,
+            RuntimeBackend::Cpu(_) => self.cpu_lora.as_ref().map_or(0, |l| l.hash_u64),
+        }
+    }
+
+    #[inline]
+    pub fn lora_pair_count(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.lora_pair_count,
+            RuntimeBackend::Cpu(_) => self.cpu_lora.as_ref().map_or(0, MuseCpuLora::pair_count),
+        }
+    }
+
+    #[inline]
+    pub fn lora_vram_bytes(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.lora_vram_bytes,
+            RuntimeBackend::Cpu(_) => 0,
+        }
+    }
+
+    pub fn attach_lora(&mut self, adapter: &LoraAdapter) -> Result<usize, String> {
+        let vram_cap_bytes = MUSE_VRAM_HARD_CAP_MIB.saturating_mul(1024 * 1024);
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let prev_b = g.weights.lora_vram_bytes;
+                let count = g
+                    .weights
+                    .attach_lora(&g.ctx, &g.stream, adapter, vram_cap_bytes)?;
+                g.graphs.invalidate(&g.stream)?;
+                g.prefix_cache.clear();
+                g.prefix_cache_bytes = 0;
+                g.vram_total_bytes = g
+                    .vram_total_bytes
+                    .saturating_sub(prev_b)
+                    .saturating_add(g.weights.lora_vram_bytes);
+                self.telemetry.vram_used_bytes = g.vram_total_bytes;
+                self.telemetry.active_weight_bytes = g.weights.active_weight_bytes.saturating_add(
+                    g.df_weights.as_ref().map_or(0, |dw| dw.weight_bytes),
+                );
+                Ok(count)
+            }
+            RuntimeBackend::Cpu(c) => {
+                let parsed = MuseCpuLora::from_adapter(&self.cfg, adapter)?;
+                let count = parsed.pair_count();
+                self.cpu_lora = Some(parsed);
+                c.prefix_cache.clear();
+                c.prefix_cache_bytes = 0;
+                Ok(count)
+            }
+        }
+    }
+
+    pub fn clear_lora(&mut self) {
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let prev_b = g.weights.lora_vram_bytes;
+                g.weights.clear_lora();
+                let _ = g.graphs.invalidate(&g.stream);
+                g.prefix_cache.clear();
+                g.prefix_cache_bytes = 0;
+                g.vram_total_bytes = g.vram_total_bytes.saturating_sub(prev_b);
+                self.telemetry.vram_used_bytes = g.vram_total_bytes;
+                self.telemetry.active_weight_bytes = g.weights.active_weight_bytes.saturating_add(
+                    g.df_weights.as_ref().map_or(0, |dw| dw.weight_bytes),
+                );
+            }
+            RuntimeBackend::Cpu(c) => {
+                self.cpu_lora = None;
+                c.prefix_cache.clear();
+                c.prefix_cache_bytes = 0;
+            }
+        }
+        self.default_lora_scale = 0.0;
+        self.batch_lora_scales.clear();
+        for s in &mut self.slot_lora_scales {
+            *s = 0.0;
+        }
+    }
+
+    pub fn set_default_lora_scale(&mut self, scale: f32) -> Result<(), String> {
+        let s = validate_lora_scale(scale)?;
+        if s != 0.0 && !self.has_lora() {
+            return Err("non-zero lora_scale requested with no LoRA adapter loaded".to_string());
+        }
+        self.default_lora_scale = s;
+        Ok(())
+    }
+
+    pub fn set_slot_lora_scale(&mut self, slot: usize, scale: f32) -> Result<(), String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!(
+                "set_slot_lora_scale slot {slot} >= max_slots {}",
+                self.rt_cfg.max_slots
+            ));
+        }
+        let s = validate_lora_scale(scale)?;
+        if s != 0.0 && !self.has_lora() {
+            return Err("non-zero lora_scale requested with no LoRA adapter loaded".to_string());
+        }
+        self.slot_lora_scales[slot] = s;
+        Ok(())
+    }
+
+    pub fn set_batch_lora_scales(&mut self, row_lora_scales: &[f32]) {
+        self.batch_lora_scales.clear();
+        self.batch_lora_scales.extend_from_slice(row_lora_scales);
+    }
+
+    fn resolve_row_lora_scales(&mut self, slot_ids: &[usize]) -> Result<Vec<f32>, String> {
+        let n = slot_ids.len();
+        let mut out = Vec::with_capacity(n);
+        if self.batch_lora_scales.len() == n {
+            for &s in &self.batch_lora_scales {
+                out.push(validate_lora_scale(s)?);
+            }
+            self.batch_lora_scales.clear();
+            return Ok(out);
+        }
+        self.batch_lora_scales.clear();
+        for &sl in slot_ids {
+            let s = self
+                .slot_lora_scales
+                .get(sl)
+                .copied()
+                .unwrap_or(self.default_lora_scale);
+            let eff = if s != 0.0 { s } else { self.default_lora_scale };
+            out.push(eff);
+        }
+        Ok(out)
     }
 
     #[inline]
@@ -1060,6 +1227,7 @@ impl MuseRuntime {
         self.reset_slot(slot);
         self.slot_adapter_keys[slot] = adapter_key;
         self.slot_proj_scales[slot] = 0.0;
+        self.slot_lora_scales[slot] = 0.0;
         let cached = self.try_restore_prefix(slot, prompt_tokens, adapter_key)?;
         if cached > 0 {
             let _ = self.kv_pool.reserve_positions(&mut seq, cached)?;
@@ -1127,6 +1295,7 @@ impl MuseRuntime {
         if slot < self.rt_cfg.max_slots {
             self.slot_adapter_keys[slot] = 0;
             self.slot_proj_scales[slot] = 0.0;
+            self.slot_lora_scales[slot] = 0.0;
         }
         if self.pending_verify_slot == Some(slot) {
             self.pending_verify_slot = None;
@@ -1384,6 +1553,7 @@ impl MuseRuntime {
     ) -> Result<MuseGpuBatchOutput, String> {
         let n = tokens.len();
         let row_proj_scales = self.resolve_row_proj_scales(slot_ids)?;
+        let row_lora_scales = self.resolve_row_lora_scales(slot_ids)?;
         let first_slot = slot_ids[0];
         let all_same_slot = slot_ids.iter().all(|&s| s == first_slot);
 
@@ -1396,7 +1566,7 @@ impl MuseRuntime {
                         return Err("step_batch GPU backend mismatch".to_string());
                     };
                     let auto_inject = g.df_weights.is_some();
-                    forward_batch_gpu_with_proj(
+                    forward_batch_gpu_with_adapters(
                         &g.ptx,
                         Some(&g.ortho_ptx),
                         &g.weights,
@@ -1412,6 +1582,7 @@ impl MuseRuntime {
                         &slot_ids[..prefix_len],
                         &[],
                         &row_proj_scales[..prefix_len],
+                        &row_lora_scales[..prefix_len],
                         g.use_int8_tc,
                         g.prefer_f16_tc_prefill,
                         MuseHeadMode::ArgmaxOnly,
@@ -1431,7 +1602,7 @@ impl MuseRuntime {
                         return Err("step_batch GPU backend mismatch".to_string());
                     };
                     let auto_inject = g.df_weights.is_some();
-                    forward_batch_gpu_with_proj(
+                    forward_batch_gpu_with_adapters(
                         &g.ptx,
                         Some(&g.ortho_ptx),
                         &g.weights,
@@ -1447,6 +1618,7 @@ impl MuseRuntime {
                         &slot_ids[prefix_len..],
                         &[0],
                         &row_proj_scales[prefix_len..],
+                        &row_lora_scales[prefix_len..],
                         g.use_int8_tc,
                         g.prefer_f16_tc_prefill,
                         head_mode,
@@ -1491,7 +1663,7 @@ impl MuseRuntime {
                     return Err("step_batch GPU backend mismatch".to_string());
                 };
                 let auto_inject = !is_spec_verify && g.df_weights.is_some();
-                forward_batch_gpu_with_proj(
+                forward_batch_gpu_with_adapters(
                     &g.ptx,
                     Some(&g.ortho_ptx),
                     &g.weights,
@@ -1507,6 +1679,7 @@ impl MuseRuntime {
                     slot_ids,
                     logit_rows,
                     &row_proj_scales,
+                    &row_lora_scales,
                     g.use_int8_tc,
                     g.prefer_f16_tc_prefill,
                     head_mode,
@@ -1555,7 +1728,7 @@ impl MuseRuntime {
                     return Err("step_batch GPU backend mismatch".to_string());
                 };
                 let auto_inject = g.df_weights.is_some();
-                forward_batch_gpu_with_proj(
+                forward_batch_gpu_with_adapters(
                     &g.ptx,
                     Some(&g.ortho_ptx),
                     &g.weights,
@@ -1571,6 +1744,7 @@ impl MuseRuntime {
                     slot_ids,
                     logit_rows,
                     &row_proj_scales,
+                    &row_lora_scales,
                     g.use_int8_tc,
                     g.prefer_f16_tc_prefill,
                     head_mode,
@@ -1616,7 +1790,7 @@ impl MuseRuntime {
                 let RuntimeBackend::Gpu(g) = &mut self.backend else {
                     return Err("step_batch GPU backend mismatch".to_string());
                 };
-                forward_batch_gpu_with_proj(
+                forward_batch_gpu_with_adapters(
                     &g.ptx,
                     Some(&g.ortho_ptx),
                     &g.weights,
@@ -1632,6 +1806,7 @@ impl MuseRuntime {
                     &slot_ids[i..j],
                     &local_lrs,
                     &row_proj_scales[i..j],
+                    &row_lora_scales[i..j],
                     g.use_int8_tc,
                     g.prefer_f16_tc_prefill,
                     MuseHeadMode::FullLogits,
@@ -1856,6 +2031,7 @@ impl MuseRuntime {
             return Ok(out.logits);
         }
 
+        let row_lora_scales = self.resolve_row_lora_scales(&slot_ids)?;
         let RuntimeBackend::Cpu(c) = &mut self.backend else {
             return Err("step_batch CPU backend mismatch".to_string());
         };
@@ -1882,13 +2058,15 @@ impl MuseRuntime {
             let sl = slot_ids[idx];
             let pos = usize::try_from(positions[idx])
                 .map_err(|_| format!("negative position {}", positions[idx]))?;
-            let fwd = forward_token_cpu(
+            let fwd = forward_token_cpu_with_lora(
                 &target_model,
                 &mut c.slots[sl],
                 tokens[idx],
                 pos,
                 tap_layers,
                 false,
+                self.cpu_lora.as_ref(),
+                row_lora_scales[idx],
             )?;
             if is_spec_verify {
                 c.pending_verify_taps.push(fwd.target_taps);
@@ -1929,10 +2107,11 @@ impl MuseRuntime {
         let last_row = [n_prompt - 1];
 
         let proj_scale = self.default_proj_scale;
+        let lora_scale = self.default_lora_scale;
         let t_prefill = Instant::now();
         let (step0_logits, first_tok, checkpoints) = match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                let out = forward_batch_gpu_with_proj(
+                let out = forward_batch_gpu_with_adapters(
                     &g.ptx,
                     Some(&g.ortho_ptx),
                     &g.weights,
@@ -1948,6 +2127,7 @@ impl MuseRuntime {
                     &slot_ids,
                     &last_row,
                     &[proj_scale],
+                    &[lora_scale],
                     g.use_int8_tc,
                     g.prefer_f16_tc_prefill,
                     MuseHeadMode::FullLogits,
@@ -1968,13 +2148,15 @@ impl MuseRuntime {
                 let mut last_logits = Vec::new();
                 let mut ckpts: BTreeMap<String, Vec<f32>> = BTreeMap::new();
                 for (i, &tok) in prompt_ids.iter().enumerate() {
-                    let out = forward_token_cpu(
+                    let out = forward_token_cpu_with_lora(
                         &model,
                         &mut c.slots[slot],
                         tok,
                         i,
                         &[],
                         record_checkpoints,
+                        self.cpu_lora.as_ref(),
+                        lora_scale,
                     )?;
                     if record_checkpoints {
                         for (k, v) in out.checkpoints {
@@ -2018,7 +2200,7 @@ impl MuseRuntime {
             }
             let next_tok = match &mut self.backend {
                 RuntimeBackend::Gpu(g) => {
-                    let out = forward_batch_gpu_with_proj(
+                    let out = forward_batch_gpu_with_adapters(
                         &g.ptx,
                         Some(&g.ortho_ptx),
                         &g.weights,
@@ -2034,6 +2216,7 @@ impl MuseRuntime {
                         &[slot],
                         &[0],
                         &[proj_scale],
+                        &[lora_scale],
                         g.use_int8_tc,
                         g.prefer_f16_tc_prefill,
                         MuseHeadMode::ArgmaxOnly,
@@ -2049,8 +2232,16 @@ impl MuseRuntime {
                 }
                 RuntimeBackend::Cpu(c) => {
                     let model = MuseCpuModel::from_gguf(&c.gguf)?;
-                    let out =
-                        forward_token_cpu(&model, &mut c.slots[slot], cur_tok, cur_pos, &[], false)?;
+                    let out = forward_token_cpu_with_lora(
+                        &model,
+                        &mut c.slots[slot],
+                        cur_tok,
+                        cur_pos,
+                        &[],
+                        false,
+                        self.cpu_lora.as_ref(),
+                        lora_scale,
+                    )?;
                     argmax_logits(&out.logits)?
                 }
             };
@@ -2090,10 +2281,11 @@ impl MuseRuntime {
         let last_row = [n_prompt - 1];
 
         let proj_scale = self.default_proj_scale;
+        let lora_scale = self.default_lora_scale;
         let t_prefill = Instant::now();
         let (step0_logits, first_tok) = match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                let out = forward_batch_gpu_with_proj(
+                let out = forward_batch_gpu_with_adapters(
                     &g.ptx,
                     Some(&g.ortho_ptx),
                     &g.weights,
@@ -2109,6 +2301,7 @@ impl MuseRuntime {
                     &slot_ids,
                     &last_row,
                     &[proj_scale],
+                    &[lora_scale],
                     g.use_int8_tc,
                     g.prefer_f16_tc_prefill,
                     MuseHeadMode::FullLogits,
@@ -2133,13 +2326,15 @@ impl MuseRuntime {
                 let df_model = DFlash2CpuModel::from_gguf(df_gguf)?;
                 let mut last_logits = Vec::new();
                 for (i, &tok) in prompt_ids.iter().enumerate() {
-                    let out = forward_token_cpu(
+                    let out = forward_token_cpu_with_lora(
                         &target_model,
                         &mut c.slots[slot],
                         tok,
                         i,
                         &df_cfg.target_layers,
                         false,
+                        self.cpu_lora.as_ref(),
+                        lora_scale,
                     )?;
                     dflash2_inject_cpu(&df_model, &mut c.df_slots[slot], &out.target_taps, i)?;
                     if i + 1 == n_prompt {
@@ -2187,7 +2382,7 @@ impl MuseRuntime {
             if k == 0 {
                 let next_tok = match &mut self.backend {
                     RuntimeBackend::Gpu(g) => {
-                        let out = forward_batch_gpu_with_proj(
+                        let out = forward_batch_gpu_with_adapters(
                             &g.ptx,
                             Some(&g.ortho_ptx),
                             &g.weights,
@@ -2203,6 +2398,7 @@ impl MuseRuntime {
                             &[slot],
                             &[0],
                             &[proj_scale],
+                            &[lora_scale],
                             g.use_int8_tc,
                             g.prefer_f16_tc_prefill,
                             MuseHeadMode::ArgmaxOnly,
@@ -2223,13 +2419,15 @@ impl MuseRuntime {
                             .as_ref()
                             .ok_or_else(|| "missing CPU DFlash2 GGUF".to_string())?;
                         let df_model = DFlash2CpuModel::from_gguf(df_gguf)?;
-                        let out = forward_token_cpu(
+                        let out = forward_token_cpu_with_lora(
                             &target_model,
                             &mut c.slots[slot],
                             anchor,
                             pos,
                             &df_cfg.target_layers,
                             false,
+                            self.cpu_lora.as_ref(),
+                            lora_scale,
                         )?;
                         dflash2_inject_cpu(&df_model, &mut c.df_slots[slot], &out.target_taps, pos)?;
                         argmax_logits(&out.logits)?
@@ -2294,7 +2492,7 @@ impl MuseRuntime {
 
             let ver_res = match &mut self.backend {
                 RuntimeBackend::Gpu(g) => {
-                    let out = forward_batch_gpu_with_proj(
+                    let out = forward_batch_gpu_with_adapters(
                         &g.ptx,
                         Some(&g.ortho_ptx),
                         &g.weights,
@@ -2310,6 +2508,7 @@ impl MuseRuntime {
                         &ver_slots,
                         &ver_lrows,
                         &[proj_scale],
+                        &[lora_scale],
                         g.use_int8_tc,
                         g.prefer_f16_tc_prefill,
                         MuseHeadMode::ArgmaxOnly,
@@ -2348,13 +2547,15 @@ impl MuseRuntime {
                     let mut target_am = Vec::with_capacity(n_ver);
                     let mut taps = Vec::with_capacity(n_ver);
                     for i in 0..n_ver {
-                        let out = forward_token_cpu(
+                        let out = forward_token_cpu_with_lora(
                             &target_model,
                             &mut c.slots[slot],
                             ver_toks[i],
                             pos + i,
                             &df_cfg.target_layers,
                             false,
+                            self.cpu_lora.as_ref(),
+                            lora_scale,
                         )?;
                         target_am.push(argmax_logits(&out.logits)?);
                         taps.push(out.target_taps);
@@ -2414,9 +2615,10 @@ impl MuseRuntime {
         let logit_rows: Vec<usize> = (0..n).collect();
 
         let proj_scale = self.default_proj_scale;
+        let lora_scale = self.default_lora_scale;
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                let out = forward_batch_gpu_with_proj(
+                let out = forward_batch_gpu_with_adapters(
                     &g.ptx,
                     Some(&g.ortho_ptx),
                     &g.weights,
@@ -2432,6 +2634,7 @@ impl MuseRuntime {
                     &slot_ids,
                     &logit_rows,
                     &[proj_scale],
+                    &[lora_scale],
                     g.use_int8_tc,
                     g.prefer_f16_tc_prefill,
                     MuseHeadMode::FullLogits,
@@ -2446,8 +2649,16 @@ impl MuseRuntime {
                 let model = MuseCpuModel::from_gguf(&c.gguf)?;
                 let mut flat = Vec::with_capacity(n * self.cfg.vocab_size);
                 for (i, &tok) in tokens.iter().enumerate() {
-                    let out =
-                        forward_token_cpu(&model, &mut c.slots[slot], tok, i, &[], false)?;
+                    let out = forward_token_cpu_with_lora(
+                        &model,
+                        &mut c.slots[slot],
+                        tok,
+                        i,
+                        &[],
+                        false,
+                        self.cpu_lora.as_ref(),
+                        lora_scale,
+                    )?;
                     flat.extend_from_slice(&out.logits);
                 }
                 Ok(flat)

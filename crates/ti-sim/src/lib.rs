@@ -34,10 +34,12 @@ pub mod lora_dst;
 pub mod miri_unsafe;
 pub mod muse_dst;
 pub mod nemochonk_dst;
+pub mod nemochonk_oracle;
 pub mod nemosand_oracle;
 pub mod oracle_quants;
 pub mod ortho_proj_oracle;
 pub mod protocol_dst;
+pub mod ptxgen_oracle;
 pub mod qwen4_dst;
 pub mod router_steer_oracle;
 pub mod sched_dst;
@@ -85,8 +87,10 @@ pub const SUITE_NAMES: &[&str] = &[
     "diff_qwen4",
     "diff_roofline_cuda",
     "hy41_gguf_oracle",
+    "nemochonk_oracle",
     "nemosand_oracle",
     "ortho_proj_oracle",
+    "ptxgen_oracle",
     "router_steer_oracle",
     "wave_a10_oracle",
 ];
@@ -154,8 +158,10 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "diff_qwen4" => Ok(vec![diff_qwen4::run(cfg)?]),
         "diff_roofline_cuda" => Ok(vec![diff_roofline_cuda::run(cfg)?]),
         "hy41_gguf_oracle" => Ok(vec![hy41_gguf_oracle::run(cfg)?]),
+        "nemochonk_oracle" => Ok(vec![nemochonk_oracle::run(cfg)?]),
         "nemosand_oracle" => Ok(vec![nemosand_oracle::run(cfg)?]),
         "ortho_proj_oracle" => Ok(vec![ortho_proj_oracle::run(cfg)?]),
+        "ptxgen_oracle" => Ok(vec![ptxgen_oracle::run(cfg)?]),
         "router_steer_oracle" => Ok(vec![router_steer_oracle::run(cfg)?]),
         "wave_a10_oracle" => Ok(vec![wave_a10_oracle::run(cfg)?]),
         other => Err(SimFailure::new(

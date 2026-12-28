@@ -22,3 +22,4 @@ ti-cpu = { path = "../ti-cpu" }
 ti-cuda = { path = "../ti-cuda" }
 ti-format = { path = "../ti-format" }
 ti-moe = { path = "../ti-moe" }
+ti-ptxgen = { path = "../ti-ptxgen" }

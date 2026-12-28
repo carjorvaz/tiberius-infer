@@ -300,6 +300,17 @@ __global__ void k_hc_grouped_rmsnorm_q8_1(
     }
 }
 
+__device__ __forceinline__ float qwen4_inv_hc_uniform(int hc) {
+    if (hc == 4) return 0.25f;
+    if (hc == 1) return 1.0f;
+    if (hc == 2) return 0.5f;
+    if (hc == 8) return 0.125f;
+    const float fh = __int2float_rn(hc);
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(fh));
+    return fmaf(r, fmaf(-fh, r, 1.0f), r);
+}
+
 __global__ void k_hc_silu_scale_split(
     const float* __restrict__ raw,
     float* __restrict__ lo_out,
@@ -309,7 +320,7 @@ __global__ void k_hc_silu_scale_split(
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= M) return;
-    const float inv_hc = 1.0f / (float)hc;
+    const float inv_hc = qwen4_inv_hc_uniform(hc);
     if (i < hc_lr) {
         const float v = raw[(size_t)t * fused_stride + i] * inv_hc;
         lo_out[(size_t)t * hc_lr + i] = siluf_fast(v);
@@ -334,7 +345,7 @@ __global__ void k_hc_mix_q8_1(
     const int t = blk_idx / nb32;
     const int blk = blk_idx - t * nb32;
     const int j = blk * 32 + lane;
-    const float inv_hc = 1.0f / (float)hc;
+    const float inv_hc = qwen4_inv_hc_uniform(hc);
     float acc = 0.0f;
     const size_t base = (size_t)t * (size_t)hc * D + j;
     for (int c = 0; c < hc; ++c) {

@@ -12,7 +12,10 @@ use crate::cpu_moe::{
     NemochonkCpuMoeDispatcher,
 };
 use crate::ptx::{NemoChonkPtx, NC_BLOCK_Q8_1_BYTES, NC_MOE_TOPK_MAX};
-use crate::repack_r4::{NemochonkCpuArena, OptaneDaxDirectStore};
+use crate::repack_r4::{
+    moe_mid_sparse_alias_layout, NemochonkCpuArena, OptaneDaxDirectStore,
+    MOE_MID_SPARSE_MASK_ALIGN_BYTES,
+};
 
 use super::gpu_exec::{GpuStepTimings, PinnedBuf, DECODE_BATCH_MAX, MAX_MQA_SPLITS};
 use super::gpu_weights::{alloc_tracked, GpuFfnWeights, GpuModelWeights};
@@ -368,13 +371,16 @@ pub struct NcMissCoexecResources {
     pub cpu_routes: Vec<BatchExpertRoute>,
     pub gpu_ranges: Vec<(usize, usize, usize)>,
     pub cfg: MissCoexecConfig,
+    pub sparse_wdown: bool,
 }
 
 impl NcMissCoexecResources {
+    #[allow(clippy::too_many_arguments)]
     pub fn allocate(
         ctx: &CudaContext,
         dl: usize,
         max_exp_ff: usize,
+        sparse_wdown: bool,
         vram_used: &mut usize,
         vram_cap: usize,
     ) -> Result<Self, String> {
@@ -385,9 +391,22 @@ impl NcMissCoexecResources {
         let mid_q8_bytes = DECODE_BATCH_MAX
             .saturating_mul(max_exp_ff.div_ceil(32))
             .saturating_mul(NC_BLOCK_Q8_1_BYTES);
+        let mid_sparse_bytes = if sparse_wdown {
+            let f32_b = DECODE_BATCH_MAX
+                .saturating_mul(max_exp_ff.max(32))
+                .saturating_mul(4);
+            let f32_a = f32_b.saturating_add(MOE_MID_SPARSE_MASK_ALIGN_BYTES - 1)
+                & !(MOE_MID_SPARSE_MASK_ALIGN_BYTES - 1);
+            let mask_b = DECODE_BATCH_MAX
+                .saturating_mul(max_exp_ff.max(32).div_ceil(32))
+                .saturating_mul(4);
+            f32_a.saturating_add(mask_b)
+        } else {
+            0
+        };
         let y_bytes = DECODE_BATCH_MAX.saturating_mul(dl).saturating_mul(4);
         let d_z_q8_1 = alloc_tracked(ctx, z_q8_bytes, vram_used, vram_cap)?;
-        let d_mid_q8_1 = alloc_tracked(ctx, mid_q8_bytes, vram_used, vram_cap)?;
+        let d_mid_q8_1 = alloc_tracked(ctx, mid_q8_bytes.max(mid_sparse_bytes), vram_used, vram_cap)?;
         let d_y_lat = alloc_tracked(ctx, y_bytes, vram_used, vram_cap)?;
         let d_tok_ids = alloc_tracked(ctx, IO_MAX_MISS_SLOTS * 4, vram_used, vram_cap)?;
         let d_weights = alloc_tracked(ctx, IO_MAX_MISS_SLOTS * 4, vram_used, vram_cap)?;
@@ -408,6 +427,7 @@ impl NcMissCoexecResources {
             cpu_routes: Vec::with_capacity(IO_MAX_MISS_SLOTS),
             gpu_ranges: Vec::with_capacity(IO_MAX_MISS_SLOTS),
             cfg: MissCoexecConfig::default(),
+            sparse_wdown,
         })
     }
 }
@@ -437,6 +457,7 @@ impl NcWholeStepResources {
         weights: &GpuModelWeights,
         want_whole_graph: bool,
         miss_coexec: bool,
+        sparse_wdown: bool,
         vram_used: &mut usize,
         vram_cap: usize,
     ) -> Result<Option<Self>, String> {
@@ -481,7 +502,12 @@ impl NcWholeStepResources {
         }
         let coexec = if miss_coexec {
             Some(NcMissCoexecResources::allocate(
-                ctx, dl, max_exp_ff, vram_used, vram_cap,
+                ctx,
+                dl,
+                max_exp_ff,
+                sparse_wdown,
+                vram_used,
+                vram_cap,
             )?)
         } else {
             None
@@ -719,29 +745,91 @@ pub fn run_whole_step_poll_loop(
                                                     + (r_start.saturating_mul(4)) as u64;
                                                 let wt_ptr = co.d_weights.as_device_ptr()
                                                     + (r_start.saturating_mul(4)) as u64;
-                                                ptx.moe_coexec_r4_up_relu2_q8(
-                                                    stage_up.as_device_ptr(),
-                                                    co.d_z_q8_1.as_device_ptr(),
-                                                    tok_ptr,
-                                                    co.d_mid_q8_1.as_device_ptr(),
-                                                    r_cnt,
-                                                    view.inter_dim,
-                                                    dl,
-                                                    cfg.relu2_tanh_clamp,
-                                                    &co.coexec_stream,
-                                                )?;
-                                                ptx.moe_coexec_col_down_det(
-                                                    stage_dn.as_device_ptr(),
-                                                    co.d_mid_q8_1.as_device_ptr(),
-                                                    wt_ptr,
-                                                    tok_ptr,
-                                                    co.d_y_lat.as_device_ptr(),
-                                                    r_cnt,
-                                                    dl,
-                                                    view.inter_dim,
-                                                    true,
-                                                    &co.coexec_stream,
-                                                )?;
+                                                if co.sparse_wdown {
+                                                    if let Some((mask_off, _)) =
+                                                        moe_mid_sparse_alias_layout(
+                                                            r_cnt,
+                                                            view.inter_dim,
+                                                            co.d_mid_q8_1.bytes(),
+                                                        )
+                                                    {
+                                                        let mid_f32 = co.d_mid_q8_1.as_device_ptr();
+                                                        let mid_mask = mid_f32 + mask_off as u64;
+                                                        ptx.moe_coexec_r4_up_relu2_sparse(
+                                                            stage_up.as_device_ptr(),
+                                                            co.d_z_q8_1.as_device_ptr(),
+                                                            tok_ptr,
+                                                            mid_f32,
+                                                            mid_mask,
+                                                            r_cnt,
+                                                            view.inter_dim,
+                                                            dl,
+                                                            cfg.relu2_tanh_clamp,
+                                                            &co.coexec_stream,
+                                                        )?;
+                                                        ptx.moe_coexec_col_sparse_down_det(
+                                                            stage_dn.as_device_ptr(),
+                                                            mid_f32,
+                                                            mid_mask,
+                                                            wt_ptr,
+                                                            tok_ptr,
+                                                            co.d_y_lat.as_device_ptr(),
+                                                            r_cnt,
+                                                            dl,
+                                                            view.inter_dim,
+                                                            true,
+                                                            &co.coexec_stream,
+                                                        )?;
+                                                    } else {
+                                                        ptx.moe_coexec_r4_up_relu2_q8(
+                                                            stage_up.as_device_ptr(),
+                                                            co.d_z_q8_1.as_device_ptr(),
+                                                            tok_ptr,
+                                                            co.d_mid_q8_1.as_device_ptr(),
+                                                            r_cnt,
+                                                            view.inter_dim,
+                                                            dl,
+                                                            cfg.relu2_tanh_clamp,
+                                                            &co.coexec_stream,
+                                                        )?;
+                                                        ptx.moe_coexec_col_down_det(
+                                                            stage_dn.as_device_ptr(),
+                                                            co.d_mid_q8_1.as_device_ptr(),
+                                                            wt_ptr,
+                                                            tok_ptr,
+                                                            co.d_y_lat.as_device_ptr(),
+                                                            r_cnt,
+                                                            dl,
+                                                            view.inter_dim,
+                                                            true,
+                                                            &co.coexec_stream,
+                                                        )?;
+                                                    }
+                                                } else {
+                                                    ptx.moe_coexec_r4_up_relu2_q8(
+                                                        stage_up.as_device_ptr(),
+                                                        co.d_z_q8_1.as_device_ptr(),
+                                                        tok_ptr,
+                                                        co.d_mid_q8_1.as_device_ptr(),
+                                                        r_cnt,
+                                                        view.inter_dim,
+                                                        dl,
+                                                        cfg.relu2_tanh_clamp,
+                                                        &co.coexec_stream,
+                                                    )?;
+                                                    ptx.moe_coexec_col_down_det(
+                                                        stage_dn.as_device_ptr(),
+                                                        co.d_mid_q8_1.as_device_ptr(),
+                                                        wt_ptr,
+                                                        tok_ptr,
+                                                        co.d_y_lat.as_device_ptr(),
+                                                        r_cnt,
+                                                        dl,
+                                                        view.inter_dim,
+                                                        true,
+                                                        &co.coexec_stream,
+                                                    )?;
+                                                }
                                                 coexec_za_hits =
                                                     coexec_za_hits.saturating_add(r_cnt as u64);
                                                 coexec_za_bytes = coexec_za_bytes.saturating_add(

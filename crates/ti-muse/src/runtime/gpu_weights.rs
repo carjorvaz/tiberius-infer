@@ -5,17 +5,18 @@ use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::{CudaBuffer, CudaContext, CudaStream, DeviceOrthoProjLayer};
 use ti_format::gguf::{GgmlType, GgufModel};
+use ti_format::lora::LoraAdapter;
 use ti_format::ortho_proj::{OrthoProjBasis, OrthoProjMode};
 
 use crate::config::{
-    DFlash2Config, DFlash2TensorMap, MuseConfig, MuseTensorMap, MuseTensorSpec,
-    MuseTokenEmbdPolicy,
+    parse_muse_lora_target, DFlash2Config, DFlash2TensorMap, MuseConfig, MuseLoraTarget,
+    MuseTensorMap, MuseTensorSpec, MuseTokenEmbdPolicy, MUSE_LORA_MAX_RANK,
 };
 use crate::ptx::{
     MusePtx, MUSE_DFLASH2_CB_BF16, MUSE_DFLASH2_CB_F32, MUSE_DFLASH2_CB_Q4_0, MUSE_DFLASH2_CB_Q8_0,
     MUSE_Q4_0_BLOCK_BYTES,
 };
-use crate::quants::dequantize_row_any;
+use crate::quants::{dequantize_row_any, f32_to_f16};
 
 pub fn ggml_type_to_embed_code(ty: GgmlType) -> Option<i32> {
     match ty {
@@ -784,6 +785,104 @@ impl TokenEmbdStorage {
     }
 }
 
+pub struct MuseGpuLoraPair {
+    pub a_f16: CudaBuffer,
+    pub b_f16: CudaBuffer,
+    pub rank: usize,
+    pub in_dim: usize,
+    pub out_dim: usize,
+}
+
+impl MuseGpuLoraPair {
+    pub fn upload_from_f32(
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        rank: usize,
+        in_dim: usize,
+        out_dim: usize,
+        a_row_major: &[f32],
+        b_transposed_scaled: &[f32],
+    ) -> Result<Self, String> {
+        if rank == 0 || rank > MUSE_LORA_MAX_RANK {
+            return Err(format!(
+                "MuseGpuLoraPair rank {rank} outside supported 1..={MUSE_LORA_MAX_RANK}"
+            ));
+        }
+        let a_elems = rank
+            .checked_mul(in_dim)
+            .ok_or_else(|| "MuseGpuLoraPair A elem overflow".to_string())?;
+        let b_elems = rank
+            .checked_mul(out_dim)
+            .ok_or_else(|| "MuseGpuLoraPair B elem overflow".to_string())?;
+        if a_row_major.len() != a_elems {
+            return Err(format!(
+                "MuseGpuLoraPair A len {} != rank*in_dim ({a_elems})",
+                a_row_major.len()
+            ));
+        }
+        if b_transposed_scaled.len() != b_elems {
+            return Err(format!(
+                "MuseGpuLoraPair B_T len {} != rank*out_dim ({b_elems})",
+                b_transposed_scaled.len()
+            ));
+        }
+        let mut a_h = Vec::with_capacity(a_elems);
+        for &v in a_row_major {
+            a_h.push(f32_to_f16(v));
+        }
+        let mut b_h = vec![0u16; b_elems];
+        for n in 0..out_dim {
+            let dst_off = n * rank;
+            for r in 0..rank {
+                b_h[dst_off + r] = f32_to_f16(b_transposed_scaled[r * out_dim + n]);
+            }
+        }
+        let a_f16 = ctx.alloc_bytes(a_elems.saturating_mul(2))?;
+        let b_f16 = ctx.alloc_bytes(b_elems.saturating_mul(2))?;
+        a_f16.upload_async(&a_h, stream)?;
+        b_f16.upload_async(&b_h, stream)?;
+        Ok(Self {
+            a_f16,
+            b_f16,
+            rank,
+            in_dim,
+            out_dim,
+        })
+    }
+
+    #[inline]
+    pub fn vram_bytes(&self) -> usize {
+        self.a_f16.bytes().saturating_add(self.b_f16.bytes())
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_f32(
+        &self,
+        ptx: &MusePtx,
+        x_f32: CUdeviceptr,
+        y_io: CUdeviceptr,
+        d_row_scales: CUdeviceptr,
+        m: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        ptx.lora_low_rank_add_f16_r32(
+            x_f32,
+            self.a_f16.as_device_ptr(),
+            self.b_f16.as_device_ptr(),
+            y_io,
+            d_row_scales,
+            m,
+            self.out_dim,
+            self.in_dim,
+            self.rank,
+            default_scale,
+            stream,
+        )
+    }
+}
+
 pub struct MuseGpuLayer {
     pub layer_idx: usize,
     pub is_swa: bool,
@@ -801,6 +900,14 @@ pub struct MuseGpuLayer {
     pub ffn_gate: MuseGpuMatrix,
     pub ffn_up: MuseGpuMatrix,
     pub ffn_down: MuseGpuMatrix,
+    pub attn_q_lora: Option<MuseGpuLoraPair>,
+    pub attn_k_lora: Option<MuseGpuLoraPair>,
+    pub attn_v_lora: Option<MuseGpuLoraPair>,
+    pub attn_gate_lora: Option<MuseGpuLoraPair>,
+    pub attn_output_lora: Option<MuseGpuLoraPair>,
+    pub ffn_gate_lora: Option<MuseGpuLoraPair>,
+    pub ffn_up_lora: Option<MuseGpuLoraPair>,
+    pub ffn_down_lora: Option<MuseGpuLoraPair>,
 }
 
 pub struct MuseGpuWeights {
@@ -814,6 +921,9 @@ pub struct MuseGpuWeights {
     pub ortho_proj_hash: u64,
     pub ortho_proj_active_layers: usize,
     pub ortho_proj_vram_bytes: usize,
+    pub lora_hash: u64,
+    pub lora_pair_count: usize,
+    pub lora_vram_bytes: usize,
 }
 
 impl MuseGpuWeights {
@@ -899,6 +1009,143 @@ impl MuseGpuWeights {
         self.ortho_proj_active_layers = 0;
         self.ortho_proj_hash = 0;
         self.ortho_proj_mode = OrthoProjMode::HalfSpace;
+    }
+
+    pub fn attach_lora(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        adapter: &LoraAdapter,
+        vram_cap_bytes: usize,
+    ) -> Result<usize, String> {
+        if let Some(arch) = adapter.architecture() {
+            let a = arch.trim();
+            if !a.is_empty()
+                && !a.eq_ignore_ascii_case("muse-glimmer")
+                && !a.eq_ignore_ascii_case("muse")
+                && !a.eq_ignore_ascii_case("muse_glimmer")
+            {
+                return Err(format!(
+                    "MuseGpuWeights::attach_lora architecture mismatch: expected 'muse-glimmer', got '{a}'"
+                ));
+            }
+        }
+        let n_layers = self.layers.len();
+        let base_vram = self.active_weight_bytes.saturating_sub(self.lora_vram_bytes);
+        let mut staged: Vec<(usize, MuseLoraTarget, MuseGpuLoraPair)> =
+            Vec::with_capacity(adapter.pairs().len());
+        let mut added_bytes = 0usize;
+
+        for (base_name, spec) in adapter.pairs() {
+            if spec.is_3d_experts {
+                return Err(format!(
+                    "MuseGpuWeights::attach_lora unsupported 3D expert LoRA '{base_name}'"
+                ));
+            }
+            let Some((il, target)) = parse_muse_lora_target(base_name) else {
+                return Err(format!(
+                    "MuseGpuWeights::attach_lora unsupported target '{base_name}'"
+                ));
+            };
+            if il >= n_layers {
+                return Err(format!(
+                    "MuseGpuWeights::attach_lora target '{base_name}' layer {il} >= n_layers {n_layers}"
+                ));
+            }
+            if spec.rank == 0 || spec.rank > MUSE_LORA_MAX_RANK {
+                return Err(format!(
+                    "MuseGpuWeights::attach_lora '{base_name}' rank {} outside 1..={MUSE_LORA_MAX_RANK}",
+                    spec.rank
+                ));
+            }
+            let layer = &self.layers[il];
+            let (exp_in, exp_out) = match target {
+                MuseLoraTarget::AttnQ => (layer.attn_q.cols, layer.attn_q.rows),
+                MuseLoraTarget::AttnK => (layer.attn_k.cols, layer.attn_k.rows),
+                MuseLoraTarget::AttnV => (layer.attn_v.cols, layer.attn_v.rows),
+                MuseLoraTarget::AttnGate => (layer.attn_gate.cols, layer.attn_gate.rows),
+                MuseLoraTarget::AttnOutput => (layer.attn_output.cols, layer.attn_output.rows),
+                MuseLoraTarget::FfnGate => (layer.ffn_gate.cols, layer.ffn_gate.rows),
+                MuseLoraTarget::FfnUp => (layer.ffn_up.cols, layer.ffn_up.rows),
+                MuseLoraTarget::FfnDown => (layer.ffn_down.cols, layer.ffn_down.rows),
+            };
+            if spec.in_dim != exp_in || spec.out_dim != exp_out {
+                return Err(format!(
+                    "MuseGpuWeights::attach_lora '{base_name}' shape ({}, {}) != expected ({exp_in}, {exp_out})",
+                    spec.in_dim, spec.out_dim
+                ));
+            }
+            let (a_host, b_t_host) = adapter.load_pair_f32(base_name)?;
+            let pair_bytes = spec
+                .rank
+                .saturating_mul(spec.in_dim.saturating_add(spec.out_dim))
+                .saturating_mul(2);
+            added_bytes = added_bytes
+                .checked_add(pair_bytes)
+                .ok_or_else(|| "MuseGpuWeights::attach_lora VRAM overflow".to_string())?;
+            if base_vram.saturating_add(added_bytes) > vram_cap_bytes {
+                return Err(format!(
+                    "MuseGpuWeights::attach_lora VRAM cap exceeded: need {:.2} MiB > cap {:.2} MiB",
+                    base_vram.saturating_add(added_bytes) as f64 / (1024.0 * 1024.0),
+                    vram_cap_bytes as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            let gpu_pair = MuseGpuLoraPair::upload_from_f32(
+                ctx,
+                stream,
+                spec.rank,
+                spec.in_dim,
+                spec.out_dim,
+                &a_host,
+                &b_t_host,
+            )?;
+            staged.push((il, target, gpu_pair));
+        }
+        if staged.is_empty() {
+            return Err("MuseGpuWeights::attach_lora adapter has 0 LoRA pairs".to_string());
+        }
+        stream.synchronize()?;
+        self.clear_lora();
+        let pair_count = staged.len();
+        let mut total_vram = 0usize;
+        for (il, target, pair) in staged {
+            total_vram = total_vram.saturating_add(pair.vram_bytes());
+            let lyr = &mut self.layers[il];
+            match target {
+                MuseLoraTarget::AttnQ => lyr.attn_q_lora = Some(pair),
+                MuseLoraTarget::AttnK => lyr.attn_k_lora = Some(pair),
+                MuseLoraTarget::AttnV => lyr.attn_v_lora = Some(pair),
+                MuseLoraTarget::AttnGate => lyr.attn_gate_lora = Some(pair),
+                MuseLoraTarget::AttnOutput => lyr.attn_output_lora = Some(pair),
+                MuseLoraTarget::FfnGate => lyr.ffn_gate_lora = Some(pair),
+                MuseLoraTarget::FfnUp => lyr.ffn_up_lora = Some(pair),
+                MuseLoraTarget::FfnDown => lyr.ffn_down_lora = Some(pair),
+            }
+        }
+        self.lora_hash = adapter.adapter_hash_u64();
+        self.lora_pair_count = pair_count;
+        self.lora_vram_bytes = total_vram;
+        self.active_weight_bytes = self.active_weight_bytes.saturating_add(total_vram);
+        Ok(pair_count)
+    }
+
+    pub fn clear_lora(&mut self) {
+        for lyr in &mut self.layers {
+            lyr.attn_q_lora = None;
+            lyr.attn_k_lora = None;
+            lyr.attn_v_lora = None;
+            lyr.attn_gate_lora = None;
+            lyr.attn_output_lora = None;
+            lyr.ffn_gate_lora = None;
+            lyr.ffn_up_lora = None;
+            lyr.ffn_down_lora = None;
+        }
+        self.active_weight_bytes = self
+            .active_weight_bytes
+            .saturating_sub(self.lora_vram_bytes);
+        self.lora_vram_bytes = 0;
+        self.lora_pair_count = 0;
+        self.lora_hash = 0;
     }
 }
 
@@ -1029,6 +1276,14 @@ pub fn load_muse_gpu_weights_from_gguf(
             ffn_gate: upload_gguf_matrix(ctx, stream, m, &lt.ffn_gate, vram_used, vram_cap)?,
             ffn_up: upload_gguf_matrix(ctx, stream, m, &lt.ffn_up, vram_used, vram_cap)?,
             ffn_down: upload_gguf_matrix(ctx, stream, m, &lt.ffn_down, vram_used, vram_cap)?,
+            attn_q_lora: None,
+            attn_k_lora: None,
+            attn_v_lora: None,
+            attn_gate_lora: None,
+            attn_output_lora: None,
+            ffn_gate_lora: None,
+            ffn_up_lora: None,
+            ffn_down_lora: None,
         };
         layers.push(layer);
     }
@@ -1047,6 +1302,9 @@ pub fn load_muse_gpu_weights_from_gguf(
         ortho_proj_hash: 0,
         ortho_proj_active_layers: 0,
         ortho_proj_vram_bytes: 0,
+        lora_hash: 0,
+        lora_pair_count: 0,
+        lora_vram_bytes: 0,
     })
 }
 

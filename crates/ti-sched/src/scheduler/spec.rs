@@ -180,9 +180,11 @@ impl<R: ModelRunner> Scheduler<R> {
 
         let logit_rows: Vec<usize> = (0..total_m).collect();
         let any_penalties = (0..c).any(|idx| self.running[idx].sampling.has_penalties());
-        let use_compact_with_z = !any_penalties && self.runner.supports_compact_logits_with_z();
-        let use_compact =
-            use_compact_with_z || (!any_penalties && self.runner.supports_compact_logits());
+        let any_contrastive = (0..c).any(|idx| self.running[idx].sampling.has_contrastive_beta());
+        let use_compact_with_z =
+            !any_penalties && !any_contrastive && self.runner.supports_compact_logits_with_z();
+        let use_compact = use_compact_with_z
+            || (!any_penalties && !any_contrastive && self.runner.supports_compact_logits());
         let step_res: Result<StepLogits, String> = {
             let hist_refs: Vec<&[i32]> = batch_req_idx
                 .iter()
@@ -330,20 +332,22 @@ impl<R: ModelRunner> Scheduler<R> {
                     if j < k_i {
                         let dc = &drafts[i][j];
                         let (accepted, tok) = if is_greedy {
-                            let t_j = logits.sample(
+                            let t_j = logits.sample_contrastive(
                                 row0 + j,
                                 &req.penalty_tracker,
                                 extra_gen,
                                 &req.sampling,
+                                dc,
                                 &mut req.rng_state,
                             );
                             (t_j == dc.token_id, t_j)
                         } else {
-                            let p_vec = logits.compute_probs(
+                            let p_vec = logits.compute_probs_contrastive(
                                 row0 + j,
                                 &req.penalty_tracker,
                                 extra_gen,
                                 &req.sampling,
+                                dc,
                             );
                             ent_sum += probs_entropy_nats(&p_vec);
                             ent_cnt += 1;
@@ -581,10 +585,14 @@ impl<R: ModelRunner> Scheduler<R> {
                         }
                         let logit_rows: Vec<usize> = (0..=m).collect();
                         let any_penalties = self.running[0].sampling.has_penalties();
-                        let use_compact_with_z =
-                            !any_penalties && self.runner.supports_compact_logits_with_z();
+                        let any_contrastive = self.running[0].sampling.has_contrastive_beta();
+                        let use_compact_with_z = !any_penalties
+                            && !any_contrastive
+                            && self.runner.supports_compact_logits_with_z();
                         let use_compact = use_compact_with_z
-                            || (!any_penalties && self.runner.supports_compact_logits());
+                            || (!any_penalties
+                                && !any_contrastive
+                                && self.runner.supports_compact_logits());
                         let step_res: Result<StepLogits, String> = {
                             let hist_all = self.running[0].all_tokens.as_slice();
                             let mut hist_refs: Vec<&[i32]> = Vec::with_capacity(1 + m);
@@ -700,11 +708,12 @@ impl<R: ModelRunner> Scheduler<R> {
                                 let extra_gen = &draft_ids[..i];
                                 if i < m {
                                     if is_greedy {
-                                        let t_i = logits.sample(
+                                        let t_i = logits.sample_contrastive(
                                             i,
                                             &req0.penalty_tracker,
                                             extra_gen,
                                             &req0.sampling,
+                                            &drafted[i],
                                             &mut req0.rng_state,
                                         );
                                         if t_i == drafted[i].token_id {
@@ -716,11 +725,12 @@ impl<R: ModelRunner> Scheduler<R> {
                                             break;
                                         }
                                     } else {
-                                        let p_vec = logits.compute_probs(
+                                        let p_vec = logits.compute_probs_contrastive(
                                             i,
                                             &req0.penalty_tracker,
                                             extra_gen,
                                             &req0.sampling,
+                                            &drafted[i],
                                         );
                                         ent_sum += probs_entropy_nats(&p_vec);
                                         ent_cnt += 1;

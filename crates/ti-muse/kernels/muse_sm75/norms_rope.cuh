@@ -609,4 +609,52 @@ __global__ void __launch_bounds__(32, 1) k_muse_fill_positions_from_step(
     }
 }
 
+__global__ void __launch_bounds__(128, 4) k_muse_lora_low_rank_add_f16_r32(
+    const float* __restrict__ X_f32,
+    const __half* __restrict__ A_f16,
+    const __half* __restrict__ B_f16,
+    float* __restrict__ Y_io,
+    const float* __restrict__ row_scales,
+    int M,
+    int N,
+    int K,
+    int rank,
+    float default_scale
+) {
+    const int row = (int)blockIdx.y;
+    if (row >= M || rank <= 0 || rank > 32) {
+        return;
+    }
+    const float sc = (row_scales != nullptr) ? __ldg(row_scales + row) : default_scale;
+    if (sc == 0.0f) {
+        return;
+    }
+    __shared__ float s_z[32];
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const float* x_row = X_f32 + (size_t)row * (size_t)K;
+    for (int r = wid; r < rank; r += 4) {
+        const __half* a_row = A_f16 + (size_t)r * (size_t)K;
+        float acc = 0.0f;
+        for (int k = lane; k < K; k += 32) {
+            acc = fmaf(__half2float(__ldg(a_row + k)), __ldg(x_row + k), acc);
+        }
+        acc = muse_warp_reduce_sum(acc);
+        if (lane == 0) {
+            s_z[r] = acc * sc;
+        }
+    }
+    __syncthreads();
+    const int n0 = (int)blockIdx.x * 128 + tid;
+    if (n0 < N) {
+        const __half* b_row = B_f16 + (size_t)n0 * (size_t)rank;
+        float delta = 0.0f;
+        for (int r = 0; r < rank; ++r) {
+            delta = fmaf(__half2float(__ldg(b_row + r)), s_z[r], delta);
+        }
+        Y_io[(size_t)row * (size_t)N + (size_t)n0] += delta;
+    }
+}
+
 }

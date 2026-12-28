@@ -13,5 +13,10 @@ path = "src/bin/ti_cuda_smoke.rs"
 name = "ti-cuda-trunk-bench"
 path = "src/bin/ti_cuda_trunk_bench.rs"
 
+[[bin]]
+name = "ti-ptxgen-tune"
+path = "src/bin/ti_ptxgen_tune.rs"
+
 [dependencies]
 ti-cpu = { path = "../ti-cpu" }
+ti-ptxgen = { path = "../ti-ptxgen" }

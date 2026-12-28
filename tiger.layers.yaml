@@ -5,6 +5,7 @@ layers:
   deterministic_core:
     crates:
       - ti-kv
+      - ti-ptxgen
       - ti-sched
       - ti-format
       - ti-engram
@@ -82,6 +83,7 @@ layers:
 
 forbid_unsafe_crates:
   - ti-kv
+  - ti-ptxgen
   - ti-sched
   - ti-moe
   - ti-server

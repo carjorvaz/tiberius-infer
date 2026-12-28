@@ -11,11 +11,13 @@ pub enum MuseGraphKey {
         kv_bucket: u16,
         tap_dflash2: u8,
         topk_mode: u8,
+        lora_active: u8,
     },
     TargetMultiSlot {
         m: u16,
         active_mask: u16,
         topk_mode: u8,
+        lora_active: u8,
     },
     DFlash2Inject {
         slot: u16,

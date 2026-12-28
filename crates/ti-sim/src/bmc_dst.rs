@@ -14,8 +14,11 @@ use ti_moe::dax_throttle::{
 use ti_moe::kv_r2::{KvR2Policy, SpecR2CommitAction};
 use ti_moe::vcache_policy::{PromoteCmd, VcacheMode, VcachePolicy, VcachePolicyConfig};
 use ti_sched::{
-    DraftCandidate, EngineMetrics, FinishReason, ModelRunner, Priority, RequestSubmission,
-    SamplingParams, Scheduler, SchedulerConfig, StepDelta, DEFAULT_STEP_CHANNEL_CAP,
+    apply_contrastive_draft_candidate, apply_contrastive_draft_candidate_compact,
+    apply_contrastive_logits, sample_token, sample_token_contrastive, DraftCandidate,
+    EngineMetrics, FinishReason, ModelRunner, Priority, RequestSubmission, SamplingParams,
+    Scheduler, SchedulerConfig, StepDelta, CONTRASTIVE_BETA_MAX, CONTRASTIVE_PROB_FLOOR,
+    DEFAULT_STEP_CHANNEL_CAP,
 };
 
 use crate::harness::{check_invariant, SimConfig, SimFailure, SimReport};
@@ -1056,10 +1059,70 @@ pub fn run_bmc_sched() -> Result<BmcStats, SimFailure> {
         },
     )?;
 
+    let c_target = [4.0f32, 3.6, 1.2, -0.5];
+    let c_draft = [2.0f32, 0.0, 0.4, -1.0];
+    let mut c_ok = SamplingParams::default().contrastive_beta == 0.0
+        && !SamplingParams::default().has_contrastive_beta()
+        && CONTRASTIVE_BETA_MAX == 10.0
+        && CONTRASTIVE_PROB_FLOOR == 1e-6;
+    for &b in &[0.0f32, -0.0, -0.25, f32::NAN, f32::INFINITY] {
+        let adj = apply_contrastive_logits(&c_target, &c_draft, b);
+        c_ok &= adj
+            .iter()
+            .zip(c_target.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits());
+        let mut r0 = 77u64;
+        let mut r1 = 77u64;
+        let sp = SamplingParams {
+            contrastive_beta: b,
+            ..Default::default()
+        };
+        c_ok &= !sp.has_contrastive_beta()
+            && sample_token(&c_target, &sp, &mut r0)
+                == sample_token_contrastive(&c_target, &c_draft, &sp, &mut r1);
+    }
+    let adj_pos = apply_contrastive_logits(&c_target, &c_draft, 0.5);
+    let mut r_c = 1u64;
+    let tok_c = sample_token_contrastive(
+        &c_target,
+        &c_draft,
+        &SamplingParams {
+            contrastive_beta: 0.5,
+            ..Default::default()
+        },
+        &mut r_c,
+    );
+    let cand_b = DraftCandidate {
+        token_id: 0,
+        q_dist: vec![(0, 0.75), (1, 0.25)],
+    };
+    let adj_cand = apply_contrastive_draft_candidate(&c_target, &cand_b, 0.5);
+    let adj_comp = apply_contrastive_draft_candidate_compact(
+        &[(0, c_target[0]), (1, c_target[1])],
+        &cand_b,
+        0.5,
+    );
+    let ln_tol = if cfg!(miri) { 1e-4 } else { 1e-6 };
+    c_ok &= (adj_pos[0] - 3.0).abs() <= 1e-6
+        && (adj_pos[1] - 3.6).abs() <= 1e-6
+        && tok_c == 1
+        && (adj_cand[0] - adj_comp[0].1).abs() <= ln_tol
+        && (adj_cand[1] - adj_comp[1].1).abs() <= ln_tol
+        && adj_cand[0] < c_target[0];
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions + 1,
+        c_ok,
+        "BMC contrastive decoding enforces beta==0 bit-exact no-op and exact target - beta * draft adjustment",
+        || format!("adj={adj_pos:?} tok={tok_c} cand={adj_cand:?}"),
+    )?;
+
     Ok(BmcStats {
-        states_explored: visited.len() as u64,
-        transitions_checked: transitions,
-        checks_passed: transitions + 1,
+        states_explored: visited.len() as u64 + 6,
+        transitions_checked: transitions + 6,
+        checks_passed: transitions + 2,
     })
 }
 
@@ -2321,8 +2384,10 @@ pub use crate::bmc_server::{
 };
 pub use crate::hy41_gguf_oracle::run_bmc_hy41_gguf;
 pub use crate::lora_dst::run_bmc_lora;
+pub use crate::nemochonk_oracle::run_bmc_nemochonk_col_wdown;
 pub use crate::nemosand_oracle::run_bmc_nemosand;
 pub use crate::ortho_proj_oracle::run_bmc_ortho_proj;
+pub use crate::ptxgen_oracle::run_bmc_ptxgen;
 pub use crate::router_steer_oracle::run_bmc_router_steer;
 pub use crate::wave_a10_oracle::run_bmc_wave_a10;
 
@@ -2345,7 +2410,9 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let router_steer = run_bmc_router_steer()?;
     let wave_a10 = run_bmc_wave_a10()?;
     let hy41_gguf = run_bmc_hy41_gguf()?;
-    report.seeds_run = 17;
+    let nc_col_wdown = run_bmc_nemochonk_col_wdown()?;
+    let ptxgen = run_bmc_ptxgen()?;
+    report.seeds_run = 19;
     report.ticks_total = kv.transitions_checked
         + sched.transitions_checked
         + moe.transitions_checked
@@ -2362,7 +2429,9 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + nemosand.transitions_checked
         + router_steer.transitions_checked
         + wave_a10.transitions_checked
-        + hy41_gguf.transitions_checked;
+        + hy41_gguf.transitions_checked
+        + nc_col_wdown.transitions_checked
+        + ptxgen.transitions_checked;
     report.checks_passed = kv.checks_passed
         + sched.checks_passed
         + moe.checks_passed
@@ -2379,6 +2448,8 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         + nemosand.checks_passed
         + router_steer.checks_passed
         + wave_a10.checks_passed
-        + hy41_gguf.checks_passed;
+        + hy41_gguf.checks_passed
+        + nc_col_wdown.checks_passed
+        + ptxgen.checks_passed;
     Ok(report)
 }

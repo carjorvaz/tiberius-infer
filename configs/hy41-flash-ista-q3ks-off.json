@@ -20,7 +20,7 @@
   },
   "launch_cmd": [
     "ti-server",
-    "--hy4-gguf", "${TI_HY41_ISTA_Q3KS_GGUF:-/var/lib/tiberius-models/hy41-flash/Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf}",
+    "--hy4-gguf", "${TI_HY41_ISTA_Q3KS_GGUF:-/optane-pool/models/hy41-flash/Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf}",
     "--hy4-engram", "${TI_HY41_ENGRAM:-/optane/models/hy41-flash/Hy4.1-flash-Q5_K_M-00002-of-00002.gguf}",
     "--model-id", "hy4.1-flash",
     "--threads", "11",

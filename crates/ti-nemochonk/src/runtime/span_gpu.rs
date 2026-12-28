@@ -439,7 +439,8 @@ fn stage_pcie_expert_into_buf(
     n_il: usize,
     moe_idx: usize,
     eid: usize,
-    vram_layout: Mxfp4WeightLayout,
+    vram_up_layout: Mxfp4WeightLayout,
+    vram_dn_layout: Mxfp4WeightLayout,
     raw_up_b: usize,
     raw_dn_b: usize,
     up_slot_bytes: usize,
@@ -469,8 +470,8 @@ fn stage_pcie_expert_into_buf(
         stage_buf[up_slot_bytes..end]
             .copy_from_slice(&h_borrow_backup[bak_off + raw_up_b..bak_end]);
         return Ok(StagedPcieExpert {
-            up_layout: vram_layout,
-            dn_layout: vram_layout,
+            up_layout: vram_up_layout,
+            dn_layout: vram_dn_layout,
             up_len: raw_up_b,
             dn_len: raw_dn_b,
             za_exps: 0,
@@ -1583,10 +1584,15 @@ pub fn forward_span_prefill_gpu_with_adapters(
                 let moe_idx = moe.moe_idx;
                 let fe = moe.expert_ff;
                 let soa16 = weights.vram_experts.is_soa16(moe_idx);
-                let vram_layout = if soa16 {
+                let vram_up_layout = if soa16 {
                     Mxfp4WeightLayout::Soa16
                 } else {
                     Mxfp4WeightLayout::Raw
+                };
+                let vram_dn_layout = if weights.vram_experts.is_down_col_major(moe_idx) {
+                    Mxfp4WeightLayout::ColMajor
+                } else {
+                    vram_up_layout
                 };
 
                 let plan = plan_span_layer_moe(
@@ -1786,7 +1792,8 @@ pub fn forward_span_prefill_gpu_with_adapters(
                                     n_il,
                                     moe_idx,
                                     eid,
-                                    vram_layout,
+                                    vram_up_layout,
+                                    vram_dn_layout,
                                     raw_up_b,
                                     raw_dn_b,
                                     up_slot_bytes,
@@ -1832,8 +1839,8 @@ pub fn forward_span_prefill_gpu_with_adapters(
                                     d_span_y_ptr,
                                     d_span_w_f16_ptr,
                                     w_f16_max_elems_v,
-                                    vram_layout,
-                                    vram_layout,
+                                    vram_up_layout,
+                                    vram_dn_layout,
                                     up_p,
                                     dn_p,
                                     d_rids_base + (off * 4) as u64,
@@ -1890,7 +1897,8 @@ pub fn forward_span_prefill_gpu_with_adapters(
                                             n_il,
                                             moe_idx,
                                             next_eid,
-                                            vram_layout,
+                                            vram_up_layout,
+                                            vram_dn_layout,
                                             raw_up_b,
                                             raw_dn_b,
                                             up_slot_bytes,

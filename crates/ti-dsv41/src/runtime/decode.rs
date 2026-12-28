@@ -3127,7 +3127,40 @@ impl Dsv41Runtime {
             if !fused_pre_q8 {
                 self.quantize_q8_1(cur_ptr, self.cur_q8_1.as_device_ptr(), sub_m, d)?;
             }
-            if sub_m == 1
+            let used_ptxgen_mla = if self.runtime_cfg.enable_ptxgen
+                && lyr.wq_a.ty == GgmlType::Q8_0
+                && !lyr.wq_a.is_q8_0_soa
+                && lyr.wkv.ty == GgmlType::Q8_0
+                && !lyr.wkv.is_q8_0_soa
+                && lyr.wq_a.k_in == d
+                && lyr.wkv.k_in == d
+                && (d & 31) == 0
+            {
+                self.compact_shortlist_ptx.ptxgen_hfused_mla_q8_0(
+                    &self.ctx,
+                    self.runtime_cfg.enable_ptxgen,
+                    self.weight_bufs[lyr.wq_a.buf_idx].as_device_ptr(),
+                    self.weight_bufs[lyr.wkv.buf_idx].as_device_ptr(),
+                    0,
+                    0,
+                    self.cur_q8_1.as_device_ptr(),
+                    self.qr.as_device_ptr(),
+                    self.kv_cur.as_device_ptr(),
+                    0,
+                    0,
+                    lyr.wq_a.n_out,
+                    lyr.wkv.n_out,
+                    0,
+                    0,
+                    sub_m,
+                    d,
+                    &self.stream,
+                )?
+            } else {
+                false
+            };
+            if used_ptxgen_mla {
+            } else if sub_m == 1
                 && lyr.wq_a.is_q8_0_soa
                 && lyr.wkv.is_q8_0_soa
                 && lyr.wq_a.k_in == lyr.wkv.k_in
@@ -3787,114 +3820,110 @@ impl Dsv41Runtime {
 
         self.matmul(lyr.ffn_gate_inp, cur_ptr, self.moe_logits.as_device_ptr(), sub_m, sub_m <= 32)?;
         {
-            let mut l_p = self.moe_logits.as_device_ptr();
-            let mut b_p = self.weight_bufs[lyr.exp_probs_b.buf_idx].as_device_ptr();
-            let mut ids_p = self.dev_topk_ids.as_device_ptr() + (sub0 * self.cfg.n_expert_used * 4) as u64;
-            let mut w_p = self.dev_topk_weights.as_device_ptr() + (sub0 * self.cfg.n_expert_used * 4) as u64;
-            let mut nt_i = sub_m as i32;
-            let mut ne_i = self.cfg.n_expert as i32;
-            let mut tk_i = self.cfg.n_expert_used as i32;
-            let mut ws = if self.cfg.n_expert_used > 1 {
-                self.cfg.expert_weights_scale
+            let orig_b_p = self.weight_bufs[lyr.exp_probs_b.buf_idx].as_device_ptr();
+            if let Some(guarded_b_p) = self.compact_shortlist_ptx.non_bos_guarded_bias_dev(il) {
+                let runs = self.compact_shortlist_ptx.non_bos_subchunk_runs(sub0, sub_m);
+                let single_run = runs.len() == 1;
+                for (run_off, run_len, is_non_bos) in runs {
+                    let b_p = if is_non_bos { guarded_b_p } else { orig_b_p };
+                    let allow_ddio = write_ddio
+                        && single_run
+                        && sub0 == 0
+                        && run_off == 0
+                        && run_len == sub_m
+                        && self.can_use_ddio_post_attn(sub_m);
+                    self.launch_moe_route_slice(il, cur_ptr, sub0, run_off, run_len, b_p, allow_ddio)?;
+                }
             } else {
-                1.0
-            };
-            // SAFETY: moe_logits, exp_probs_b, router_steer, mailbox, and topk output buffers match moe_route kernel ABIs.
-            unsafe {
-                if write_ddio && sub0 == 0 && self.can_use_ddio_post_attn(sub_m) {
-                    let mut sb_p: u64 = lyr.router_steer.as_ref().map_or(0, |b| b.as_device_ptr());
-                    let mut rs_p: u64 = if sb_p != 0 { self.steer_scales_ptr(0) } else { 0 };
-                    let mut cur_dev_p = cur_ptr;
-                    let mut mb_ids_p = self.host_mailbox.dptr_topk_ids();
-                    let mut mb_w_p = self.host_mailbox.dptr_topk_weights();
-                    let mut mb_cur_p = self.host_mailbox.dptr_cur_f32();
-                    let mut seq_cnt_p = self.d_mailbox_seq_counter.as_device_ptr();
-                    let mut mb_seq_p = self.host_mailbox.dptr_seq();
-                    let mut cur_len_i = (sub_m * d) as i32;
-                    let mut sl_i = i32::from(self.router_steer_space.is_logit_space());
-                    self.kernels.moe_route_warp_ddio.launch(
-                        (1, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut l_p as *mut _ as *mut c_void,
-                            &mut b_p as *mut _ as *mut c_void,
-                            &mut sb_p as *mut _ as *mut c_void,
-                            &mut rs_p as *mut _ as *mut c_void,
-                            &mut cur_dev_p as *mut _ as *mut c_void,
-                            &mut ids_p as *mut _ as *mut c_void,
-                            &mut w_p as *mut _ as *mut c_void,
-                            &mut mb_ids_p as *mut _ as *mut c_void,
-                            &mut mb_w_p as *mut _ as *mut c_void,
-                            &mut mb_cur_p as *mut _ as *mut c_void,
-                            &mut seq_cnt_p as *mut _ as *mut c_void,
-                            &mut mb_seq_p as *mut _ as *mut c_void,
-                            &mut nt_i as *mut _ as *mut c_void,
-                            &mut ne_i as *mut _ as *mut c_void,
-                            &mut tk_i as *mut _ as *mut c_void,
-                            &mut cur_len_i as *mut _ as *mut c_void,
-                            &mut ws as *mut _ as *mut c_void,
-                            &mut sl_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                } else if let Some(ref sb_buf) = lyr.router_steer {
-                    let mut sb_p = sb_buf.as_device_ptr();
-                    let mut rs_p = self.steer_scales_ptr(sub0);
-                    let mut sl_i = i32::from(self.router_steer_space.is_logit_space());
-                    if self.opt_trunk && self.cfg.n_expert <= 512 && self.cfg.n_expert_used <= 32 {
-                        let (gx, bx) = if sub_m == 1 {
-                            (1u32, 32u32)
-                        } else {
-                            (div_ceil(sub_m, 4), 128u32)
-                        };
-                        self.kernels.moe_route_warp_steer.launch(
-                            (gx, 1, 1),
-                            (bx, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut l_p as *mut _ as *mut c_void,
-                                &mut b_p as *mut _ as *mut c_void,
-                                &mut sb_p as *mut _ as *mut c_void,
-                                &mut rs_p as *mut _ as *mut c_void,
-                                &mut ids_p as *mut _ as *mut c_void,
-                                &mut w_p as *mut _ as *mut c_void,
-                                &mut nt_i as *mut _ as *mut c_void,
-                                &mut ne_i as *mut _ as *mut c_void,
-                                &mut tk_i as *mut _ as *mut c_void,
-                                &mut ws as *mut _ as *mut c_void,
-                                &mut sl_i as *mut _ as *mut c_void,
-                            ],
-                        )?;
-                    } else {
-                        self.kernels.moe_route_steer.launch(
-                            (sub_m as u32, 1, 1),
-                            (32, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut l_p as *mut _ as *mut c_void,
-                                &mut b_p as *mut _ as *mut c_void,
-                                &mut sb_p as *mut _ as *mut c_void,
-                                &mut rs_p as *mut _ as *mut c_void,
-                                &mut ids_p as *mut _ as *mut c_void,
-                                &mut w_p as *mut _ as *mut c_void,
-                                &mut nt_i as *mut _ as *mut c_void,
-                                &mut ne_i as *mut _ as *mut c_void,
-                                &mut tk_i as *mut _ as *mut c_void,
-                                &mut ws as *mut _ as *mut c_void,
-                                &mut sl_i as *mut _ as *mut c_void,
-                            ],
-                        )?;
-                    }
-                } else if self.opt_trunk && self.cfg.n_expert <= 512 && self.cfg.n_expert_used <= 32 {
-                    let (gx, bx) = if sub_m == 1 {
+                let allow_ddio = write_ddio && sub0 == 0 && self.can_use_ddio_post_attn(sub_m);
+                self.launch_moe_route_slice(il, cur_ptr, sub0, 0, sub_m, orig_b_p, allow_ddio)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_moe_route_slice(
+        &self,
+        il: usize,
+        cur_ptr: u64,
+        sub0: usize,
+        run_off: usize,
+        run_len: usize,
+        bias_ptr: u64,
+        allow_ddio: bool,
+    ) -> Result<(), String> {
+        let lyr = &self.layers[il];
+        let d = self.cfg.n_embd;
+        let mut l_p =
+            self.moe_logits.as_device_ptr() + (run_off * self.cfg.n_expert * 4) as u64;
+        let mut b_p = bias_ptr;
+        let mut ids_p = self.dev_topk_ids.as_device_ptr()
+            + ((sub0 + run_off) * self.cfg.n_expert_used * 4) as u64;
+        let mut w_p = self.dev_topk_weights.as_device_ptr()
+            + ((sub0 + run_off) * self.cfg.n_expert_used * 4) as u64;
+        let mut nt_i = run_len as i32;
+        let mut ne_i = self.cfg.n_expert as i32;
+        let mut tk_i = self.cfg.n_expert_used as i32;
+        let mut ws = if self.cfg.n_expert_used > 1 {
+            self.cfg.expert_weights_scale
+        } else {
+            1.0
+        };
+        // SAFETY: moe_logits, exp_probs_b, router_steer, mailbox, and topk output buffers match moe_route kernel ABIs.
+        unsafe {
+            if allow_ddio {
+                let mut sb_p: u64 = lyr.router_steer.as_ref().map_or(0, |b| b.as_device_ptr());
+                let mut rs_p: u64 = if sb_p != 0 {
+                    self.steer_scales_ptr(sub0 + run_off)
+                } else {
+                    0
+                };
+                let mut cur_dev_p = cur_ptr + (run_off * d * 4) as u64;
+                let mut mb_ids_p = self.host_mailbox.dptr_topk_ids();
+                let mut mb_w_p = self.host_mailbox.dptr_topk_weights();
+                let mut mb_cur_p = self.host_mailbox.dptr_cur_f32();
+                let mut seq_cnt_p = self.d_mailbox_seq_counter.as_device_ptr();
+                let mut mb_seq_p = self.host_mailbox.dptr_seq();
+                let mut cur_len_i = (run_len * d) as i32;
+                let mut sl_i = i32::from(self.router_steer_space.is_logit_space());
+                self.kernels.moe_route_warp_ddio.launch(
+                    (1, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut l_p as *mut _ as *mut c_void,
+                        &mut b_p as *mut _ as *mut c_void,
+                        &mut sb_p as *mut _ as *mut c_void,
+                        &mut rs_p as *mut _ as *mut c_void,
+                        &mut cur_dev_p as *mut _ as *mut c_void,
+                        &mut ids_p as *mut _ as *mut c_void,
+                        &mut w_p as *mut _ as *mut c_void,
+                        &mut mb_ids_p as *mut _ as *mut c_void,
+                        &mut mb_w_p as *mut _ as *mut c_void,
+                        &mut mb_cur_p as *mut _ as *mut c_void,
+                        &mut seq_cnt_p as *mut _ as *mut c_void,
+                        &mut mb_seq_p as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void,
+                        &mut cur_len_i as *mut _ as *mut c_void,
+                        &mut ws as *mut _ as *mut c_void,
+                        &mut sl_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            } else if let Some(ref sb_buf) = lyr.router_steer {
+                let mut sb_p = sb_buf.as_device_ptr();
+                let mut rs_p = self.steer_scales_ptr(sub0 + run_off);
+                let mut sl_i = i32::from(self.router_steer_space.is_logit_space());
+                if self.opt_trunk && self.cfg.n_expert <= 512 && self.cfg.n_expert_used <= 32 {
+                    let (gx, bx) = if run_len == 1 {
                         (1u32, 32u32)
                     } else {
-                        (div_ceil(sub_m, 4), 128u32)
+                        (div_ceil(run_len, 4), 128u32)
                     };
-                    self.kernels.moe_route_warp.launch(
+                    self.kernels.moe_route_warp_steer.launch(
                         (gx, 1, 1),
                         (bx, 1, 1),
                         0,
@@ -3902,35 +3931,118 @@ impl Dsv41Runtime {
                         &mut [
                             &mut l_p as *mut _ as *mut c_void,
                             &mut b_p as *mut _ as *mut c_void,
+                            &mut sb_p as *mut _ as *mut c_void,
+                            &mut rs_p as *mut _ as *mut c_void,
                             &mut ids_p as *mut _ as *mut c_void,
                             &mut w_p as *mut _ as *mut c_void,
                             &mut nt_i as *mut _ as *mut c_void,
                             &mut ne_i as *mut _ as *mut c_void,
                             &mut tk_i as *mut _ as *mut c_void,
                             &mut ws as *mut _ as *mut c_void,
+                            &mut sl_i as *mut _ as *mut c_void,
                         ],
                     )?;
                 } else {
-                    self.kernels.moe_route.launch(
-                        (sub_m as u32, 1, 1),
+                    self.kernels.moe_route_steer.launch(
+                        (run_len as u32, 1, 1),
                         (32, 1, 1),
                         0,
                         &self.stream,
                         &mut [
                             &mut l_p as *mut _ as *mut c_void,
                             &mut b_p as *mut _ as *mut c_void,
+                            &mut sb_p as *mut _ as *mut c_void,
+                            &mut rs_p as *mut _ as *mut c_void,
                             &mut ids_p as *mut _ as *mut c_void,
                             &mut w_p as *mut _ as *mut c_void,
                             &mut nt_i as *mut _ as *mut c_void,
                             &mut ne_i as *mut _ as *mut c_void,
                             &mut tk_i as *mut _ as *mut c_void,
                             &mut ws as *mut _ as *mut c_void,
+                            &mut sl_i as *mut _ as *mut c_void,
                         ],
                     )?;
                 }
+            } else if self.opt_trunk && self.cfg.n_expert <= 512 && self.cfg.n_expert_used <= 32 {
+                let (gx, bx) = if run_len == 1 {
+                    (1u32, 32u32)
+                } else {
+                    (div_ceil(run_len, 4), 128u32)
+                };
+                self.kernels.moe_route_warp.launch(
+                    (gx, 1, 1),
+                    (bx, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut l_p as *mut _ as *mut c_void,
+                        &mut b_p as *mut _ as *mut c_void,
+                        &mut ids_p as *mut _ as *mut c_void,
+                        &mut w_p as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void,
+                        &mut ws as *mut _ as *mut c_void,
+                    ],
+                )?;
+            } else {
+                self.kernels.moe_route.launch(
+                    (run_len as u32, 1, 1),
+                    (32, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut l_p as *mut _ as *mut c_void,
+                        &mut b_p as *mut _ as *mut c_void,
+                        &mut ids_p as *mut _ as *mut c_void,
+                        &mut w_p as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void,
+                        &mut ws as *mut _ as *mut c_void,
+                    ],
+                )?;
             }
         }
         Ok(())
+    }
+
+    fn prepare_non_bos_guard_contiguous(
+        &self,
+        start_pos: usize,
+        nt: usize,
+    ) -> Result<(bool, bool), String> {
+        let active = self.compact_shortlist_ptx.ensure_non_bos_guard(
+            &self.ctx,
+            &self.stream,
+            &self.model,
+            &self.cfg,
+            &self.host_exp_probs_b,
+            self.runtime_cfg.non_bos_guard_policy(),
+        )?;
+        if !active {
+            return Ok((false, false));
+        }
+        Ok(self
+            .compact_shortlist_ptx
+            .set_non_bos_batch_contiguous(start_pos, nt))
+    }
+
+    fn prepare_non_bos_guard_positions(&self, positions: &[i32]) -> Result<(bool, bool), String> {
+        let active = self.compact_shortlist_ptx.ensure_non_bos_guard(
+            &self.ctx,
+            &self.stream,
+            &self.model,
+            &self.cfg,
+            &self.host_exp_probs_b,
+            self.runtime_cfg.non_bos_guard_policy(),
+        )?;
+        if !active {
+            return Ok((false, false));
+        }
+        Ok(self
+            .compact_shortlist_ptx
+            .set_non_bos_batch_positions(positions))
     }
 
     pub(super) fn launch_layer_hc_ffn(&self, il: usize, sub0: usize, sub_m: usize) -> Result<(), String> {
@@ -5365,8 +5477,15 @@ impl Dsv41Runtime {
         let _ = self.prepare_lora_scales_for_batch(nt)?;
         let _ = self.prepare_proj_scales_for_batch(nt)?;
         let _ = self.prepare_steer_scales_for_batch(nt)?;
+        let _ = self
+            .compact_shortlist_ptx
+            .ensure_ptxgen(&self.ctx, self.runtime_cfg.enable_ptxgen)?;
+        let (guard_has_bos, guard_mixed_bos) =
+            self.prepare_non_bos_guard_contiguous(start_pos, nt)?;
         let dg_target = DecodeGraphTarget::SingleSlot(kv_slot_idx);
-        let use_dg = self.can_use_decode_graphs(nt) && self.extract_last_tok_residuals.is_none();
+        let use_dg = self.can_use_decode_graphs(nt)
+            && self.extract_last_tok_residuals.is_none()
+            && !guard_has_bos;
         let is_graph_capture = use_dg && self.get_decode_graphs(dg_target, nt).is_none();
         let do_gpu_prof = nt == 1 && !is_graph_capture && self.gpu_breakdown.is_some();
         if do_gpu_prof {
@@ -5737,7 +5856,10 @@ impl Dsv41Runtime {
                     pf_prof.record_sub(sub_idx, 3, &self.stream)?;
 
                     let t_post = Instant::now();
-                    let use_ddio_sub = self.can_use_ddio_post_attn(nt) && sub0 == 0 && sub_m == nt;
+                    let use_ddio_sub = self.can_use_ddio_post_attn(nt)
+                        && !guard_mixed_bos
+                        && sub0 == 0
+                        && sub_m == nt;
                     self.run_or_capture_post_attn(
                         dg_target,
                         nt,
@@ -5832,7 +5954,7 @@ impl Dsv41Runtime {
             pf_prof.record_tail(0, &self.stream)?;
 
             let t_moe = Instant::now();
-            let use_ddio_layer = self.can_use_ddio_post_attn(nt);
+            let use_ddio_layer = self.can_use_ddio_post_attn(nt) && !guard_mixed_bos;
             let need_d2h_sync = !use_ddio_layer || cp_dec.cache_prior_active;
             if need_d2h_sync {
                 self.ev_d2h_done.record(&self.stream_d2h)?;
@@ -6471,8 +6593,13 @@ impl Dsv41Runtime {
         let _ = self.prepare_lora_scales_for_batch(nt)?;
         let _ = self.prepare_proj_scales_for_batch(nt)?;
         let _ = self.prepare_steer_scales_for_batch(nt)?;
+        let _ = self
+            .compact_shortlist_ptx
+            .ensure_ptxgen(&self.ctx, self.runtime_cfg.enable_ptxgen)?;
+        let (guard_has_bos, guard_mixed_bos) =
+            self.prepare_non_bos_guard_positions(positions)?;
         let dg_target = DecodeGraphTarget::BatchSlots;
-        let use_dg = self.can_use_decode_graphs(nt);
+        let use_dg = self.can_use_decode_graphs(nt) && !guard_has_bos;
         let is_graph_capture = use_dg && self.get_decode_graphs(dg_target, nt).is_none();
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
@@ -6811,7 +6938,10 @@ impl Dsv41Runtime {
                 self.phase_telemetry.kv_attn_us = self.phase_telemetry.kv_attn_us.saturating_add(attn_us);
 
                 let t_post = Instant::now();
-                let use_ddio_sub = self.can_use_ddio_post_attn(nt) && sub0 == 0 && sub_m == nt;
+                let use_ddio_sub = self.can_use_ddio_post_attn(nt)
+                    && !guard_mixed_bos
+                    && sub0 == 0
+                    && sub_m == nt;
                 self.run_or_capture_post_attn(
                     dg_target,
                     nt,
@@ -6890,7 +7020,7 @@ impl Dsv41Runtime {
             }
 
             let t_moe = Instant::now();
-            let use_ddio_layer = self.can_use_ddio_post_attn(nt);
+            let use_ddio_layer = self.can_use_ddio_post_attn(nt) && !guard_mixed_bos;
             let need_d2h_sync = !use_ddio_layer || cp_dec.cache_prior_active;
             if need_d2h_sync {
                 self.ev_d2h_done.record(&self.stream_d2h)?;
@@ -7453,10 +7583,14 @@ impl Dsv41Runtime {
                 wts_heap.resize(top_k, 0.0f32);
                 (&mut ids_heap, &mut wts_heap)
             };
-            let bias = self.host_exp_probs_b.get(il).map(Vec::as_slice);
+            let orig_bias = self.host_exp_probs_b.get(il).map(Vec::as_slice);
             // SAFETY: ev_d2h_done.synchronize() completed DMA of nt * n_exp f32 logits into pin_moe_logits (capacity 8 * n_exp f32, nt <= 8).
             let logits_sl = unsafe { pin_slice::<f32>(&self.pin_moe_logits, nt * n_exp) };
             for t in 0..nt {
+                let bias = self
+                    .compact_shortlist_ptx
+                    .non_bos_bias_host_for_row(il, t)
+                    .or(orig_bias);
                 rerank_dsv41_cache_prior_into(
                     &logits_sl[t * n_exp..(t + 1) * n_exp],
                     bias,

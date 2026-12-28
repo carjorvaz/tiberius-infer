@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState};
 use ti_server::qwen4_runner::{compute_batched_per_slot_k, select_optimal_spec_k, BayesianDraftPolicy, MoEDraftCostModel, MultiSlotSpecBandit, QWEN4_DFLASH2_BUCKETS};
-use ti_sched::{compact_row_covers_top_p, compute_target_probs, compute_target_probs_compact, compute_target_probs_compact_with_z, logit_row_margin_with_z, probs_entropy_nats, sample_token, sample_token_compact, sample_token_compact_with_entropy_and_z, sample_token_with_entropy, specinfer_verify_step, specinfer_verify_step_probs, BatchedSpecDraftReq, DraftCandidate, EngineMetrics, GateState, LiveVerifyCostTracker, LogitRow, MockModelRunner, ModelRunner, OnlineConfCalibrator, Priority, RequestSubmission, SamplingParams, Scheduler, SchedulerConfig, SplitConfCalibrator, StepDelta, SuffixDrafter, TargetEntropyGate, BATCHED_SPEC_MAX_PER_REQ_K, COMPACT_LOGITS_DEFAULT_CAP, COMPACT_LOGITS_WITH_Z_MARGIN_SCALE, CONF_CAL_MAX_FACTOR, CONF_CAL_MIN_FACTOR, DEFAULT_MAX_PENDING, DEFAULT_STEP_CHANNEL_CAP, SPLIT_CONF_CAL_MAX_FACTOR, SPLIT_CONF_CAL_MIN_FACTOR, SUFFIX_MAX_DRAFT, SUFFIX_MAX_MATCH_LEN, SUFFIX_RING_CAP, VERIFY_COST_MAX_M};
+use ti_sched::{apply_contrastive_draft_candidate, apply_contrastive_draft_candidate_compact, apply_contrastive_logits, compact_row_covers_top_p, compute_target_probs, compute_target_probs_compact, compute_target_probs_compact_with_z, logit_row_margin_with_z, probs_entropy_nats, sample_token, sample_token_compact, sample_token_compact_with_entropy_and_z, sample_token_contrastive, sample_token_with_entropy, specinfer_verify_step, specinfer_verify_step_probs, BatchedSpecDraftReq, DraftCandidate, EngineMetrics, GateState, LiveVerifyCostTracker, LogitRow, MockModelRunner, ModelRunner, OnlineConfCalibrator, Priority, RequestSubmission, SamplingParams, Scheduler, SchedulerConfig, SplitConfCalibrator, StepDelta, SuffixDrafter, TargetEntropyGate, BATCHED_SPEC_MAX_PER_REQ_K, COMPACT_LOGITS_DEFAULT_CAP, COMPACT_LOGITS_WITH_Z_MARGIN_SCALE, CONF_CAL_MAX_FACTOR, CONF_CAL_MIN_FACTOR, CONTRASTIVE_BETA_MAX, CONTRASTIVE_PROB_FLOOR, DEFAULT_MAX_PENDING, DEFAULT_STEP_CHANNEL_CAP, SPLIT_CONF_CAL_MAX_FACTOR, SPLIT_CONF_CAL_MIN_FACTOR, SUFFIX_MAX_DRAFT, SUFFIX_MAX_MATCH_LEN, SUFFIX_RING_CAP, VERIFY_COST_MAX_M};
 use crate::harness::{check_close_f64, check_invariant, FaultConfig, SimFailure, SimRng};
 use super::SUITE;
 
@@ -2881,6 +2881,222 @@ pub(super) fn run_wave14_bayesian_draft_moe_cost_and_bandit_dst(seed: u64) -> Re
         cap_ok && fast_on_votes == 12 && fast_off_votes == 12,
         "Wave-15A compute_batched_per_slot_k caps c=4 to k=1 and MultiSlotSpecBandit converges within 4 warmup steps from opposite priors",
         || format!("cap_ok={cap_ok} fast_on={fast_on_votes}/12 fast_off={fast_off_votes}/12"),
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
+pub(super) fn run_wave_a12_contrastive_decoding_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "wave_a12_contrastive_decoding_dst";
+    let mut rng = SimRng::new(seed ^ 0xC047_A120);
+    let mut checks = 0u64;
+
+    let def = SamplingParams::default();
+    let const_ok = def.contrastive_beta == 0.0
+        && !def.has_contrastive_beta()
+        && CONTRASTIVE_BETA_MAX == 10.0
+        && CONTRASTIVE_PROB_FLOOR == 1e-6;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        const_ok,
+        "SamplingParams contrastive_beta defaults to 0.0 (no-op) with exact documented bounds",
+        || format!("beta={} max={} floor={}", def.contrastive_beta, CONTRASTIVE_BETA_MAX, CONTRASTIVE_PROB_FLOOR),
+    )?;
+    checks += 1;
+
+    let vocab = 24usize;
+    let target: Vec<f32> = (0..vocab).map(|_| rng.signed_f32(4.0)).collect();
+    let draft: Vec<f32> = (0..vocab).map(|_| rng.signed_f32(3.0)).collect();
+
+    let inactive_betas: [f32; 6] = [0.0, -0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    let mut noop_ok = true;
+    for &b in &inactive_betas {
+        let adj = apply_contrastive_logits(&target, &draft, b);
+        if adj.len() != target.len()
+            || !adj.iter().zip(target.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+        {
+            noop_ok = false;
+        }
+        let sp = SamplingParams {
+            temperature: 0.75,
+            top_p: 0.9,
+            top_k: 8,
+            contrastive_beta: b,
+            ..Default::default()
+        };
+        if sp.has_contrastive_beta() {
+            noop_ok = false;
+        }
+        let mut r1 = seed ^ 0xBEEF;
+        let mut r2 = seed ^ 0xBEEF;
+        let t1 = sample_token(&target, &sp, &mut r1);
+        let t2 = sample_token_contrastive(&target, &draft, &sp, &mut r2);
+        if t1 != t2 || r1 != r2 {
+            noop_ok = false;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        noop_ok,
+        "contrastive_beta <= 0 or non-finite is 100% bit-exact no-op across logits and sampling",
+        || "inactive contrastive_beta mutated logits or sampling".to_string(),
+    )?;
+    checks += 1;
+
+    for (bi, &beta) in [0.25f32, 0.5, 1.0, 2.5].iter().enumerate() {
+        let got = apply_contrastive_logits(&target, &draft, beta);
+        let mut exact_ok = got.len() == vocab;
+        for v in 0..vocab {
+            let want_f64 = (target[v] as f64) - (beta as f64) * (draft[v] as f64);
+            if ((got[v] as f64) - want_f64).abs() > 1e-5 * want_f64.abs().max(1.0) {
+                exact_ok = false;
+            }
+        }
+        let sp_g = SamplingParams {
+            temperature: 0.0,
+            contrastive_beta: beta,
+            ..Default::default()
+        };
+        let mut rg1 = seed ^ 0x1111;
+        let mut rg2 = seed ^ 0x1111;
+        let tok_c = sample_token_contrastive(&target, &draft, &sp_g, &mut rg1);
+        let tok_ref = sample_token(&got, &SamplingParams::default(), &mut rg2);
+
+        let sp_s = SamplingParams {
+            temperature: 0.8,
+            top_p: 0.92,
+            top_k: 8,
+            contrastive_beta: beta,
+            ..Default::default()
+        };
+        let mut rs1 = seed ^ 0x2222 ^ (bi as u64);
+        let mut rs2 = seed ^ 0x2222 ^ (bi as u64);
+        let st_c = sample_token_contrastive(&target, &draft, &sp_s, &mut rs1);
+        let st_ref = sample_token(
+            &got,
+            &SamplingParams {
+                contrastive_beta: 0.0,
+                ..sp_s.clone()
+            },
+            &mut rs2,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + bi as u64,
+            exact_ok && sp_g.has_contrastive_beta() && tok_c == tok_ref && st_c == st_ref && rs1 == rs2,
+            "contrastive_beta > 0 applies exact target - beta * draft deterministically in greedy and stochastic sampling",
+            || format!("beta={beta} exact={exact_ok} g=({tok_c},{tok_ref}) s=({st_c},{st_ref})"),
+        )?;
+        checks += 1;
+    }
+
+    let flip_target = [5.0f32, 4.5, 1.0, 0.0];
+    let flip_draft = [3.0f32, 0.0, 0.5, 0.0];
+    let mut r_flip = 1u64;
+    let tok_base = sample_token_contrastive(&flip_target, &flip_draft, &SamplingParams::default(), &mut r_flip);
+    let tok_flip = sample_token_contrastive(
+        &flip_target,
+        &flip_draft,
+        &SamplingParams {
+            temperature: 0.0,
+            contrastive_beta: 0.5,
+            ..Default::default()
+        },
+        &mut r_flip,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        20,
+        tok_base == 0 && tok_flip == 1,
+        "contrastive decoding suppresses drafter-favored token 0 (5.0 - 0.5*3.0 = 3.5 < 4.5) to select token 1",
+        || format!("base={tok_base} flip={tok_flip}"),
+    )?;
+    checks += 1;
+
+    let cand_multi = DraftCandidate {
+        token_id: 2,
+        q_dist: vec![(2, 0.65), (5, 0.25), (9, 0.10)],
+    };
+    let cand_one = DraftCandidate {
+        token_id: 3,
+        q_dist: vec![(3, 0.80)],
+    };
+    let cand_empty = DraftCandidate {
+        token_id: 4,
+        q_dist: Vec::new(),
+    };
+    let beta_c = 0.75f32;
+    let compact: Vec<(usize, f32)> = (0..12).map(|i| (i, target[i])).collect();
+
+    let adj_m = apply_contrastive_draft_candidate(&target, &cand_multi, beta_c);
+    let adj_mc = apply_contrastive_draft_candidate_compact(&compact, &cand_multi, beta_c);
+    let floor_ln_f64 = (0.10f64.max(CONTRASTIVE_PROB_FLOOR as f64)).ln();
+    let mut cand_ok = true;
+    for &(id, q) in &cand_multi.q_dist {
+        let idx = id as usize;
+        let rel_ln = ((q as f64).max(CONTRASTIVE_PROB_FLOOR as f64).ln() - floor_ln_f64).max(0.0);
+        let want = (target[idx] as f64) - (beta_c as f64) * rel_ln;
+        if ((adj_m[idx] as f64) - want).abs() > 1e-5 * want.abs().max(1.0) {
+            cand_ok = false;
+        }
+    }
+    for (idx, val) in &adj_mc {
+        if (val - adj_m[*idx]).abs() > 1e-6 {
+            cand_ok = false;
+        }
+    }
+    let adj_o = apply_contrastive_draft_candidate(&target, &cand_one, beta_c);
+    let adj_oc = apply_contrastive_draft_candidate_compact(&compact, &cand_one, beta_c);
+    let adj_e = apply_contrastive_draft_candidate(&target, &cand_empty, beta_c);
+    let adj_ec = apply_contrastive_draft_candidate_compact(&compact, &cand_empty, beta_c);
+    cand_ok &= ((adj_o[3] as f64) - ((target[3] as f64) - (beta_c as f64) * 0.80)).abs() <= 1e-5
+        && (adj_oc[3].1 - adj_o[3]).abs() <= 1e-6
+        && ((adj_e[4] as f64) - ((target[4] as f64) - (beta_c as f64))).abs() <= 1e-5
+        && (adj_ec[4].1 - adj_e[4]).abs() <= 1e-6;
+
+    let mut vr0 = seed ^ 0x5555;
+    let mut vr1 = seed ^ 0x5555;
+    let ver_base = specinfer_verify_step(
+        &target,
+        &cand_multi,
+        &SamplingParams {
+            temperature: 0.7,
+            contrastive_beta: 0.0,
+            ..Default::default()
+        },
+        &mut vr0,
+    );
+    let ver_neg = specinfer_verify_step(
+        &target,
+        &cand_multi,
+        &SamplingParams {
+            temperature: 0.7,
+            contrastive_beta: -1.0,
+            ..Default::default()
+        },
+        &mut vr1,
+    );
+    let ver_noop_ok = ver_base == ver_neg && vr0 == vr1;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        21,
+        cand_ok && ver_noop_ok,
+        "apply_contrastive_draft_candidate (full & compact, multi/single/empty q_dist) matches pure-f64 oracle and specinfer_verify_step is exact no-op when beta <= 0",
+        || format!("cand_ok={cand_ok} ver_noop={ver_noop_ok}"),
     )?;
     checks += 1;
 

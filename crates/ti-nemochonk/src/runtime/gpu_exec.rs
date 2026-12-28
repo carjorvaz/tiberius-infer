@@ -21,7 +21,10 @@ use crate::ptx::{
     NC_LOGITS_TOPK_MAX, NC_MOE_GROUP4_MAX, NC_MOE_GROUP8_MAX, NC_MOE_TOPK_MAX,
     NC_Q8_0_BLOCK_BYTES,
 };
-use crate::repack_r4::{NemochonkCpuArena, OptaneDaxDirectStore};
+use crate::repack_r4::{
+    moe_mid_sparse_alias_layout, NemochonkCpuArena, OptaneDaxDirectStore,
+    MOE_MID_SPARSE_MASK_ALIGN_BYTES,
+};
 use crate::vcache::NemoChonkVcache;
 
 use super::cuda_graphs::{GraphSegmentKey, NemoChonkDecodeGraphs, GRAPH_MULTI_SLOT_TAG};
@@ -666,7 +669,10 @@ struct GpuScratchLayout {
     s_cnt: usize,
     dl: usize,
     max_ff: usize,
-    max_exp_ff: usize,
+    moe_mid_bytes: usize,
+    ffn_mid_mask_bytes: usize,
+    ffn_union_mask_bytes: usize,
+    ffn_sum_y_sub_bytes: usize,
     max_q8_cols: usize,
     max_q_dim: usize,
     max_k_dim: usize,
@@ -732,6 +738,24 @@ impl GpuScratchLayout {
         let n_mqa = cfg.n_mqa_dsa_layers().max(1);
         let w_f16_max_elems = max_trunk_gemm_weight_elems(cfg).max(256);
         let x_f16_max_elems = max_batch.saturating_mul(max_q8_cols).max(256);
+        let q8_mid_bytes = max_moe_slots
+            .saturating_mul(max_exp_ff.max(32).div_ceil(32))
+            .saturating_mul(NC_BLOCK_Q8_1_BYTES);
+        let sparse_decode_slots = DECODE_BATCH_MAX.saturating_mul(top_k_cap);
+        let sparse_f32_bytes = sparse_decode_slots
+            .saturating_mul(max_exp_ff.max(32))
+            .saturating_mul(4);
+        let sparse_f32_aligned = sparse_f32_bytes
+            .saturating_add(MOE_MID_SPARSE_MASK_ALIGN_BYTES - 1)
+            & !(MOE_MID_SPARSE_MASK_ALIGN_BYTES - 1);
+        let sparse_mask_bytes = sparse_decode_slots
+            .saturating_mul(max_exp_ff.max(32).div_ceil(32))
+            .saturating_mul(4);
+        let moe_mid_bytes = q8_mid_bytes.max(sparse_f32_aligned.saturating_add(sparse_mask_bytes));
+        let max_ff_nb32 = max_ff.max(32).div_ceil(32);
+        let ffn_mid_mask_bytes = DECODE_BATCH_MAX.saturating_mul(max_ff_nb32).saturating_mul(4);
+        let ffn_union_mask_bytes = max_ff_nb32.saturating_mul(4);
+        let ffn_sum_y_sub_bytes = DECODE_BATCH_MAX.saturating_mul(max_ff_nb32).saturating_mul(4);
 
         Self {
             max_batch,
@@ -747,7 +771,10 @@ impl GpuScratchLayout {
             s_cnt,
             dl,
             max_ff,
-            max_exp_ff,
+            moe_mid_bytes,
+            ffn_mid_mask_bytes,
+            ffn_union_mask_bytes,
+            ffn_sum_y_sub_bytes,
             max_q8_cols,
             max_q_dim,
             max_k_dim,
@@ -802,6 +829,9 @@ impl GpuScratchLayout {
                 * 4,
         );
         add(self.max_batch * self.max_ff * 4);
+        add(self.ffn_mid_mask_bytes);
+        add(self.ffn_union_mask_bytes);
+        add(self.ffn_sum_y_sub_bytes);
         add(self.max_batch * self.d * 4);
         add(self.max_batch * self.d * 4);
         add(self.max_batch * cfg.n_expert.max(1) * 4);
@@ -821,10 +851,7 @@ impl GpuScratchLayout {
             .max_moe_slots
             .saturating_mul(core::mem::size_of::<NcMoeGroup8Desc>()));
         add(self.max_batch * 4);
-        add(self
-            .max_moe_slots
-            .saturating_mul(self.max_exp_ff.max(32).div_ceil(32))
-            .saturating_mul(NC_BLOCK_Q8_1_BYTES));
+        add(self.moe_mid_bytes);
         add(self.max_moe_slots.saturating_mul(self.dl).saturating_mul(4));
         add(self.max_batch * self.dl * 4);
         add(self.max_batch * self.dl * 4);
@@ -905,6 +932,9 @@ pub struct GpuScratch {
     pub d_part_l: CudaBuffer,
     pub d_part_o: CudaBuffer,
     pub d_ffn_mid: CudaBuffer,
+    pub d_ffn_mid_mask: CudaBuffer,
+    pub d_ffn_union_mask: CudaBuffer,
+    pub d_ffn_sum_y_sub: CudaBuffer,
     pub d_ffn_out: CudaBuffer,
     pub d_routed_out: CudaBuffer,
     pub d_router_logits: CudaBuffer,
@@ -1079,6 +1109,9 @@ impl GpuScratch {
             vram_cap,
         )?;
         let d_ffn_mid = alloc_tracked(ctx, max_batch * lay.max_ff * 4, vram_used, vram_cap)?;
+        let d_ffn_mid_mask = alloc_tracked(ctx, lay.ffn_mid_mask_bytes, vram_used, vram_cap)?;
+        let d_ffn_union_mask = alloc_tracked(ctx, lay.ffn_union_mask_bytes, vram_used, vram_cap)?;
+        let d_ffn_sum_y_sub = alloc_tracked(ctx, lay.ffn_sum_y_sub_bytes, vram_used, vram_cap)?;
         let d_ffn_out = alloc_tracked(ctx, max_batch * d * 4, vram_used, vram_cap)?;
         let d_routed_out = alloc_tracked(ctx, max_batch * d * 4, vram_used, vram_cap)?;
         let d_router_logits =
@@ -1111,14 +1144,7 @@ impl GpuScratch {
             vram_cap,
         )?;
         let d_moe_hit_masks = alloc_tracked(ctx, max_batch * 4, vram_used, vram_cap)?;
-        let d_moe_mid_q8_1 = alloc_tracked(
-            ctx,
-            max_moe_slots
-                .saturating_mul(lay.max_exp_ff.max(32).div_ceil(32))
-                .saturating_mul(NC_BLOCK_Q8_1_BYTES),
-            vram_used,
-            vram_cap,
-        )?;
+        let d_moe_mid_q8_1 = alloc_tracked(ctx, lay.moe_mid_bytes, vram_used, vram_cap)?;
         let d_moe_tmp_down = alloc_tracked(
             ctx,
             max_moe_slots.saturating_mul(dl).saturating_mul(4),
@@ -1254,6 +1280,9 @@ impl GpuScratch {
             d_part_l,
             d_part_o,
             d_ffn_mid,
+            d_ffn_mid_mask,
+            d_ffn_union_mask,
+            d_ffn_sum_y_sub,
             d_ffn_out,
             d_routed_out,
             d_router_logits,
@@ -3092,93 +3121,219 @@ fn launch_gpu_moe_hits(
     let dl = cfg.moe_latent_size;
     let fe = moe.expert_ff;
     let soa16 = weights.vram_experts.is_soa16(moe.moe_idx);
+    let down_col = weights.vram_experts.is_down_col_major(moe.moe_idx);
     match plan {
         GpuHitPlan::M1(desc) => {
             let n_hits = desc.n_hits as usize;
             sc.h_moe_desc[0] = desc;
             sc.d_moe_desc.upload_at_async(0, &sc.h_moe_desc[..1], stream)?;
             if n_hits > 0 {
-                ptx.moe_topk_mxfp4_up_relu2_q8(
-                    sc.d_moe_desc.as_device_ptr(),
-                    sc.d_z_q8_1.as_device_ptr(),
-                    sc.d_moe_mid_q8_1.as_device_ptr(),
-                    n_hits,
-                    fe,
-                    dl,
-                    cfg.relu2_tanh_clamp,
-                    soa16,
-                    stream,
-                )?;
-                ptx.moe_topk_mxfp4_down_p4(
-                    sc.d_moe_desc.as_device_ptr(),
-                    sc.d_moe_mid_q8_1.as_device_ptr(),
-                    sc.d_moe_tmp_down.as_device_ptr(),
-                    n_hits,
-                    dl,
-                    fe,
-                    soa16,
-                    stream,
-                )?;
+                if down_col {
+                    let (mask_off, _) =
+                        moe_mid_sparse_alias_layout(n_hits, fe, sc.d_moe_mid_q8_1.bytes())
+                            .ok_or_else(|| {
+                                format!(
+                                    "d_moe_mid_q8_1 ({} B) too small for M1 sparse alias (n_hits={n_hits}, fe={fe})",
+                                    sc.d_moe_mid_q8_1.bytes()
+                                )
+                            })?;
+                    let mid_f32 = sc.d_moe_mid_q8_1.as_device_ptr();
+                    let mid_mask = mid_f32 + mask_off as u64;
+                    ptx.moe_topk_mxfp4_up_relu2_sparse(
+                        sc.d_moe_desc.as_device_ptr(),
+                        sc.d_z_q8_1.as_device_ptr(),
+                        mid_f32,
+                        mid_mask,
+                        n_hits,
+                        fe,
+                        dl,
+                        cfg.relu2_tanh_clamp,
+                        soa16,
+                        stream,
+                    )?;
+                    ptx.moe_topk_mxfp4_col_sparse_down(
+                        sc.d_moe_desc.as_device_ptr(),
+                        mid_f32,
+                        mid_mask,
+                        sc.d_moe_tmp_down.as_device_ptr(),
+                        n_hits,
+                        dl,
+                        fe,
+                        stream,
+                    )?;
+                } else {
+                    ptx.moe_topk_mxfp4_up_relu2_q8(
+                        sc.d_moe_desc.as_device_ptr(),
+                        sc.d_z_q8_1.as_device_ptr(),
+                        sc.d_moe_mid_q8_1.as_device_ptr(),
+                        n_hits,
+                        fe,
+                        dl,
+                        cfg.relu2_tanh_clamp,
+                        soa16,
+                        stream,
+                    )?;
+                    ptx.moe_topk_mxfp4_down_p4(
+                        sc.d_moe_desc.as_device_ptr(),
+                        sc.d_moe_mid_q8_1.as_device_ptr(),
+                        sc.d_moe_tmp_down.as_device_ptr(),
+                        n_hits,
+                        dl,
+                        fe,
+                        soa16,
+                        stream,
+                    )?;
+                }
             }
         }
-        GpuHitPlan::Grouped4 { n_descs, .. } => {
+        GpuHitPlan::Grouped4 { n_descs, total_hits } => {
             sc.d_moe_hit_masks
                 .upload_at_async(0, &sc.h_moe_hit_masks[..m], stream)?;
             if n_descs > 0 {
                 sc.d_moe_group8_descs
                     .upload_at_async(0, &sc.h_group4_descs[..n_descs], stream)?;
-                ptx.moe_grouped4_mxfp4_up_relu2_q8(
-                    sc.d_moe_group8_descs.as_device_ptr(),
-                    sc.d_z_q8_1.as_device_ptr(),
-                    sc.d_moe_mid_q8_1.as_device_ptr(),
-                    n_descs,
-                    fe,
-                    dl,
-                    cfg.relu2_tanh_clamp,
-                    soa16,
-                    stream,
-                )?;
-                ptx.moe_grouped4_mxfp4_down_det(
-                    sc.d_moe_group8_descs.as_device_ptr(),
-                    sc.d_moe_mid_q8_1.as_device_ptr(),
-                    sc.d_moe_tmp_down.as_device_ptr(),
-                    n_descs,
-                    cfg.n_expert_used,
-                    dl,
-                    fe,
-                    soa16,
-                    stream,
-                )?;
+                if down_col {
+                    let (mask_off, _) =
+                        moe_mid_sparse_alias_layout(total_hits, fe, sc.d_moe_mid_q8_1.bytes())
+                            .ok_or_else(|| {
+                                format!(
+                                    "d_moe_mid_q8_1 ({} B) too small for Grouped4 sparse alias (total_hits={total_hits}, fe={fe})",
+                                    sc.d_moe_mid_q8_1.bytes()
+                                )
+                            })?;
+                    let mid_f32 = sc.d_moe_mid_q8_1.as_device_ptr();
+                    let mid_mask = mid_f32 + mask_off as u64;
+                    ptx.moe_grouped4_mxfp4_up_relu2_sparse(
+                        sc.d_moe_group8_descs.as_device_ptr(),
+                        sc.d_z_q8_1.as_device_ptr(),
+                        mid_f32,
+                        mid_mask,
+                        n_descs,
+                        fe,
+                        dl,
+                        cfg.relu2_tanh_clamp,
+                        soa16,
+                        stream,
+                    )?;
+                    ptx.moe_grouped4_mxfp4_col_sparse_down(
+                        sc.d_moe_group8_descs.as_device_ptr(),
+                        mid_f32,
+                        mid_mask,
+                        sc.d_moe_tmp_down.as_device_ptr(),
+                        n_descs,
+                        cfg.n_expert_used,
+                        dl,
+                        fe,
+                        stream,
+                    )?;
+                } else {
+                    ptx.moe_grouped4_mxfp4_up_relu2_q8(
+                        sc.d_moe_group8_descs.as_device_ptr(),
+                        sc.d_z_q8_1.as_device_ptr(),
+                        sc.d_moe_mid_q8_1.as_device_ptr(),
+                        n_descs,
+                        fe,
+                        dl,
+                        cfg.relu2_tanh_clamp,
+                        soa16,
+                        stream,
+                    )?;
+                    ptx.moe_grouped4_mxfp4_down_det(
+                        sc.d_moe_group8_descs.as_device_ptr(),
+                        sc.d_moe_mid_q8_1.as_device_ptr(),
+                        sc.d_moe_tmp_down.as_device_ptr(),
+                        n_descs,
+                        cfg.n_expert_used,
+                        dl,
+                        fe,
+                        soa16,
+                        stream,
+                    )?;
+                }
             }
         }
-        GpuHitPlan::Grouped8 { n_descs, .. } => {
+        GpuHitPlan::Grouped8 { n_descs, total_hits } => {
             sc.d_moe_hit_masks
                 .upload_at_async(0, &sc.h_moe_hit_masks[..m], stream)?;
             if n_descs > 0 {
                 sc.d_moe_group8_descs
                     .upload_at_async(0, &sc.h_group8_descs[..n_descs], stream)?;
-                ptx.moe_grouped8_mxfp4_up_relu2_q8(
-                    sc.d_moe_group8_descs.as_device_ptr(),
-                    sc.d_z_q8_1.as_device_ptr(),
-                    sc.d_moe_mid_q8_1.as_device_ptr(),
-                    n_descs,
-                    fe,
-                    dl,
-                    cfg.relu2_tanh_clamp,
-                    soa16,
-                    stream,
-                )?;
-                ptx.moe_grouped8_mxfp4_down_det(
-                    sc.d_moe_group8_descs.as_device_ptr(),
-                    sc.d_moe_mid_q8_1.as_device_ptr(),
-                    sc.d_moe_tmp_down.as_device_ptr(),
-                    n_descs,
-                    cfg.n_expert_used,
-                    dl,
-                    fe,
-                    soa16,
-                    stream,
-                )?;
+                if down_col {
+                    if let Some((mask_off, _)) =
+                        moe_mid_sparse_alias_layout(total_hits, fe, sc.d_moe_mid_q8_1.bytes())
+                    {
+                        let mid_f32 = sc.d_moe_mid_q8_1.as_device_ptr();
+                        let mid_mask = mid_f32 + mask_off as u64;
+                        ptx.moe_grouped8_mxfp4_up_relu2_sparse(
+                            sc.d_moe_group8_descs.as_device_ptr(),
+                            sc.d_z_q8_1.as_device_ptr(),
+                            mid_f32,
+                            mid_mask,
+                            n_descs,
+                            fe,
+                            dl,
+                            cfg.relu2_tanh_clamp,
+                            soa16,
+                            stream,
+                        )?;
+                        ptx.moe_grouped8_mxfp4_col_sparse_down(
+                            sc.d_moe_group8_descs.as_device_ptr(),
+                            mid_f32,
+                            mid_mask,
+                            sc.d_moe_tmp_down.as_device_ptr(),
+                            n_descs,
+                            cfg.n_expert_used,
+                            dl,
+                            fe,
+                            stream,
+                        )?;
+                    } else {
+                        ptx.moe_grouped8_mxfp4_up_relu2_q8(
+                            sc.d_moe_group8_descs.as_device_ptr(),
+                            sc.d_z_q8_1.as_device_ptr(),
+                            sc.d_moe_mid_q8_1.as_device_ptr(),
+                            n_descs,
+                            fe,
+                            dl,
+                            cfg.relu2_tanh_clamp,
+                            soa16,
+                            stream,
+                        )?;
+                        ptx.moe_grouped8_mxfp4_col_down_q8_det(
+                            sc.d_moe_group8_descs.as_device_ptr(),
+                            sc.d_moe_mid_q8_1.as_device_ptr(),
+                            sc.d_moe_tmp_down.as_device_ptr(),
+                            n_descs,
+                            cfg.n_expert_used,
+                            dl,
+                            fe,
+                            stream,
+                        )?;
+                    }
+                } else {
+                    ptx.moe_grouped8_mxfp4_up_relu2_q8(
+                        sc.d_moe_group8_descs.as_device_ptr(),
+                        sc.d_z_q8_1.as_device_ptr(),
+                        sc.d_moe_mid_q8_1.as_device_ptr(),
+                        n_descs,
+                        fe,
+                        dl,
+                        cfg.relu2_tanh_clamp,
+                        soa16,
+                        stream,
+                    )?;
+                    ptx.moe_grouped8_mxfp4_down_det(
+                        sc.d_moe_group8_descs.as_device_ptr(),
+                        sc.d_moe_mid_q8_1.as_device_ptr(),
+                        sc.d_moe_tmp_down.as_device_ptr(),
+                        n_descs,
+                        cfg.n_expert_used,
+                        dl,
+                        fe,
+                        soa16,
+                        stream,
+                    )?;
+                }
             }
         }
     }
@@ -3210,11 +3365,14 @@ pub(super) fn launch_gpu_shared_expert(
         cfg.relu2_tanh_clamp,
         stream,
     )?;
-    moe.ffn_down_shexp.gemm_or_gemv(
+    moe.ffn_down_shexp.gemm_or_sparse_gemv(
         ptx,
         gemm,
         sc.d_ffn_mid.as_device_ptr(),
         x_q8,
+        sc.d_ffn_mid_mask.as_device_ptr(),
+        sc.d_ffn_union_mask.as_device_ptr(),
+        sc.d_ffn_sum_y_sub.as_device_ptr(),
         sc.d_ffn_out.as_device_ptr(),
         m,
         stream,
@@ -3285,11 +3443,14 @@ pub(super) fn launch_layer_ffn_prefix_gpu(
                 cfg.relu2_tanh_clamp,
                 stream,
             )?;
-            ffn_down.gemm_or_gemv(
+            ffn_down.gemm_or_sparse_gemv(
                 ptx,
                 gemm,
                 sc.d_ffn_mid.as_device_ptr(),
                 x_q8,
+                sc.d_ffn_mid_mask.as_device_ptr(),
+                sc.d_ffn_union_mask.as_device_ptr(),
+                sc.d_ffn_sum_y_sub.as_device_ptr(),
                 sc.d_ffn_out.as_device_ptr(),
                 m,
                 stream,
@@ -4082,6 +4243,7 @@ fn launch_whole_step_moe_plan_and_hits_gpu(
     let fe = moe.expert_ff;
     let top_k = cfg.n_expert_used;
     let soa16 = weights.vram_experts.is_soa16(moe.moe_idx);
+    let down_col = weights.vram_experts.is_down_col_major(moe.moe_idx);
     let tbl_ptr = weights
         .vram_experts
         .vram_table_layer_ptr(moe.moe_idx)
@@ -4116,27 +4278,63 @@ fn launch_whole_step_moe_plan_and_hits_gpu(
             dl,
         };
         ptx.moe_plan_and_publish(&args, stream)?;
-        ptx.moe_topk_mxfp4_up_relu2_q8(
-            sc.d_moe_desc.as_device_ptr(),
-            sc.d_z_q8_1.as_device_ptr(),
-            sc.d_moe_mid_q8_1.as_device_ptr(),
-            top_k,
-            fe,
-            dl,
-            cfg.relu2_tanh_clamp,
-            soa16,
-            stream,
-        )?;
-        ptx.moe_topk_mxfp4_down_p4(
-            sc.d_moe_desc.as_device_ptr(),
-            sc.d_moe_mid_q8_1.as_device_ptr(),
-            sc.d_moe_tmp_down.as_device_ptr(),
-            top_k,
-            dl,
-            fe,
-            soa16,
-            stream,
-        )
+        if down_col {
+            let (mask_off, _) =
+                moe_mid_sparse_alias_layout(top_k, fe, sc.d_moe_mid_q8_1.bytes()).ok_or_else(
+                    || {
+                        format!(
+                            "d_moe_mid_q8_1 ({} B) too small for whole-step M1 sparse alias (top_k={top_k}, fe={fe})",
+                            sc.d_moe_mid_q8_1.bytes()
+                        )
+                    },
+                )?;
+            let mid_f32 = sc.d_moe_mid_q8_1.as_device_ptr();
+            let mid_mask = mid_f32 + mask_off as u64;
+            ptx.moe_topk_mxfp4_up_relu2_sparse(
+                sc.d_moe_desc.as_device_ptr(),
+                sc.d_z_q8_1.as_device_ptr(),
+                mid_f32,
+                mid_mask,
+                top_k,
+                fe,
+                dl,
+                cfg.relu2_tanh_clamp,
+                soa16,
+                stream,
+            )?;
+            ptx.moe_topk_mxfp4_col_sparse_down(
+                sc.d_moe_desc.as_device_ptr(),
+                mid_f32,
+                mid_mask,
+                sc.d_moe_tmp_down.as_device_ptr(),
+                top_k,
+                dl,
+                fe,
+                stream,
+            )
+        } else {
+            ptx.moe_topk_mxfp4_up_relu2_q8(
+                sc.d_moe_desc.as_device_ptr(),
+                sc.d_z_q8_1.as_device_ptr(),
+                sc.d_moe_mid_q8_1.as_device_ptr(),
+                top_k,
+                fe,
+                dl,
+                cfg.relu2_tanh_clamp,
+                soa16,
+                stream,
+            )?;
+            ptx.moe_topk_mxfp4_down_p4(
+                sc.d_moe_desc.as_device_ptr(),
+                sc.d_moe_mid_q8_1.as_device_ptr(),
+                sc.d_moe_tmp_down.as_device_ptr(),
+                top_k,
+                dl,
+                fe,
+                soa16,
+                stream,
+            )
+        }
     } else if m <= NC_MOE_GROUP4_MAX {
         let max_descs = m.saturating_mul(top_k);
         let args = MoePlanPublishGrouped4Args {
@@ -4163,30 +4361,69 @@ fn launch_whole_step_moe_plan_and_hits_gpu(
             dl,
         };
         ptx.moe_plan_and_publish_grouped4(&args, stream)?;
-        ptx.moe_grouped4_mxfp4_up_relu2_q8_devcount(
-            sc.d_moe_group8_descs.as_device_ptr(),
-            sc.d_z_q8_1.as_device_ptr(),
-            sc.d_moe_mid_q8_1.as_device_ptr(),
-            ws.d_n_descs.as_device_ptr(),
-            max_descs,
-            fe,
-            dl,
-            cfg.relu2_tanh_clamp,
-            soa16,
-            stream,
-        )?;
-        ptx.moe_grouped4_mxfp4_down_det_devcount(
-            sc.d_moe_group8_descs.as_device_ptr(),
-            sc.d_moe_mid_q8_1.as_device_ptr(),
-            sc.d_moe_tmp_down.as_device_ptr(),
-            ws.d_n_descs.as_device_ptr(),
-            max_descs,
-            top_k,
-            dl,
-            fe,
-            soa16,
-            stream,
-        )
+        if down_col {
+            let (mask_off, _) =
+                moe_mid_sparse_alias_layout(max_descs, fe, sc.d_moe_mid_q8_1.bytes()).ok_or_else(
+                    || {
+                        format!(
+                            "d_moe_mid_q8_1 ({} B) too small for whole-step Grouped4 sparse alias (max_descs={max_descs}, fe={fe})",
+                            sc.d_moe_mid_q8_1.bytes()
+                        )
+                    },
+                )?;
+            let mid_f32 = sc.d_moe_mid_q8_1.as_device_ptr();
+            let mid_mask = mid_f32 + mask_off as u64;
+            ptx.moe_grouped4_mxfp4_up_relu2_sparse_devcount(
+                sc.d_moe_group8_descs.as_device_ptr(),
+                sc.d_z_q8_1.as_device_ptr(),
+                mid_f32,
+                mid_mask,
+                ws.d_n_descs.as_device_ptr(),
+                max_descs,
+                fe,
+                dl,
+                cfg.relu2_tanh_clamp,
+                soa16,
+                stream,
+            )?;
+            ptx.moe_grouped4_mxfp4_col_sparse_down_devcount(
+                sc.d_moe_group8_descs.as_device_ptr(),
+                mid_f32,
+                mid_mask,
+                sc.d_moe_tmp_down.as_device_ptr(),
+                ws.d_n_descs.as_device_ptr(),
+                max_descs,
+                top_k,
+                dl,
+                fe,
+                stream,
+            )
+        } else {
+            ptx.moe_grouped4_mxfp4_up_relu2_q8_devcount(
+                sc.d_moe_group8_descs.as_device_ptr(),
+                sc.d_z_q8_1.as_device_ptr(),
+                sc.d_moe_mid_q8_1.as_device_ptr(),
+                ws.d_n_descs.as_device_ptr(),
+                max_descs,
+                fe,
+                dl,
+                cfg.relu2_tanh_clamp,
+                soa16,
+                stream,
+            )?;
+            ptx.moe_grouped4_mxfp4_down_det_devcount(
+                sc.d_moe_group8_descs.as_device_ptr(),
+                sc.d_moe_mid_q8_1.as_device_ptr(),
+                sc.d_moe_tmp_down.as_device_ptr(),
+                ws.d_n_descs.as_device_ptr(),
+                max_descs,
+                top_k,
+                dl,
+                fe,
+                soa16,
+                stream,
+            )
+        }
     } else {
         let max_descs = m.saturating_mul(top_k);
         let args = MoePlanPublishGrouped8Args {
@@ -4213,30 +4450,69 @@ fn launch_whole_step_moe_plan_and_hits_gpu(
             dl,
         };
         ptx.moe_plan_and_publish_grouped8(&args, stream)?;
-        ptx.moe_grouped8_mxfp4_up_relu2_q8_devcount(
-            sc.d_moe_group8_descs.as_device_ptr(),
-            sc.d_z_q8_1.as_device_ptr(),
-            sc.d_moe_mid_q8_1.as_device_ptr(),
-            ws.d_n_descs.as_device_ptr(),
-            max_descs,
-            fe,
-            dl,
-            cfg.relu2_tanh_clamp,
-            soa16,
-            stream,
-        )?;
-        ptx.moe_grouped8_mxfp4_down_det_devcount(
-            sc.d_moe_group8_descs.as_device_ptr(),
-            sc.d_moe_mid_q8_1.as_device_ptr(),
-            sc.d_moe_tmp_down.as_device_ptr(),
-            ws.d_n_descs.as_device_ptr(),
-            max_descs,
-            top_k,
-            dl,
-            fe,
-            soa16,
-            stream,
-        )
+        if down_col {
+            let (mask_off, _) =
+                moe_mid_sparse_alias_layout(max_descs, fe, sc.d_moe_mid_q8_1.bytes()).ok_or_else(
+                    || {
+                        format!(
+                            "d_moe_mid_q8_1 ({} B) too small for whole-step Grouped8 sparse alias (max_descs={max_descs}, fe={fe})",
+                            sc.d_moe_mid_q8_1.bytes()
+                        )
+                    },
+                )?;
+            let mid_f32 = sc.d_moe_mid_q8_1.as_device_ptr();
+            let mid_mask = mid_f32 + mask_off as u64;
+            ptx.moe_grouped8_mxfp4_up_relu2_sparse_devcount(
+                sc.d_moe_group8_descs.as_device_ptr(),
+                sc.d_z_q8_1.as_device_ptr(),
+                mid_f32,
+                mid_mask,
+                ws.d_n_descs.as_device_ptr(),
+                max_descs,
+                fe,
+                dl,
+                cfg.relu2_tanh_clamp,
+                soa16,
+                stream,
+            )?;
+            ptx.moe_grouped8_mxfp4_col_sparse_down_devcount(
+                sc.d_moe_group8_descs.as_device_ptr(),
+                mid_f32,
+                mid_mask,
+                sc.d_moe_tmp_down.as_device_ptr(),
+                ws.d_n_descs.as_device_ptr(),
+                max_descs,
+                top_k,
+                dl,
+                fe,
+                stream,
+            )
+        } else {
+            ptx.moe_grouped8_mxfp4_up_relu2_q8_devcount(
+                sc.d_moe_group8_descs.as_device_ptr(),
+                sc.d_z_q8_1.as_device_ptr(),
+                sc.d_moe_mid_q8_1.as_device_ptr(),
+                ws.d_n_descs.as_device_ptr(),
+                max_descs,
+                fe,
+                dl,
+                cfg.relu2_tanh_clamp,
+                soa16,
+                stream,
+            )?;
+            ptx.moe_grouped8_mxfp4_down_det_devcount(
+                sc.d_moe_group8_descs.as_device_ptr(),
+                sc.d_moe_mid_q8_1.as_device_ptr(),
+                sc.d_moe_tmp_down.as_device_ptr(),
+                ws.d_n_descs.as_device_ptr(),
+                max_descs,
+                top_k,
+                dl,
+                fe,
+                soa16,
+                stream,
+            )
+        }
     }
 }
 

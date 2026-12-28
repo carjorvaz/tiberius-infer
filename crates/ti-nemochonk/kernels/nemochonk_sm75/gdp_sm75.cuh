@@ -253,7 +253,8 @@ __global__ void __launch_bounds__(128, 2) k_nc_gdp_step_generic(
     int r_steps,
     float decay_min,
     float l2_eps,
-    float rms_eps
+    float rms_eps,
+    float inv_dv
 ) {
     __shared__ float s_q[128];
     __shared__ float s_k[4][128];
@@ -277,7 +278,6 @@ __global__ void __launch_bounds__(128, 2) k_nc_gdp_step_generic(
     const int inner = H * dv;
     const int conv_ch = q_dim + k_dim + r_steps * inner;
     const float inv_sqrt_dk = rsqrtf((float)dk);
-    const float inv_dv = 1.0f / (float)dv;
 
     float* S_h = s_state + ((size_t)slot * (size_t)H + (size_t)h) * (size_t)(dv * dk);
     const float a_h = __ldg(ssm_a + h);
@@ -703,7 +703,8 @@ __global__ void __launch_bounds__(128, 2) k_nc_gdp_step_generic_ragged(
     int r_steps,
     float decay_min,
     float l2_eps,
-    float rms_eps
+    float rms_eps,
+    float inv_dv
 ) {
     __shared__ float s_q[128];
     __shared__ float s_k[4][128];
@@ -731,7 +732,6 @@ __global__ void __launch_bounds__(128, 2) k_nc_gdp_step_generic_ragged(
     const int inner = H * dv;
     const int conv_ch = q_dim + k_dim + r_steps * inner;
     const float inv_sqrt_dk = rsqrtf((float)dk);
-    const float inv_dv = 1.0f / (float)dv;
 
     float* S_h = reinterpret_cast<float*>(s_state_ptrs[seq_i]) + (size_t)h * (size_t)(dv * dk);
     const float a_h = __ldg(ssm_a + h);

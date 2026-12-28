@@ -18,8 +18,9 @@ use crate::config::{
     NEMOCHONK_ZONE_A_CAP_MIB,
 };
 use crate::quants::{
-    matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1, matmul_mxfp4_r4_q8_1_scalar,
-    quantize_row_q8_1, BlockMxfp4R4, BlockQ8_1, BLOCK_MXFP4_BYTES, QK_MXFP4, R4_GROUP_ROWS,
+    bf16_to_f32, f16_to_f32, matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1,
+    matmul_mxfp4_r4_q8_1_scalar, quantize_row_q8_1, BlockMxfp4R4, BlockQ8_1, BLOCK_MXFP4_BYTES,
+    BLOCK_Q4_K_BYTES, BLOCK_Q8_0_BYTES, QK8_0, QK_K, QK_MXFP4, R4_GROUP_ROWS,
 };
 
 pub const NEMOCHONK_ZONE_A_MAX_BYTES: usize = NEMOCHONK_ZONE_A_CAP_MIB * 1024 * 1024;
@@ -827,6 +828,10 @@ impl<'a> ColMajorMxfp4View<'a> {
         self.data.len()
     }
 
+    pub fn dequantize_to_f32(&self, dst_row_major: &mut [f32]) -> Result<(), String> {
+        dequantize_col_major_mxfp4_to_f32(self.data, self.out_dim, self.inter_dim, dst_row_major)
+    }
+
     pub fn sparse_matvec_into(&self, h: &[f32], out: &mut [f32]) -> Result<SparseWDownStats, String> {
         self.sparse_matvec_rows_into(h, 0, self.out_dim, out)
     }
@@ -1207,6 +1212,10 @@ impl ColMajorMxfp4WDown {
     #[inline]
     pub fn total_bytes(&self) -> usize {
         self.data.len()
+    }
+
+    pub fn dequantize_to_f32(&self, dst_row_major: &mut [f32]) -> Result<(), String> {
+        self.as_view().dequantize_to_f32(dst_row_major)
     }
 
     pub fn sparse_matvec_into(&self, h: &[f32], out: &mut [f32]) -> Result<SparseWDownStats, String> {
@@ -4193,5 +4202,1671 @@ impl OptaneDaxDirectStore {
     pub fn read_expert_raw_slices(&self, layer: usize, expert_id: usize) -> Option<(&[u8], &[u8])> {
         let view = self.get_expert(layer, expert_id)?;
         Some((view.raw_w_up, view.raw_w_down))
+    }
+}
+
+pub const MOE_MID_SPARSE_MASK_ALIGN_BYTES: usize = 256;
+
+#[inline]
+pub fn moe_mid_sparse_alias_layout(
+    n_slots: usize,
+    fe: usize,
+    buf_bytes: usize,
+) -> Option<(usize, usize)> {
+    if n_slots == 0 || fe == 0 || fe % QK_MXFP4 != 0 {
+        return None;
+    }
+    let nb_cols = fe / QK_MXFP4;
+    let f32_bytes = n_slots.checked_mul(fe)?.checked_mul(4)?;
+    let mask_off = f32_bytes
+        .checked_add(MOE_MID_SPARSE_MASK_ALIGN_BYTES - 1)?
+        & !(MOE_MID_SPARSE_MASK_ALIGN_BYTES - 1);
+    let mask_bytes = n_slots.checked_mul(nb_cols)?.checked_mul(4)?;
+    let total = mask_off.checked_add(mask_bytes)?;
+    if total <= buf_bytes {
+        Some((mask_off, total))
+    } else {
+        None
+    }
+}
+
+pub fn build_relu2_sparse_masks_f32(
+    x_rows: &[f32],
+    m: usize,
+    k: usize,
+    masks_out: &mut [u32],
+    union_mask_out: &mut [u32],
+    mut sum_sub_out: Option<&mut [f32]>,
+) -> Result<(), String> {
+    if k == 0 || k % QK8_0 != 0 {
+        return Err(format!(
+            "build_relu2_sparse_masks_f32 requires k > 0 and k % {QK8_0} == 0, got k={k}"
+        ));
+    }
+    let nb = k / QK8_0;
+    let need_x = m
+        .checked_mul(k)
+        .ok_or_else(|| "build_relu2_sparse_masks_f32 x overflow".to_string())?;
+    let need_m = m
+        .checked_mul(nb)
+        .ok_or_else(|| "build_relu2_sparse_masks_f32 mask overflow".to_string())?;
+    if x_rows.len() < need_x || masks_out.len() < need_m || union_mask_out.len() < nb {
+        return Err(format!(
+            "build_relu2_sparse_masks_f32 buffer too small: x={} (need {need_x}), masks={} (need {need_m}), union={} (need {nb})",
+            x_rows.len(),
+            masks_out.len(),
+            union_mask_out.len()
+        ));
+    }
+    if let Some(ref s) = sum_sub_out {
+        if s.len() < need_m {
+            return Err(format!(
+                "build_relu2_sparse_masks_f32 sum_sub len {} < need {need_m}",
+                s.len()
+            ));
+        }
+    }
+    for bg in 0..nb {
+        let mut um = 0u32;
+        for t in 0..m {
+            let row = &x_rows[t * k + bg * QK8_0..t * k + (bg + 1) * QK8_0];
+            let mut mask = 0u32;
+            let mut sum = 0.0f32;
+            for (c, &v) in row.iter().enumerate() {
+                if v != 0.0 {
+                    mask |= 1u32 << c;
+                }
+                sum += v;
+            }
+            masks_out[t * nb + bg] = mask;
+            um |= mask;
+            if let Some(ref mut s) = sum_sub_out {
+                s[t * nb + bg] = sum;
+            }
+        }
+        union_mask_out[bg] = um;
+    }
+    Ok(())
+}
+
+pub fn dequantize_col_major_mxfp4_to_f32(
+    col_data: &[u8],
+    out_dim: usize,
+    inter_dim: usize,
+    dst_row_major_f32: &mut [f32],
+) -> Result<(), String> {
+    let expected = col_major_mxfp4_bytes(out_dim, inter_dim)?;
+    if col_data.len() != expected {
+        return Err(format!(
+            "dequantize_col_major_mxfp4_to_f32 col_data len {} != expected {expected}",
+            col_data.len()
+        ));
+    }
+    let expected_out = out_dim
+        .checked_mul(inter_dim)
+        .ok_or_else(|| "dequantize_col_major_mxfp4_to_f32 out len overflow".to_string())?;
+    if dst_row_major_f32.len() != expected_out {
+        return Err(format!(
+            "dequantize_col_major_mxfp4_to_f32 dst len {} != expected {expected_out}",
+            dst_row_major_f32.len()
+        ));
+    }
+    let nb_cols = inter_dim / QK_MXFP4;
+    let col_nb = col_major_mxfp4_col_nibble_bytes(out_dim);
+    let group_bytes = out_dim + QK_MXFP4 * col_nb;
+    let n_full_r32 = out_dim / QK_MXFP4;
+    let rem_r = out_dim % QK_MXFP4;
+    let full_rows = n_full_r32 * QK_MXFP4;
+
+    for bg in 0..nb_cols {
+        let g = &col_data[bg * group_bytes..(bg + 1) * group_bytes];
+        let (scales, cols_data) = g.split_at(out_dim);
+        let k_base = bg * QK_MXFP4;
+        for c in 0..QK_MXFP4 {
+            let col = &cols_data[c * col_nb..(c + 1) * col_nb];
+            for r_blk in 0..n_full_r32 {
+                let r_base = r_blk * QK_MXFP4;
+                let off = r_blk * 16;
+                for i in 0..16 {
+                    let p = col[off + i];
+                    let r0 = r_base + i;
+                    let r1 = r_base + 16 + i;
+                    let d0 = e8m0_to_fp32_half(scales[r0]);
+                    let d1 = e8m0_to_fp32_half(scales[r1]);
+                    dst_row_major_f32[r0 * inter_dim + k_base + c] =
+                        d0 * (KVALUES_MXFP4_X2[(p & 0x0f) as usize] as f32);
+                    dst_row_major_f32[r1 * inter_dim + k_base + c] =
+                        d1 * (KVALUES_MXFP4_X2[(p >> 4) as usize] as f32);
+                }
+            }
+            if rem_r > 0 {
+                let n_pairs = rem_r.div_ceil(2);
+                let tail_off = n_full_r32 * 16;
+                for pair in 0..n_pairs {
+                    let p = col[tail_off + pair];
+                    let r0 = full_rows + pair * 2;
+                    let d0 = e8m0_to_fp32_half(scales[r0]);
+                    dst_row_major_f32[r0 * inter_dim + k_base + c] =
+                        d0 * (KVALUES_MXFP4_X2[(p & 0x0f) as usize] as f32);
+                    if r0 + 1 < out_dim {
+                        let r1 = r0 + 1;
+                        let d1 = e8m0_to_fp32_half(scales[r1]);
+                        dst_row_major_f32[r1 * inter_dim + k_base + c] =
+                            d1 * (KVALUES_MXFP4_X2[(p >> 4) as usize] as f32);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+pub fn col_major_q8_0_group_bytes(out_dim: usize) -> Result<usize, String> {
+    if out_dim == 0 {
+        return Err("col_major_q8_0 out_dim must be > 0".to_string());
+    }
+    out_dim
+        .checked_mul(BLOCK_Q8_0_BYTES)
+        .ok_or_else(|| "col_major_q8_0 group bytes overflow".to_string())
+}
+
+#[inline]
+pub fn col_major_q8_0_bytes(out_dim: usize, in_dim: usize) -> Result<usize, String> {
+    if out_dim == 0 || in_dim == 0 || in_dim % QK8_0 != 0 {
+        return Err(format!(
+            "invalid col_major_q8_0 dims out_dim={out_dim} in_dim={in_dim} (in_dim must be non-zero multiple of {QK8_0})"
+        ));
+    }
+    let nb_cols = in_dim / QK8_0;
+    let group_bytes = col_major_q8_0_group_bytes(out_dim)?;
+    nb_cols
+        .checked_mul(group_bytes)
+        .ok_or_else(|| "col_major_q8_0 total byte overflow".to_string())
+}
+
+fn repack_q8_0_group_range(
+    raw_row_major: &[u8],
+    out_dim: usize,
+    row_bytes: usize,
+    group_bytes: usize,
+    bg_start: usize,
+    bg_end: usize,
+    dst_slice: &mut [u8],
+) {
+    let scale_bytes = out_dim * 2;
+    for bg in bg_start..bg_end {
+        let loc_bg = bg - bg_start;
+        let g = &mut dst_slice[loc_bg * group_bytes..(loc_bg + 1) * group_bytes];
+        let (scales, cols_data) = g.split_at_mut(scale_bytes);
+        let bg_off = bg * BLOCK_Q8_0_BYTES;
+        for r in 0..out_dim {
+            let src_off = r * row_bytes + bg_off;
+            scales[r * 2] = raw_row_major[src_off];
+            scales[r * 2 + 1] = raw_row_major[src_off + 1];
+            let qs = &raw_row_major[src_off + 2..src_off + BLOCK_Q8_0_BYTES];
+            for c in 0..QK8_0 {
+                cols_data[c * out_dim + r] = qs[c];
+            }
+        }
+    }
+}
+
+pub fn repack_q8_0_to_col_major_into(
+    raw_row_major: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let expected = col_major_q8_0_bytes(out_dim, in_dim)?;
+    if raw_row_major.len() != expected {
+        return Err(format!(
+            "repack_q8_0_to_col_major_into raw len {} != expected {expected}",
+            raw_row_major.len()
+        ));
+    }
+    if dst.len() != expected {
+        return Err(format!(
+            "repack_q8_0_to_col_major_into dst len {} != expected {expected}",
+            dst.len()
+        ));
+    }
+    let nb_cols = in_dim / QK8_0;
+    let row_bytes = nb_cols * BLOCK_Q8_0_BYTES;
+    let group_bytes = out_dim * BLOCK_Q8_0_BYTES;
+    repack_q8_0_group_range(raw_row_major, out_dim, row_bytes, group_bytes, 0, nb_cols, dst);
+    Ok(())
+}
+
+pub fn repack_q8_0_to_col_major_parallel(
+    raw_row_major: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<Vec<u8>, String> {
+    let expected = col_major_q8_0_bytes(out_dim, in_dim)?;
+    if raw_row_major.len() != expected {
+        return Err(format!(
+            "repack_q8_0_to_col_major_parallel raw len {} != expected {expected}",
+            raw_row_major.len()
+        ));
+    }
+    let mut dst = vec![0u8; expected];
+    let nb_cols = in_dim / QK8_0;
+    let row_bytes = nb_cols * BLOCK_Q8_0_BYTES;
+    let group_bytes = out_dim * BLOCK_Q8_0_BYTES;
+    if let Some(p) = pool.filter(|p| p.n_threads() > 1 && nb_cols >= 8) {
+        let chunk_bg = (nb_cols / (p.n_threads() * 4)).clamp(1, 32);
+        let n_tasks = nb_cols.div_ceil(chunk_bg);
+
+        struct ParRepackQ8Ctx<'a> {
+            raw: &'a [u8],
+            out_dim: usize,
+            nb_cols: usize,
+            row_bytes: usize,
+            group_bytes: usize,
+            chunk_bg: usize,
+            dst_ptr: ArenaSyncMutPtr<u8>,
+        }
+
+        fn worker(ctx: &ParRepackQ8Ctx<'_>, task_idx: usize) {
+            let bg0 = task_idx * ctx.chunk_bg;
+            let bg1 = (bg0 + ctx.chunk_bg).min(ctx.nb_cols);
+            if bg0 >= bg1 {
+                return;
+            }
+            let off = bg0 * ctx.group_bytes;
+            let len = (bg1 - bg0) * ctx.group_bytes;
+            // SAFETY: Unique task_idx partitions 0..nb_cols into strictly disjoint group byte ranges in dst.
+            let slice = unsafe { core::slice::from_raw_parts_mut(ctx.dst_ptr.0.add(off), len) };
+            repack_q8_0_group_range(
+                ctx.raw,
+                ctx.out_dim,
+                ctx.row_bytes,
+                ctx.group_bytes,
+                bg0,
+                bg1,
+                slice,
+            );
+        }
+
+        let ctx = ParRepackQ8Ctx {
+            raw: raw_row_major,
+            out_dim,
+            nb_cols,
+            row_bytes,
+            group_bytes,
+            chunk_bg,
+            dst_ptr: ArenaSyncMutPtr(dst.as_mut_ptr()),
+        };
+        p.parallel_for(n_tasks, &ctx, worker);
+        return Ok(dst);
+    }
+    repack_q8_0_to_col_major_into(raw_row_major, out_dim, in_dim, &mut dst)?;
+    Ok(dst)
+}
+
+pub fn unrepack_col_major_q8_0_into(
+    col_data: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    dst_row_major: &mut [u8],
+) -> Result<(), String> {
+    let expected = col_major_q8_0_bytes(out_dim, in_dim)?;
+    if col_data.len() != expected {
+        return Err(format!(
+            "unrepack_col_major_q8_0_into src len {} != expected {expected}",
+            col_data.len()
+        ));
+    }
+    if dst_row_major.len() != expected {
+        return Err(format!(
+            "unrepack_col_major_q8_0_into dst len {} != expected {expected}",
+            dst_row_major.len()
+        ));
+    }
+    let nb_cols = in_dim / QK8_0;
+    let row_bytes = nb_cols * BLOCK_Q8_0_BYTES;
+    let group_bytes = out_dim * BLOCK_Q8_0_BYTES;
+    let scale_bytes = out_dim * 2;
+    for bg in 0..nb_cols {
+        let g = &col_data[bg * group_bytes..(bg + 1) * group_bytes];
+        let (scales, cols_data) = g.split_at(scale_bytes);
+        let bg_off = bg * BLOCK_Q8_0_BYTES;
+        for r in 0..out_dim {
+            let dst_off = r * row_bytes + bg_off;
+            dst_row_major[dst_off] = scales[r * 2];
+            dst_row_major[dst_off + 1] = scales[r * 2 + 1];
+            for c in 0..QK8_0 {
+                dst_row_major[dst_off + 2 + c] = cols_data[c * out_dim + r];
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_col_major_q8_0_to_f32(
+    col_data: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    dst_row_major_f32: &mut [f32],
+) -> Result<(), String> {
+    let expected = col_major_q8_0_bytes(out_dim, in_dim)?;
+    if col_data.len() != expected {
+        return Err(format!(
+            "dequantize_col_major_q8_0_to_f32 src len {} != expected {expected}",
+            col_data.len()
+        ));
+    }
+    let expected_out = out_dim
+        .checked_mul(in_dim)
+        .ok_or_else(|| "dequantize_col_major_q8_0_to_f32 out len overflow".to_string())?;
+    if dst_row_major_f32.len() != expected_out {
+        return Err(format!(
+            "dequantize_col_major_q8_0_to_f32 dst len {} != expected {expected_out}",
+            dst_row_major_f32.len()
+        ));
+    }
+    let nb_cols = in_dim / QK8_0;
+    let group_bytes = out_dim * BLOCK_Q8_0_BYTES;
+    let scale_bytes = out_dim * 2;
+    for bg in 0..nb_cols {
+        let g = &col_data[bg * group_bytes..(bg + 1) * group_bytes];
+        let (scales, cols_data) = g.split_at(scale_bytes);
+        let k_base = bg * QK8_0;
+        for r in 0..out_dim {
+            let d = f16_to_f32(u16::from_le_bytes([scales[r * 2], scales[r * 2 + 1]]));
+            let row_off = r * in_dim + k_base;
+            for c in 0..QK8_0 {
+                dst_row_major_f32[row_off + c] = d * (cols_data[c * out_dim + r] as i8 as f32);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColMajorQ8_0View<'a> {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub group_bytes: usize,
+    pub data: &'a [u8],
+}
+
+impl<'a> ColMajorQ8_0View<'a> {
+    pub fn from_bytes(data: &'a [u8], out_dim: usize, in_dim: usize) -> Result<Self, String> {
+        let expected = col_major_q8_0_bytes(out_dim, in_dim)?;
+        if data.len() != expected {
+            return Err(format!(
+                "ColMajorQ8_0View len {} != expected {expected}",
+                data.len()
+            ));
+        }
+        let group_bytes = col_major_q8_0_group_bytes(out_dim)?;
+        Ok(Self {
+            out_dim,
+            in_dim,
+            group_bytes,
+            data,
+        })
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn dequantize_to_f32(&self, dst_row_major: &mut [f32]) -> Result<(), String> {
+        dequantize_col_major_q8_0_to_f32(self.data, self.out_dim, self.in_dim, dst_row_major)
+    }
+
+    pub fn sparse_matvec_into(&self, x: &[f32], out: &mut [f32]) -> Result<SparseWDownStats, String> {
+        if x.len() != self.in_dim || out.len() != self.out_dim {
+            return Err(format!(
+                "ColMajorQ8_0View dim mismatch: x={} (exp {}) out={} (exp {})",
+                x.len(),
+                self.in_dim,
+                out.len(),
+                self.out_dim
+            ));
+        }
+        out.fill(0.0);
+        self.sparse_matmul_into_batch(x, 1, out)
+    }
+
+    pub fn sparse_matmul_into_batch(
+        &self,
+        x_rows: &[f32],
+        m: usize,
+        out_rows: &mut [f32],
+    ) -> Result<SparseWDownStats, String> {
+        if m == 0 {
+            return Ok(SparseWDownStats::default());
+        }
+        let need_x = m
+            .checked_mul(self.in_dim)
+            .ok_or_else(|| "ColMajorQ8_0View x batch overflow".to_string())?;
+        let need_y = m
+            .checked_mul(self.out_dim)
+            .ok_or_else(|| "ColMajorQ8_0View y batch overflow".to_string())?;
+        if x_rows.len() < need_x || out_rows.len() < need_y {
+            return Err("ColMajorQ8_0View batch buffer too small".to_string());
+        }
+        out_rows[..need_y].fill(0.0);
+        let nb_cols = self.in_dim / QK8_0;
+        let scale_bytes = self.out_dim * 2;
+        let mut stats = SparseWDownStats {
+            total_cols: m.saturating_mul(self.in_dim),
+            dense_bytes: m.saturating_mul(self.data.len()),
+            ..SparseWDownStats::default()
+        };
+        let mut grp_acc = vec![0.0f32; self.out_dim];
+        for bg in 0..nb_cols {
+            let g = &self.data[bg * self.group_bytes..(bg + 1) * self.group_bytes];
+            let (scales, cols_data) = g.split_at(scale_bytes);
+            let mut union_mask = 0u32;
+            for t in 0..m {
+                let xt = &x_rows[t * self.in_dim + bg * QK8_0..t * self.in_dim + (bg + 1) * QK8_0];
+                let mut mask = 0u32;
+                for (c, &v) in xt.iter().enumerate() {
+                    if v != 0.0 {
+                        mask |= 1u32 << c;
+                    }
+                }
+                if mask == 0 {
+                    continue;
+                }
+                union_mask |= mask;
+                stats.active_cols += mask.count_ones() as usize;
+                grp_acc.fill(0.0);
+                let mut rem = mask;
+                while rem != 0 {
+                    let c = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let xv = xt[c];
+                    let col = &cols_data[c * self.out_dim..(c + 1) * self.out_dim];
+                    for r in 0..self.out_dim {
+                        grp_acc[r] = (col[r] as i8 as f32).mul_add(xv, grp_acc[r]);
+                    }
+                }
+                let out_t = &mut out_rows[t * self.out_dim..(t + 1) * self.out_dim];
+                for r in 0..self.out_dim {
+                    let dw = f16_to_f32(u16::from_le_bytes([scales[r * 2], scales[r * 2 + 1]]));
+                    out_t[r] = dw.mul_add(grp_acc[r], out_t[r]);
+                }
+            }
+            if union_mask != 0 {
+                stats.bytes_read +=
+                    scale_bytes + (union_mask.count_ones() as usize) * self.out_dim;
+            }
+        }
+        stats.skipped_cols = stats.total_cols.saturating_sub(stats.active_cols);
+        Ok(stats)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColMajorQ8_0 {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub group_bytes: usize,
+    pub data: Vec<u8>,
+}
+
+impl ColMajorQ8_0 {
+    pub fn from_row_major(
+        raw_row_major: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Self, String> {
+        let total = col_major_q8_0_bytes(out_dim, in_dim)?;
+        let mut data = vec![0u8; total];
+        repack_q8_0_to_col_major_into(raw_row_major, out_dim, in_dim, &mut data)?;
+        let group_bytes = col_major_q8_0_group_bytes(out_dim)?;
+        Ok(Self {
+            out_dim,
+            in_dim,
+            group_bytes,
+            data,
+        })
+    }
+
+    pub fn from_bytes(data: Vec<u8>, out_dim: usize, in_dim: usize) -> Result<Self, String> {
+        let expected = col_major_q8_0_bytes(out_dim, in_dim)?;
+        if data.len() != expected {
+            return Err(format!(
+                "ColMajorQ8_0 len {} != expected {expected}",
+                data.len()
+            ));
+        }
+        let group_bytes = col_major_q8_0_group_bytes(out_dim)?;
+        Ok(Self {
+            out_dim,
+            in_dim,
+            group_bytes,
+            data,
+        })
+    }
+
+    pub fn unrepack_to_row_major(&self) -> Result<Vec<u8>, String> {
+        let mut out = vec![0u8; self.data.len()];
+        unrepack_col_major_q8_0_into(&self.data, self.out_dim, self.in_dim, &mut out)?;
+        Ok(out)
+    }
+
+    #[inline]
+    pub fn as_view(&self) -> ColMajorQ8_0View<'_> {
+        ColMajorQ8_0View {
+            out_dim: self.out_dim,
+            in_dim: self.in_dim,
+            group_bytes: self.group_bytes,
+            data: &self.data,
+        }
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn dequantize_to_f32(&self, dst_row_major: &mut [f32]) -> Result<(), String> {
+        self.as_view().dequantize_to_f32(dst_row_major)
+    }
+
+    pub fn sparse_matvec_into(&self, x: &[f32], out: &mut [f32]) -> Result<SparseWDownStats, String> {
+        self.as_view().sparse_matvec_into(x, out)
+    }
+
+    pub fn sparse_matmul_into_batch(
+        &self,
+        x_rows: &[f32],
+        m: usize,
+        out_rows: &mut [f32],
+    ) -> Result<SparseWDownStats, String> {
+        self.as_view().sparse_matmul_into_batch(x_rows, m, out_rows)
+    }
+}
+
+#[inline(always)]
+fn q4_k_scale_min_from_u32(j: usize, sc0: u32, sc1: u32, sc2: u32) -> (u8, u8) {
+    if j < 4 {
+        let sh = j * 8;
+        (((sc0 >> sh) & 63) as u8, ((sc1 >> sh) & 63) as u8)
+    } else {
+        let k = j - 4;
+        let sh = k * 8;
+        let b_lo = ((sc2 >> sh) & 0xff) as u8;
+        let b_hi_d = ((sc0 >> sh) & 0xff) as u8;
+        let b_hi_m = ((sc1 >> sh) & 0xff) as u8;
+        (
+            (b_lo & 0x0f) | ((b_hi_d >> 6) << 4),
+            (b_lo >> 4) | ((b_hi_m >> 6) << 4),
+        )
+    }
+}
+
+#[inline(always)]
+pub const fn col_major_q4_k_col_nibble_bytes(out_dim: usize) -> usize {
+    col_major_mxfp4_col_nibble_bytes(out_dim)
+}
+
+#[inline]
+pub fn col_major_q4_k_sb_bytes(out_dim: usize) -> Result<usize, String> {
+    if out_dim == 0 {
+        return Err("col_major_q4_k out_dim must be > 0".to_string());
+    }
+    let header = out_dim
+        .checked_mul(16)
+        .ok_or_else(|| "col_major_q4_k header overflow".to_string())?;
+    let cols = QK_K
+        .checked_mul(col_major_q4_k_col_nibble_bytes(out_dim))
+        .ok_or_else(|| "col_major_q4_k cols overflow".to_string())?;
+    header
+        .checked_add(cols)
+        .ok_or_else(|| "col_major_q4_k sb_bytes overflow".to_string())
+}
+
+#[inline]
+pub fn col_major_q4_k_bytes(out_dim: usize, in_dim: usize) -> Result<usize, String> {
+    if out_dim == 0 || in_dim == 0 || in_dim % QK_K != 0 {
+        return Err(format!(
+            "invalid col_major_q4_k dims out_dim={out_dim} in_dim={in_dim} (in_dim must be non-zero multiple of {QK_K})"
+        ));
+    }
+    let nsb = in_dim / QK_K;
+    let sb_bytes = col_major_q4_k_sb_bytes(out_dim)?;
+    nsb.checked_mul(sb_bytes)
+        .ok_or_else(|| "col_major_q4_k total byte overflow".to_string())
+}
+
+fn repack_q4_k_sb_range(
+    raw_row_major: &[u8],
+    out_dim: usize,
+    row_bytes: usize,
+    col_nb: usize,
+    sb_bytes: usize,
+    sb_start: usize,
+    sb_end: usize,
+    dst_slice: &mut [u8],
+) {
+    let hdr_bytes = out_dim * 16;
+    let sc0_off = out_dim * 4;
+    let sc1_off = out_dim * 8;
+    let sc2_off = out_dim * 12;
+    let n_full_r32 = out_dim / 32;
+    let rem_r = out_dim % 32;
+    let full_rows = n_full_r32 * 32;
+
+    for sb in sb_start..sb_end {
+        let loc_sb = sb - sb_start;
+        let g = &mut dst_slice[loc_sb * sb_bytes..(loc_sb + 1) * sb_bytes];
+        let (hdr, cols_data) = g.split_at_mut(hdr_bytes);
+        let sb_off = sb * BLOCK_Q4_K_BYTES;
+
+        for r in 0..out_dim {
+            let src_off = r * row_bytes + sb_off;
+            hdr[r * 4..r * 4 + 4].copy_from_slice(&raw_row_major[src_off..src_off + 4]);
+            hdr[sc0_off + r * 4..sc0_off + r * 4 + 4]
+                .copy_from_slice(&raw_row_major[src_off + 4..src_off + 8]);
+            hdr[sc1_off + r * 4..sc1_off + r * 4 + 4]
+                .copy_from_slice(&raw_row_major[src_off + 8..src_off + 12]);
+            hdr[sc2_off + r * 4..sc2_off + r * 4 + 4]
+                .copy_from_slice(&raw_row_major[src_off + 12..src_off + 16]);
+        }
+
+        for r_blk in 0..n_full_r32 {
+            let r_base = r_blk * 32;
+            let chunk_off = r_blk * 16;
+            for i in 0..16 {
+                let q0 = &raw_row_major
+                    [(r_base + i) * row_bytes + sb_off + 16..(r_base + i) * row_bytes + sb_off + 144];
+                let q1 = &raw_row_major[(r_base + 16 + i) * row_bytes + sb_off + 16
+                    ..(r_base + 16 + i) * row_bytes + sb_off + 144];
+                for pair in 0..4 {
+                    let q_base = pair * 32;
+                    let c_lo_base = pair * 64;
+                    let c_hi_base = c_lo_base + 32;
+                    for l in 0..32 {
+                        let b0 = q0[q_base + l];
+                        let b1 = q1[q_base + l];
+                        cols_data[(c_lo_base + l) * col_nb + chunk_off + i] =
+                            (b0 & 0x0f) | ((b1 & 0x0f) << 4);
+                        cols_data[(c_hi_base + l) * col_nb + chunk_off + i] =
+                            (b0 >> 4) | (b1 & 0xf0);
+                    }
+                }
+            }
+        }
+        if rem_r > 0 {
+            let n_pairs = rem_r.div_ceil(2);
+            let tail_off = n_full_r32 * 16;
+            for pair_r in 0..n_pairs {
+                let r0 = full_rows + pair_r * 2;
+                let q0 = &raw_row_major[r0 * row_bytes + sb_off + 16..r0 * row_bytes + sb_off + 144];
+                if r0 + 1 < out_dim {
+                    let q1 = &raw_row_major
+                        [(r0 + 1) * row_bytes + sb_off + 16..(r0 + 1) * row_bytes + sb_off + 144];
+                    for pair in 0..4 {
+                        let q_base = pair * 32;
+                        let c_lo_base = pair * 64;
+                        let c_hi_base = c_lo_base + 32;
+                        for l in 0..32 {
+                            let b0 = q0[q_base + l];
+                            let b1 = q1[q_base + l];
+                            cols_data[(c_lo_base + l) * col_nb + tail_off + pair_r] =
+                                (b0 & 0x0f) | ((b1 & 0x0f) << 4);
+                            cols_data[(c_hi_base + l) * col_nb + tail_off + pair_r] =
+                                (b0 >> 4) | (b1 & 0xf0);
+                        }
+                    }
+                } else {
+                    for pair in 0..4 {
+                        let q_base = pair * 32;
+                        let c_lo_base = pair * 64;
+                        let c_hi_base = c_lo_base + 32;
+                        for l in 0..32 {
+                            let b0 = q0[q_base + l];
+                            cols_data[(c_lo_base + l) * col_nb + tail_off + pair_r] = b0 & 0x0f;
+                            cols_data[(c_hi_base + l) * col_nb + tail_off + pair_r] = b0 >> 4;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn repack_q4_k_to_col_major_into(
+    raw_row_major: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let expected_dst = col_major_q4_k_bytes(out_dim, in_dim)?;
+    let nsb = in_dim / QK_K;
+    let row_bytes = nsb
+        .checked_mul(BLOCK_Q4_K_BYTES)
+        .ok_or_else(|| "repack_q4_k_to_col_major_into row_bytes overflow".to_string())?;
+    let expected_raw = out_dim
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "repack_q4_k_to_col_major_into raw len overflow".to_string())?;
+    if raw_row_major.len() != expected_raw {
+        return Err(format!(
+            "repack_q4_k_to_col_major_into raw len {} != expected {expected_raw}",
+            raw_row_major.len()
+        ));
+    }
+    if dst.len() != expected_dst {
+        return Err(format!(
+            "repack_q4_k_to_col_major_into dst len {} != expected {expected_dst}",
+            dst.len()
+        ));
+    }
+    let col_nb = col_major_q4_k_col_nibble_bytes(out_dim);
+    let sb_bytes = col_major_q4_k_sb_bytes(out_dim)?;
+    repack_q4_k_sb_range(
+        raw_row_major,
+        out_dim,
+        row_bytes,
+        col_nb,
+        sb_bytes,
+        0,
+        nsb,
+        dst,
+    );
+    Ok(())
+}
+
+pub fn repack_q4_k_to_col_major_parallel(
+    raw_row_major: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<Vec<u8>, String> {
+    let expected_dst = col_major_q4_k_bytes(out_dim, in_dim)?;
+    let nsb = in_dim / QK_K;
+    let row_bytes = nsb
+        .checked_mul(BLOCK_Q4_K_BYTES)
+        .ok_or_else(|| "repack_q4_k_to_col_major_parallel row_bytes overflow".to_string())?;
+    let expected_raw = out_dim
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "repack_q4_k_to_col_major_parallel raw len overflow".to_string())?;
+    if raw_row_major.len() != expected_raw {
+        return Err(format!(
+            "repack_q4_k_to_col_major_parallel raw len {} != expected {expected_raw}",
+            raw_row_major.len()
+        ));
+    }
+    let mut dst = vec![0u8; expected_dst];
+    let col_nb = col_major_q4_k_col_nibble_bytes(out_dim);
+    let sb_bytes = col_major_q4_k_sb_bytes(out_dim)?;
+    if let Some(p) = pool.filter(|p| p.n_threads() > 1 && nsb >= 4) {
+        let chunk_sb = (nsb / (p.n_threads() * 2)).clamp(1, 8);
+        let n_tasks = nsb.div_ceil(chunk_sb);
+
+        struct ParRepackQ4kCtx<'a> {
+            raw: &'a [u8],
+            out_dim: usize,
+            nsb: usize,
+            row_bytes: usize,
+            col_nb: usize,
+            sb_bytes: usize,
+            chunk_sb: usize,
+            dst_ptr: ArenaSyncMutPtr<u8>,
+        }
+
+        fn worker(ctx: &ParRepackQ4kCtx<'_>, task_idx: usize) {
+            let sb0 = task_idx * ctx.chunk_sb;
+            let sb1 = (sb0 + ctx.chunk_sb).min(ctx.nsb);
+            if sb0 >= sb1 {
+                return;
+            }
+            let off = sb0 * ctx.sb_bytes;
+            let len = (sb1 - sb0) * ctx.sb_bytes;
+            // SAFETY: Unique task_idx partitions 0..nsb into strictly disjoint super-block byte ranges in dst.
+            let slice = unsafe { core::slice::from_raw_parts_mut(ctx.dst_ptr.0.add(off), len) };
+            repack_q4_k_sb_range(
+                ctx.raw,
+                ctx.out_dim,
+                ctx.row_bytes,
+                ctx.col_nb,
+                ctx.sb_bytes,
+                sb0,
+                sb1,
+                slice,
+            );
+        }
+
+        let ctx = ParRepackQ4kCtx {
+            raw: raw_row_major,
+            out_dim,
+            nsb,
+            row_bytes,
+            col_nb,
+            sb_bytes,
+            chunk_sb,
+            dst_ptr: ArenaSyncMutPtr(dst.as_mut_ptr()),
+        };
+        p.parallel_for(n_tasks, &ctx, worker);
+        return Ok(dst);
+    }
+    repack_q4_k_to_col_major_into(raw_row_major, out_dim, in_dim, &mut dst)?;
+    Ok(dst)
+}
+
+pub fn unrepack_col_major_q4_k_into(
+    col_data: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    dst_row_major: &mut [u8],
+) -> Result<(), String> {
+    let expected_src = col_major_q4_k_bytes(out_dim, in_dim)?;
+    let nsb = in_dim / QK_K;
+    let row_bytes = nsb
+        .checked_mul(BLOCK_Q4_K_BYTES)
+        .ok_or_else(|| "unrepack_col_major_q4_k_into row_bytes overflow".to_string())?;
+    let expected_dst = out_dim
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "unrepack_col_major_q4_k_into dst len overflow".to_string())?;
+    if col_data.len() != expected_src {
+        return Err(format!(
+            "unrepack_col_major_q4_k_into src len {} != expected {expected_src}",
+            col_data.len()
+        ));
+    }
+    if dst_row_major.len() != expected_dst {
+        return Err(format!(
+            "unrepack_col_major_q4_k_into dst len {} != expected {expected_dst}",
+            dst_row_major.len()
+        ));
+    }
+    let col_nb = col_major_q4_k_col_nibble_bytes(out_dim);
+    let sb_bytes = col_major_q4_k_sb_bytes(out_dim)?;
+    let hdr_bytes = out_dim * 16;
+    let sc0_off = out_dim * 4;
+    let sc1_off = out_dim * 8;
+    let sc2_off = out_dim * 12;
+    let n_full_r32 = out_dim / 32;
+    let rem_r = out_dim % 32;
+    let full_rows = n_full_r32 * 32;
+
+    for sb in 0..nsb {
+        let g = &col_data[sb * sb_bytes..(sb + 1) * sb_bytes];
+        let (hdr, cols_data) = g.split_at(hdr_bytes);
+        let sb_off = sb * BLOCK_Q4_K_BYTES;
+
+        for r in 0..out_dim {
+            let dst_off = r * row_bytes + sb_off;
+            dst_row_major[dst_off..dst_off + 4].copy_from_slice(&hdr[r * 4..r * 4 + 4]);
+            dst_row_major[dst_off + 4..dst_off + 8]
+                .copy_from_slice(&hdr[sc0_off + r * 4..sc0_off + r * 4 + 4]);
+            dst_row_major[dst_off + 8..dst_off + 12]
+                .copy_from_slice(&hdr[sc1_off + r * 4..sc1_off + r * 4 + 4]);
+            dst_row_major[dst_off + 12..dst_off + 16]
+                .copy_from_slice(&hdr[sc2_off + r * 4..sc2_off + r * 4 + 4]);
+        }
+
+        for r_blk in 0..n_full_r32 {
+            let r_base = r_blk * 32;
+            let chunk_off = r_blk * 16;
+            for i in 0..16 {
+                let dst0 = (r_base + i) * row_bytes + sb_off + 16;
+                let dst1 = (r_base + 16 + i) * row_bytes + sb_off + 16;
+                for pair in 0..4 {
+                    let q_base = pair * 32;
+                    let c_lo_base = pair * 64;
+                    let c_hi_base = c_lo_base + 32;
+                    for l in 0..32 {
+                        let lp = cols_data[(c_lo_base + l) * col_nb + chunk_off + i];
+                        let hp = cols_data[(c_hi_base + l) * col_nb + chunk_off + i];
+                        dst_row_major[dst0 + q_base + l] = (lp & 0x0f) | ((hp & 0x0f) << 4);
+                        dst_row_major[dst1 + q_base + l] = (lp >> 4) | (hp & 0xf0);
+                    }
+                }
+            }
+        }
+        if rem_r > 0 {
+            let n_pairs = rem_r.div_ceil(2);
+            let tail_off = n_full_r32 * 16;
+            for pair_r in 0..n_pairs {
+                let r0 = full_rows + pair_r * 2;
+                let dst0 = r0 * row_bytes + sb_off + 16;
+                let has1 = r0 + 1 < out_dim;
+                let dst1 = if has1 {
+                    (r0 + 1) * row_bytes + sb_off + 16
+                } else {
+                    0
+                };
+                for pair in 0..4 {
+                    let q_base = pair * 32;
+                    let c_lo_base = pair * 64;
+                    let c_hi_base = c_lo_base + 32;
+                    for l in 0..32 {
+                        let lp = cols_data[(c_lo_base + l) * col_nb + tail_off + pair_r];
+                        let hp = cols_data[(c_hi_base + l) * col_nb + tail_off + pair_r];
+                        dst_row_major[dst0 + q_base + l] = (lp & 0x0f) | ((hp & 0x0f) << 4);
+                        if has1 {
+                            dst_row_major[dst1 + q_base + l] = (lp >> 4) | (hp & 0xf0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_col_major_q4_k_to_f32(
+    col_data: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    dst_row_major_f32: &mut [f32],
+) -> Result<(), String> {
+    let expected_src = col_major_q4_k_bytes(out_dim, in_dim)?;
+    if col_data.len() != expected_src {
+        return Err(format!(
+            "dequantize_col_major_q4_k_to_f32 src len {} != expected {expected_src}",
+            col_data.len()
+        ));
+    }
+    let expected_out = out_dim
+        .checked_mul(in_dim)
+        .ok_or_else(|| "dequantize_col_major_q4_k_to_f32 out len overflow".to_string())?;
+    if dst_row_major_f32.len() != expected_out {
+        return Err(format!(
+            "dequantize_col_major_q4_k_to_f32 dst len {} != expected {expected_out}",
+            dst_row_major_f32.len()
+        ));
+    }
+    let nsb = in_dim / QK_K;
+    let col_nb = col_major_q4_k_col_nibble_bytes(out_dim);
+    let sb_bytes = col_major_q4_k_sb_bytes(out_dim)?;
+    let hdr_bytes = out_dim * 16;
+    let sc0_off = out_dim * 4;
+    let sc1_off = out_dim * 8;
+    let sc2_off = out_dim * 12;
+    let n_full_r32 = out_dim / 32;
+    let full_rows = n_full_r32 * 32;
+
+    for sb in 0..nsb {
+        let g = &col_data[sb * sb_bytes..(sb + 1) * sb_bytes];
+        let (hdr, cols_data) = g.split_at(hdr_bytes);
+        let k_base = sb * QK_K;
+        for r in 0..out_dim {
+            let d = f16_to_f32(u16::from_le_bytes([hdr[r * 4], hdr[r * 4 + 1]]));
+            let dmin = f16_to_f32(u16::from_le_bytes([hdr[r * 4 + 2], hdr[r * 4 + 3]]));
+            let sc0 = u32::from_le_bytes([
+                hdr[sc0_off + r * 4],
+                hdr[sc0_off + r * 4 + 1],
+                hdr[sc0_off + r * 4 + 2],
+                hdr[sc0_off + r * 4 + 3],
+            ]);
+            let sc1 = u32::from_le_bytes([
+                hdr[sc1_off + r * 4],
+                hdr[sc1_off + r * 4 + 1],
+                hdr[sc1_off + r * 4 + 2],
+                hdr[sc1_off + r * 4 + 3],
+            ]);
+            let sc2 = u32::from_le_bytes([
+                hdr[sc2_off + r * 4],
+                hdr[sc2_off + r * 4 + 1],
+                hdr[sc2_off + r * 4 + 2],
+                hdr[sc2_off + r * 4 + 3],
+            ]);
+            let (byte_off, is_hi) = if r < full_rows {
+                let r_blk = r / 32;
+                let r_in = r % 32;
+                (r_blk * 16 + (r_in & 15), r_in >= 16)
+            } else {
+                let rem_i = r - full_rows;
+                (n_full_r32 * 16 + (rem_i / 2), (rem_i & 1) != 0)
+            };
+            let row_off = r * in_dim + k_base;
+            for j in 0..8 {
+                let (sc_j, mn_j) = q4_k_scale_min_from_u32(j, sc0, sc1, sc2);
+                let dl = d * (sc_j as f32);
+                let ml = dmin * (mn_j as f32);
+                for l in 0..32 {
+                    let c = j * 32 + l;
+                    let p = cols_data[c * col_nb + byte_off];
+                    let q = if is_hi { p >> 4 } else { p & 0x0f };
+                    dst_row_major_f32[row_off + c] = dl.mul_add(q as f32, -ml);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+#[allow(non_camel_case_types)]
+pub struct ColMajorQ4_KView<'a> {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub col_nibble_bytes: usize,
+    pub sb_bytes: usize,
+    pub data: &'a [u8],
+}
+
+impl<'a> ColMajorQ4_KView<'a> {
+    pub fn from_bytes(data: &'a [u8], out_dim: usize, in_dim: usize) -> Result<Self, String> {
+        let expected = col_major_q4_k_bytes(out_dim, in_dim)?;
+        if data.len() != expected {
+            return Err(format!(
+                "ColMajorQ4_KView len {} != expected {expected}",
+                data.len()
+            ));
+        }
+        let col_nibble_bytes = col_major_q4_k_col_nibble_bytes(out_dim);
+        let sb_bytes = col_major_q4_k_sb_bytes(out_dim)?;
+        Ok(Self {
+            out_dim,
+            in_dim,
+            col_nibble_bytes,
+            sb_bytes,
+            data,
+        })
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn dequantize_to_f32(&self, dst_row_major: &mut [f32]) -> Result<(), String> {
+        dequantize_col_major_q4_k_to_f32(self.data, self.out_dim, self.in_dim, dst_row_major)
+    }
+
+    pub fn sparse_matvec_into(&self, x: &[f32], out: &mut [f32]) -> Result<SparseWDownStats, String> {
+        if x.len() != self.in_dim || out.len() != self.out_dim {
+            return Err(format!(
+                "ColMajorQ4_KView dim mismatch: x={} (exp {}) out={} (exp {})",
+                x.len(),
+                self.in_dim,
+                out.len(),
+                self.out_dim
+            ));
+        }
+        out.fill(0.0);
+        self.sparse_matmul_into_batch(x, 1, out)
+    }
+
+    pub fn sparse_matmul_into_batch(
+        &self,
+        x_rows: &[f32],
+        m: usize,
+        out_rows: &mut [f32],
+    ) -> Result<SparseWDownStats, String> {
+        if m == 0 {
+            return Ok(SparseWDownStats::default());
+        }
+        let need_x = m
+            .checked_mul(self.in_dim)
+            .ok_or_else(|| "ColMajorQ4_KView x batch overflow".to_string())?;
+        let need_y = m
+            .checked_mul(self.out_dim)
+            .ok_or_else(|| "ColMajorQ4_KView y batch overflow".to_string())?;
+        if x_rows.len() < need_x || out_rows.len() < need_y {
+            return Err("ColMajorQ4_KView batch buffer too small".to_string());
+        }
+        out_rows[..need_y].fill(0.0);
+        let nsb = self.in_dim / QK_K;
+        let hdr_bytes = self.out_dim * 16;
+        let sc0_off = self.out_dim * 4;
+        let sc1_off = self.out_dim * 8;
+        let sc2_off = self.out_dim * 12;
+        let n_full_r32 = self.out_dim / 32;
+        let rem_r = self.out_dim % 32;
+        let full_rows = n_full_r32 * 32;
+        let mut stats = SparseWDownStats {
+            total_cols: m.saturating_mul(self.in_dim),
+            dense_bytes: m.saturating_mul(self.data.len()),
+            ..SparseWDownStats::default()
+        };
+        let mut grp_q = vec![0.0f32; self.out_dim];
+
+        for sb in 0..nsb {
+            let g = &self.data[sb * self.sb_bytes..(sb + 1) * self.sb_bytes];
+            let (hdr, cols_data) = g.split_at(hdr_bytes);
+            let mut sb_union_cols = 0usize;
+            for j in 0..8 {
+                let c_base = j * 32;
+                let k_sub = sb * QK_K + c_base;
+                let mut sub_union_mask = 0u32;
+                for t in 0..m {
+                    let xt = &x_rows[t * self.in_dim + k_sub..t * self.in_dim + k_sub + 32];
+                    let mut mask = 0u32;
+                    let mut sum_y = 0.0f32;
+                    for (l, &v) in xt.iter().enumerate() {
+                        if v != 0.0 {
+                            mask |= 1u32 << l;
+                        }
+                        sum_y += v;
+                    }
+                    if mask == 0 {
+                        continue;
+                    }
+                    sub_union_mask |= mask;
+                    stats.active_cols += mask.count_ones() as usize;
+                    grp_q.fill(0.0);
+                    let mut rem = mask;
+                    while rem != 0 {
+                        let l = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let xv = xt[l];
+                        let col = &cols_data
+                            [(c_base + l) * self.col_nibble_bytes..(c_base + l + 1) * self.col_nibble_bytes];
+                        for r_blk in 0..n_full_r32 {
+                            let r_base = r_blk * 32;
+                            let off = r_blk * 16;
+                            for i in 0..16 {
+                                let p = col[off + i];
+                                grp_q[r_base + i] = ((p & 0x0f) as f32).mul_add(xv, grp_q[r_base + i]);
+                                grp_q[r_base + 16 + i] =
+                                    ((p >> 4) as f32).mul_add(xv, grp_q[r_base + 16 + i]);
+                            }
+                        }
+                        if rem_r > 0 {
+                            let n_pairs = rem_r.div_ceil(2);
+                            let tail_off = n_full_r32 * 16;
+                            for pair_r in 0..n_pairs {
+                                let p = col[tail_off + pair_r];
+                                let r0 = full_rows + pair_r * 2;
+                                grp_q[r0] = ((p & 0x0f) as f32).mul_add(xv, grp_q[r0]);
+                                if r0 + 1 < self.out_dim {
+                                    grp_q[r0 + 1] = ((p >> 4) as f32).mul_add(xv, grp_q[r0 + 1]);
+                                }
+                            }
+                        }
+                    }
+                    let out_t = &mut out_rows[t * self.out_dim..(t + 1) * self.out_dim];
+                    for r in 0..self.out_dim {
+                        let d = f16_to_f32(u16::from_le_bytes([hdr[r * 4], hdr[r * 4 + 1]]));
+                        let dmin =
+                            f16_to_f32(u16::from_le_bytes([hdr[r * 4 + 2], hdr[r * 4 + 3]]));
+                        let sc0 = u32::from_le_bytes([
+                            hdr[sc0_off + r * 4],
+                            hdr[sc0_off + r * 4 + 1],
+                            hdr[sc0_off + r * 4 + 2],
+                            hdr[sc0_off + r * 4 + 3],
+                        ]);
+                        let sc1 = u32::from_le_bytes([
+                            hdr[sc1_off + r * 4],
+                            hdr[sc1_off + r * 4 + 1],
+                            hdr[sc1_off + r * 4 + 2],
+                            hdr[sc1_off + r * 4 + 3],
+                        ]);
+                        let sc2 = u32::from_le_bytes([
+                            hdr[sc2_off + r * 4],
+                            hdr[sc2_off + r * 4 + 1],
+                            hdr[sc2_off + r * 4 + 2],
+                            hdr[sc2_off + r * 4 + 3],
+                        ]);
+                        let (sc_j, mn_j) = q4_k_scale_min_from_u32(j, sc0, sc1, sc2);
+                        let dl = d * (sc_j as f32);
+                        let ml = dmin * (mn_j as f32);
+                        let cur = (-ml).mul_add(sum_y, out_t[r]);
+                        out_t[r] = dl.mul_add(grp_q[r], cur);
+                    }
+                }
+                sb_union_cols += sub_union_mask.count_ones() as usize;
+            }
+            if sb_union_cols > 0 {
+                stats.bytes_read += hdr_bytes + sb_union_cols * self.col_nibble_bytes;
+            }
+        }
+        stats.skipped_cols = stats.total_cols.saturating_sub(stats.active_cols);
+        Ok(stats)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
+pub struct ColMajorQ4_K {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub col_nibble_bytes: usize,
+    pub sb_bytes: usize,
+    pub data: Vec<u8>,
+}
+
+impl ColMajorQ4_K {
+    pub fn from_row_major(
+        raw_row_major: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Self, String> {
+        let total = col_major_q4_k_bytes(out_dim, in_dim)?;
+        let mut data = vec![0u8; total];
+        repack_q4_k_to_col_major_into(raw_row_major, out_dim, in_dim, &mut data)?;
+        let col_nibble_bytes = col_major_q4_k_col_nibble_bytes(out_dim);
+        let sb_bytes = col_major_q4_k_sb_bytes(out_dim)?;
+        Ok(Self {
+            out_dim,
+            in_dim,
+            col_nibble_bytes,
+            sb_bytes,
+            data,
+        })
+    }
+
+    pub fn from_bytes(data: Vec<u8>, out_dim: usize, in_dim: usize) -> Result<Self, String> {
+        let expected = col_major_q4_k_bytes(out_dim, in_dim)?;
+        if data.len() != expected {
+            return Err(format!(
+                "ColMajorQ4_K len {} != expected {expected}",
+                data.len()
+            ));
+        }
+        let col_nibble_bytes = col_major_q4_k_col_nibble_bytes(out_dim);
+        let sb_bytes = col_major_q4_k_sb_bytes(out_dim)?;
+        Ok(Self {
+            out_dim,
+            in_dim,
+            col_nibble_bytes,
+            sb_bytes,
+            data,
+        })
+    }
+
+    pub fn unrepack_to_row_major(&self) -> Result<Vec<u8>, String> {
+        let total = self
+            .out_dim
+            .checked_mul(self.in_dim / QK_K)
+            .and_then(|v| v.checked_mul(BLOCK_Q4_K_BYTES))
+            .ok_or_else(|| "ColMajorQ4_K unrepack overflow".to_string())?;
+        let mut out = vec![0u8; total];
+        unrepack_col_major_q4_k_into(&self.data, self.out_dim, self.in_dim, &mut out)?;
+        Ok(out)
+    }
+
+    #[inline]
+    pub fn as_view(&self) -> ColMajorQ4_KView<'_> {
+        ColMajorQ4_KView {
+            out_dim: self.out_dim,
+            in_dim: self.in_dim,
+            col_nibble_bytes: self.col_nibble_bytes,
+            sb_bytes: self.sb_bytes,
+            data: &self.data,
+        }
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn dequantize_to_f32(&self, dst_row_major: &mut [f32]) -> Result<(), String> {
+        self.as_view().dequantize_to_f32(dst_row_major)
+    }
+
+    pub fn sparse_matvec_into(&self, x: &[f32], out: &mut [f32]) -> Result<SparseWDownStats, String> {
+        self.as_view().sparse_matvec_into(x, out)
+    }
+
+    pub fn sparse_matmul_into_batch(
+        &self,
+        x_rows: &[f32],
+        m: usize,
+        out_rows: &mut [f32],
+    ) -> Result<SparseWDownStats, String> {
+        self.as_view().sparse_matmul_into_batch(x_rows, m, out_rows)
+    }
+}
+
+#[inline]
+pub fn col_major_bf16_bytes(out_dim: usize, in_dim: usize) -> Result<usize, String> {
+    if out_dim == 0 || in_dim == 0 {
+        return Err(format!(
+            "invalid col_major_bf16 dims out_dim={out_dim} in_dim={in_dim}"
+        ));
+    }
+    out_dim
+        .checked_mul(in_dim)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| "col_major_bf16 total byte overflow".to_string())
+}
+
+fn repack_bf16_col_range(
+    raw_row_major: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    k_start: usize,
+    k_end: usize,
+    dst_slice: &mut [u8],
+) {
+    let row_bytes = in_dim * 2;
+    let col_bytes = out_dim * 2;
+    for k in k_start..k_end {
+        let dst_col = &mut dst_slice[(k - k_start) * col_bytes..(k - k_start + 1) * col_bytes];
+        let k_off = k * 2;
+        for r in 0..out_dim {
+            let src_off = r * row_bytes + k_off;
+            dst_col[r * 2] = raw_row_major[src_off];
+            dst_col[r * 2 + 1] = raw_row_major[src_off + 1];
+        }
+    }
+}
+
+pub fn repack_bf16_to_col_major_into(
+    raw_row_major: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let expected = col_major_bf16_bytes(out_dim, in_dim)?;
+    if raw_row_major.len() != expected {
+        return Err(format!(
+            "repack_bf16_to_col_major_into raw len {} != expected {expected}",
+            raw_row_major.len()
+        ));
+    }
+    if dst.len() != expected {
+        return Err(format!(
+            "repack_bf16_to_col_major_into dst len {} != expected {expected}",
+            dst.len()
+        ));
+    }
+    repack_bf16_col_range(raw_row_major, out_dim, in_dim, 0, in_dim, dst);
+    Ok(())
+}
+
+pub fn repack_bf16_to_col_major_parallel(
+    raw_row_major: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<Vec<u8>, String> {
+    let expected = col_major_bf16_bytes(out_dim, in_dim)?;
+    if raw_row_major.len() != expected {
+        return Err(format!(
+            "repack_bf16_to_col_major_parallel raw len {} != expected {expected}",
+            raw_row_major.len()
+        ));
+    }
+    let mut dst = vec![0u8; expected];
+    let col_bytes = out_dim * 2;
+    if let Some(p) = pool.filter(|p| p.n_threads() > 1 && in_dim >= 64) {
+        let chunk_k = (in_dim / (p.n_threads() * 4)).clamp(16, 256);
+        let n_tasks = in_dim.div_ceil(chunk_k);
+
+        struct ParRepackBf16Ctx<'a> {
+            raw: &'a [u8],
+            out_dim: usize,
+            in_dim: usize,
+            col_bytes: usize,
+            chunk_k: usize,
+            dst_ptr: ArenaSyncMutPtr<u8>,
+        }
+
+        fn worker(ctx: &ParRepackBf16Ctx<'_>, task_idx: usize) {
+            let k0 = task_idx * ctx.chunk_k;
+            let k1 = (k0 + ctx.chunk_k).min(ctx.in_dim);
+            if k0 >= k1 {
+                return;
+            }
+            let off = k0 * ctx.col_bytes;
+            let len = (k1 - k0) * ctx.col_bytes;
+            // SAFETY: Unique task_idx partitions 0..in_dim into strictly disjoint column byte ranges in dst.
+            let slice = unsafe { core::slice::from_raw_parts_mut(ctx.dst_ptr.0.add(off), len) };
+            repack_bf16_col_range(ctx.raw, ctx.out_dim, ctx.in_dim, k0, k1, slice);
+        }
+
+        let ctx = ParRepackBf16Ctx {
+            raw: raw_row_major,
+            out_dim,
+            in_dim,
+            col_bytes,
+            chunk_k,
+            dst_ptr: ArenaSyncMutPtr(dst.as_mut_ptr()),
+        };
+        p.parallel_for(n_tasks, &ctx, worker);
+        return Ok(dst);
+    }
+    repack_bf16_to_col_major_into(raw_row_major, out_dim, in_dim, &mut dst)?;
+    Ok(dst)
+}
+
+pub fn unrepack_col_major_bf16_into(
+    col_data: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    dst_row_major: &mut [u8],
+) -> Result<(), String> {
+    let expected = col_major_bf16_bytes(out_dim, in_dim)?;
+    if col_data.len() != expected {
+        return Err(format!(
+            "unrepack_col_major_bf16_into src len {} != expected {expected}",
+            col_data.len()
+        ));
+    }
+    if dst_row_major.len() != expected {
+        return Err(format!(
+            "unrepack_col_major_bf16_into dst len {} != expected {expected}",
+            dst_row_major.len()
+        ));
+    }
+    let row_bytes = in_dim * 2;
+    let col_bytes = out_dim * 2;
+    for k in 0..in_dim {
+        let src_col = &col_data[k * col_bytes..(k + 1) * col_bytes];
+        let k_off = k * 2;
+        for r in 0..out_dim {
+            let dst_off = r * row_bytes + k_off;
+            dst_row_major[dst_off] = src_col[r * 2];
+            dst_row_major[dst_off + 1] = src_col[r * 2 + 1];
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_col_major_bf16_to_f32(
+    col_data: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    dst_row_major_f32: &mut [f32],
+) -> Result<(), String> {
+    let expected = col_major_bf16_bytes(out_dim, in_dim)?;
+    if col_data.len() != expected {
+        return Err(format!(
+            "dequantize_col_major_bf16_to_f32 src len {} != expected {expected}",
+            col_data.len()
+        ));
+    }
+    let expected_out = out_dim
+        .checked_mul(in_dim)
+        .ok_or_else(|| "dequantize_col_major_bf16_to_f32 out len overflow".to_string())?;
+    if dst_row_major_f32.len() != expected_out {
+        return Err(format!(
+            "dequantize_col_major_bf16_to_f32 dst len {} != expected {expected_out}",
+            dst_row_major_f32.len()
+        ));
+    }
+    let col_bytes = out_dim * 2;
+    for k in 0..in_dim {
+        let src_col = &col_data[k * col_bytes..(k + 1) * col_bytes];
+        for r in 0..out_dim {
+            let h = u16::from_le_bytes([src_col[r * 2], src_col[r * 2 + 1]]);
+            dst_row_major_f32[r * in_dim + k] = bf16_to_f32(h);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColMajorBF16View<'a> {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub data: &'a [u8],
+}
+
+impl<'a> ColMajorBF16View<'a> {
+    pub fn from_bytes(data: &'a [u8], out_dim: usize, in_dim: usize) -> Result<Self, String> {
+        let expected = col_major_bf16_bytes(out_dim, in_dim)?;
+        if data.len() != expected {
+            return Err(format!(
+                "ColMajorBF16View len {} != expected {expected}",
+                data.len()
+            ));
+        }
+        Ok(Self {
+            out_dim,
+            in_dim,
+            data,
+        })
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn dequantize_to_f32(&self, dst_row_major: &mut [f32]) -> Result<(), String> {
+        dequantize_col_major_bf16_to_f32(self.data, self.out_dim, self.in_dim, dst_row_major)
+    }
+
+    pub fn sparse_matvec_into(&self, x: &[f32], out: &mut [f32]) -> Result<SparseWDownStats, String> {
+        if x.len() != self.in_dim || out.len() != self.out_dim {
+            return Err(format!(
+                "ColMajorBF16View dim mismatch: x={} (exp {}) out={} (exp {})",
+                x.len(),
+                self.in_dim,
+                out.len(),
+                self.out_dim
+            ));
+        }
+        out.fill(0.0);
+        self.sparse_matmul_into_batch(x, 1, out)
+    }
+
+    pub fn sparse_matmul_into_batch(
+        &self,
+        x_rows: &[f32],
+        m: usize,
+        out_rows: &mut [f32],
+    ) -> Result<SparseWDownStats, String> {
+        if m == 0 {
+            return Ok(SparseWDownStats::default());
+        }
+        let need_x = m
+            .checked_mul(self.in_dim)
+            .ok_or_else(|| "ColMajorBF16View x batch overflow".to_string())?;
+        let need_y = m
+            .checked_mul(self.out_dim)
+            .ok_or_else(|| "ColMajorBF16View y batch overflow".to_string())?;
+        if x_rows.len() < need_x || out_rows.len() < need_y {
+            return Err("ColMajorBF16View batch buffer too small".to_string());
+        }
+        out_rows[..need_y].fill(0.0);
+        let col_bytes = self.out_dim * 2;
+        let mut stats = SparseWDownStats {
+            total_cols: m.saturating_mul(self.in_dim),
+            dense_bytes: m.saturating_mul(self.data.len()),
+            ..SparseWDownStats::default()
+        };
+        for k in 0..self.in_dim {
+            let mut any_active = false;
+            for t in 0..m {
+                if x_rows[t * self.in_dim + k] != 0.0 {
+                    any_active = true;
+                    break;
+                }
+            }
+            if !any_active {
+                continue;
+            }
+            stats.bytes_read += col_bytes;
+            let src_col = &self.data[k * col_bytes..(k + 1) * col_bytes];
+            for t in 0..m {
+                let xv = x_rows[t * self.in_dim + k];
+                if xv == 0.0 {
+                    continue;
+                }
+                stats.active_cols += 1;
+                let out_t = &mut out_rows[t * self.out_dim..(t + 1) * self.out_dim];
+                for r in 0..self.out_dim {
+                    let w = bf16_to_f32(u16::from_le_bytes([src_col[r * 2], src_col[r * 2 + 1]]));
+                    out_t[r] = w.mul_add(xv, out_t[r]);
+                }
+            }
+        }
+        stats.skipped_cols = stats.total_cols.saturating_sub(stats.active_cols);
+        Ok(stats)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColMajorBF16 {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub data: Vec<u8>,
+}
+
+impl ColMajorBF16 {
+    pub fn from_row_major(
+        raw_row_major: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Self, String> {
+        let total = col_major_bf16_bytes(out_dim, in_dim)?;
+        let mut data = vec![0u8; total];
+        repack_bf16_to_col_major_into(raw_row_major, out_dim, in_dim, &mut data)?;
+        Ok(Self {
+            out_dim,
+            in_dim,
+            data,
+        })
+    }
+
+    pub fn from_bytes(data: Vec<u8>, out_dim: usize, in_dim: usize) -> Result<Self, String> {
+        let expected = col_major_bf16_bytes(out_dim, in_dim)?;
+        if data.len() != expected {
+            return Err(format!(
+                "ColMajorBF16 len {} != expected {expected}",
+                data.len()
+            ));
+        }
+        Ok(Self {
+            out_dim,
+            in_dim,
+            data,
+        })
+    }
+
+    pub fn unrepack_to_row_major(&self) -> Result<Vec<u8>, String> {
+        let mut out = vec![0u8; self.data.len()];
+        unrepack_col_major_bf16_into(&self.data, self.out_dim, self.in_dim, &mut out)?;
+        Ok(out)
+    }
+
+    #[inline]
+    pub fn as_view(&self) -> ColMajorBF16View<'_> {
+        ColMajorBF16View {
+            out_dim: self.out_dim,
+            in_dim: self.in_dim,
+            data: &self.data,
+        }
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn dequantize_to_f32(&self, dst_row_major: &mut [f32]) -> Result<(), String> {
+        self.as_view().dequantize_to_f32(dst_row_major)
+    }
+
+    pub fn sparse_matvec_into(&self, x: &[f32], out: &mut [f32]) -> Result<SparseWDownStats, String> {
+        self.as_view().sparse_matvec_into(x, out)
+    }
+
+    pub fn sparse_matmul_into_batch(
+        &self,
+        x_rows: &[f32],
+        m: usize,
+        out_rows: &mut [f32],
+    ) -> Result<SparseWDownStats, String> {
+        self.as_view().sparse_matmul_into_batch(x_rows, m, out_rows)
     }
 }

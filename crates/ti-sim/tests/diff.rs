@@ -3,8 +3,8 @@
 use ti_sim::harness::SimConfig;
 use ti_sim::{
     diff_cpu, diff_dsv41, diff_engram, diff_ergo, diff_glm53, diff_hy4, diff_inkling2, diff_lora,
-    diff_muse, diff_nemochonk, diff_qwen4, diff_roofline_cuda, hy41_gguf_oracle, nemosand_oracle,
-    ortho_proj_oracle, router_steer_oracle, wave_a10_oracle,
+    diff_muse, diff_nemochonk, diff_qwen4, diff_roofline_cuda, hy41_gguf_oracle, nemochonk_oracle,
+    nemosand_oracle, ortho_proj_oracle, ptxgen_oracle, router_steer_oracle, wave_a10_oracle,
 };
 
 #[test]
@@ -171,6 +171,22 @@ fn diff_wave_a10_suite() {
 fn diff_hy41_gguf_suite() {
     let cfg = SimConfig::from_env();
     if let Err(err) = hy41_gguf_oracle::run(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_nemochonk_col_wdown_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = nemochonk_oracle::run(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_ptxgen_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = ptxgen_oracle::run(&cfg) {
         panic!("{err}");
     }
 }

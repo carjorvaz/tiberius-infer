@@ -17,9 +17,9 @@ use super::holdback::{
 };
 use super::parser::{
     begin_sse, extract_text_content, parse_anthropic_role, parse_anthropic_thinking_budget,
-    parse_decensor_strength, parse_engram_alpha, parse_lora_scale, parse_priority,
-    parse_router_steer_strength, parse_sampling_checked, send_sse_event, write_json_error,
-    write_response, HttpRequest,
+    parse_contrastive_beta, parse_decensor_strength, parse_engram_alpha, parse_lora_scale,
+    parse_priority, parse_router_steer_strength, parse_sampling_checked, send_sse_event,
+    write_json_error, write_response, HttpRequest,
 };
 use super::server::DisconnectProbe;
 use super::{DISCONNECT_POLL_INTERVAL, SSE_KEEPALIVE_INTERVAL};
@@ -785,10 +785,16 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
     };
     let stream = matches!(root.get("stream"), Some(JVal::Bool(true)));
     let priority = parse_priority(&root, req);
-    let sampling = match parse_sampling_checked(&root, &engine.tokenizer.stop_tokens) {
+    let explicit_contrastive_beta = match parse_contrastive_beta(&root) {
+        Ok(b) => b,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
+    let mut sampling = match parse_sampling_checked(&root, &engine.tokenizer.stop_tokens) {
         Ok(s) => s,
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
     };
+    sampling.contrastive_beta =
+        explicit_contrastive_beta.unwrap_or_else(|| engine.default_contrastive_beta());
 
     let prompt_tokens = engine.encode_chat_prompt_cached(&messages, &tools, effort, true);
     let input_tokens = prompt_tokens.len();

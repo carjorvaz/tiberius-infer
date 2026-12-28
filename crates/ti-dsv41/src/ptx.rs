@@ -1,9 +1,18 @@
+use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use ti_cuda::ffi::CUdeviceptr;
 pub use ti_cuda::ptx::audit_ptx_sm75;
-use ti_cuda::{CudaFunction, CudaModule, CudaStream, MAX_CTA_SMEM_BYTES};
-use ti_format::gguf::GgmlType;
+use ti_cuda::ptxgen_bridge::emit_and_load_ptxgen_module;
+use ti_cuda::{CudaBuffer, CudaContext, CudaFunction, CudaModule, CudaStream, MAX_CTA_SMEM_BYTES};
+use ti_format::gguf::{GgmlType, GgufModel};
+use ti_ptxgen::SM75_SM_COUNT;
+
+use crate::config::{
+    build_non_bos_guarded_bias, compute_dsv41_non_bos_guard_gguf_sha256,
+    dsv41_non_bos_guard_split_runs, Dsv41Config, Dsv41NonBosGuardPolicy,
+};
 
 pub const DSV41_CUDA_SRC: &str = concat!(
     include_str!("../kernels/dsv41_sm75/common_dense.cuh"),
@@ -68,6 +77,9 @@ pub const DSV41_K_LM_HEAD_SHORTLIST_Q4_0: &str = "k_dsv41_lm_head_shortlist_q4_0
 pub const DSV41_K_LM_HEAD_SHORTLIST_F16: &str = "k_dsv41_lm_head_shortlist_f16";
 pub const DSV41_K_LM_HEAD_SHORTLIST_BF16: &str = "k_dsv41_lm_head_shortlist_bf16";
 pub const DSV41_K_LM_HEAD_SHORTLIST_F32: &str = "k_dsv41_lm_head_shortlist_f32";
+
+pub const DSV41_PTXGEN_K_HFUSED_MLA_Q8_0: &str = "k_ptxgen_dsv41_hfused_mla_q8_0";
+pub const DSV41_PTXGEN_K_MOE_IQ2_XXS_SOA16: &str = "k_ptxgen_dsv41_moe_iq2_xxs_soa16";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dsv41KernelSmemSpec {
@@ -222,6 +234,255 @@ fn to_u32_nonzero(v: usize, label: &str) -> Result<u32, String> {
         return Err(format!("CUDA grid dim {label} must be > 0"));
     }
     u32::try_from(v).map_err(|_| format!("CUDA grid dim {label}={v} exceeds u32::MAX"))
+}
+
+#[inline]
+fn to_u32(v: usize, label: &str) -> Result<u32, String> {
+    u32::try_from(v).map_err(|_| format!("CUDA arg {label}={v} exceeds u32::MAX"))
+}
+
+fn format_sha256_hex(hash: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in hash {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub struct Dsv41PtxGenKernels {
+    _module: CudaModule,
+    pub hfused_mla_q8_0: CudaFunction,
+    pub moe_iq2_xxs_soa16: CudaFunction,
+}
+
+impl Dsv41PtxGenKernels {
+    pub fn load(ctx: &CudaContext) -> Result<Self, String> {
+        let ptx_mod = ti_ptxgen::emit_dsv41_builtin_module()
+            .map_err(|e| format!("ti-ptxgen dsv41 module emit failed: {e}"))?;
+        let module = emit_and_load_ptxgen_module(ctx, &ptx_mod)?;
+        let hfused_mla_q8_0 = module.function(DSV41_PTXGEN_K_HFUSED_MLA_Q8_0)?;
+        let moe_iq2_xxs_soa16 = module.function(DSV41_PTXGEN_K_MOE_IQ2_XXS_SOA16)?;
+        Ok(Self {
+            _module: module,
+            hfused_mla_q8_0,
+            moe_iq2_xxs_soa16,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hfused_mla_q8_0(
+        &self,
+        w_qa: CUdeviceptr,
+        w_kva: CUdeviceptr,
+        w_ki: CUdeviceptr,
+        w_is: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y_qa: CUdeviceptr,
+        y_kva: CUdeviceptr,
+        y_ki: CUdeviceptr,
+        y_is: CUdeviceptr,
+        n_qa: usize,
+        n_kva: usize,
+        n_ki: usize,
+        n_is: usize,
+        m: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || k == 0 || (n_qa == 0 && n_kva == 0 && n_ki == 0 && n_is == 0) {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!(
+                "dsv41 ptxgen hfused_mla_q8_0 requires k % 32 == 0, got k={k}"
+            ));
+        }
+        let mut wqa_p = w_qa;
+        let mut wkva_p = w_kva;
+        let mut wki_p = w_ki;
+        let mut wis_p = w_is;
+        let mut x_p = x_q8;
+        let mut yqa_p = y_qa;
+        let mut ykva_p = y_kva;
+        let mut yki_p = y_ki;
+        let mut yis_p = y_is;
+        let mut nqa_u = to_u32(n_qa, "n_qa")?;
+        let mut nkva_u = to_u32(n_kva, "n_kva")?;
+        let mut nki_u = to_u32(n_ki, "n_ki")?;
+        let mut nis_u = to_u32(n_is, "n_is")?;
+        let mut m_u = to_u32(m, "m")?;
+        let mut k_u = to_u32(k, "k")?;
+        let mut params = [
+            &mut wqa_p as *mut u64 as *mut c_void,
+            &mut wkva_p as *mut u64 as *mut c_void,
+            &mut wki_p as *mut u64 as *mut c_void,
+            &mut wis_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut yqa_p as *mut u64 as *mut c_void,
+            &mut ykva_p as *mut u64 as *mut c_void,
+            &mut yki_p as *mut u64 as *mut c_void,
+            &mut yis_p as *mut u64 as *mut c_void,
+            &mut nqa_u as *mut u32 as *mut c_void,
+            &mut nkva_u as *mut u32 as *mut c_void,
+            &mut nki_u as *mut u32 as *mut c_void,
+            &mut nis_u as *mut u32 as *mut c_void,
+            &mut m_u as *mut u32 as *mut c_void,
+            &mut k_u as *mut u32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_ptxgen_dsv41_hfused_mla_q8_0 ABI and k % 32 == 0 is validated.
+        unsafe {
+            self.hfused_mla_q8_0
+                .launch((SM75_SM_COUNT, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+}
+
+pub struct Dsv41NonBosGuardDevice {
+    active: bool,
+    checkpoint_sha256: Option<[u8; 32]>,
+    dev_biases: BTreeMap<usize, CudaBuffer>,
+    host_biases: BTreeMap<usize, Vec<f32>>,
+}
+
+impl Dsv41NonBosGuardDevice {
+    pub fn disabled() -> Self {
+        Self {
+            active: false,
+            checkpoint_sha256: None,
+            dev_biases: BTreeMap::new(),
+            host_biases: BTreeMap::new(),
+        }
+    }
+
+    pub fn init_from_model(
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        model: &GgufModel,
+        cfg: &Dsv41Config,
+        host_exp_probs_b: &[Vec<f32>],
+        policy: Dsv41NonBosGuardPolicy,
+    ) -> Result<Self, String> {
+        if !policy.enabled {
+            return Ok(Self::disabled());
+        }
+        let hash = compute_dsv41_non_bos_guard_gguf_sha256(model, cfg)?;
+        if !policy.is_checkpoint_authorized(hash) {
+            eprintln!(
+                "[ti-dsv41] TI_DSV41_NON_BOS_GUARD skipped: checkpoint gate SHA-256 {} not authorized",
+                format_sha256_hex(hash)
+            );
+            return Ok(Self {
+                active: false,
+                checkpoint_sha256: Some(hash),
+                dev_biases: BTreeMap::new(),
+                host_biases: BTreeMap::new(),
+            });
+        }
+        let mut dev_biases = BTreeMap::new();
+        let mut host_biases = BTreeMap::new();
+        for (il, orig) in host_exp_probs_b.iter().enumerate() {
+            if let Some(guarded) = build_non_bos_guarded_bias(il, orig) {
+                let buf = ctx.alloc_bytes(guarded.len().saturating_mul(4))?;
+                buf.upload_async(&guarded, stream)?;
+                dev_biases.insert(il, buf);
+                host_biases.insert(il, guarded);
+            }
+        }
+        stream.synchronize()?;
+        eprintln!(
+            "[ti-dsv41] TI_DSV41_NON_BOS_GUARD armed for checkpoint {} ({} guarded layers)",
+            format_sha256_hex(hash),
+            dev_biases.len()
+        );
+        Ok(Self {
+            active: !dev_biases.is_empty(),
+            checkpoint_sha256: Some(hash),
+            dev_biases,
+            host_biases,
+        })
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn checkpoint_sha256(&self) -> Option<[u8; 32]> {
+        self.checkpoint_sha256
+    }
+
+    #[inline]
+    pub fn dev_bias_ptr(&self, layer_idx: usize) -> Option<CUdeviceptr> {
+        self.dev_biases.get(&layer_idx).map(CudaBuffer::as_device_ptr)
+    }
+
+    #[inline]
+    pub fn host_bias(&self, layer_idx: usize) -> Option<&[f32]> {
+        self.host_biases.get(&layer_idx).map(Vec::as_slice)
+    }
+}
+
+struct Dsv41NonBosBatchTracker {
+    positions: Vec<i32>,
+    has_bos: bool,
+    mixed_bos: bool,
+}
+
+impl Dsv41NonBosBatchTracker {
+    fn new() -> Self {
+        Self {
+            positions: Vec::new(),
+            has_bos: false,
+            mixed_bos: false,
+        }
+    }
+
+    fn set_contiguous(&mut self, start_pos: usize, nt: usize) -> (bool, bool) {
+        self.positions.clear();
+        self.positions.reserve(nt);
+        for i in 0..nt {
+            self.positions.push((start_pos.saturating_add(i)) as i32);
+        }
+        self.has_bos = start_pos == 0 && nt > 0;
+        self.mixed_bos = start_pos == 0 && nt > 1;
+        (self.has_bos, self.mixed_bos)
+    }
+
+    fn set_positions(&mut self, positions: &[i32]) -> (bool, bool) {
+        self.positions.clear();
+        self.positions.extend_from_slice(positions);
+        let mut any_bos = false;
+        let mut any_non_bos = false;
+        for &p in positions {
+            if p == 0 {
+                any_bos = true;
+            } else {
+                any_non_bos = true;
+            }
+        }
+        self.has_bos = any_bos;
+        self.mixed_bos = any_bos && any_non_bos;
+        (self.has_bos, self.mixed_bos)
+    }
+
+    #[inline]
+    fn row_is_non_bos(&self, row: usize) -> bool {
+        self.positions.get(row).copied().map_or(true, |p| p != 0)
+    }
+
+    fn subchunk_runs(&self, sub0: usize, sub_m: usize) -> Vec<(usize, usize, bool)> {
+        if sub_m == 0 {
+            return Vec::new();
+        }
+        if sub0.saturating_add(sub_m) <= self.positions.len() {
+            dsv41_non_bos_guard_split_runs(&self.positions[sub0..sub0 + sub_m])
+        } else {
+            vec![(0, sub_m, true)]
+        }
+    }
 }
 
 #[inline]
@@ -737,6 +998,9 @@ pub struct Dsv41CompactShortlistPtx {
     pub lm_head_shortlist_f16: CudaFunction,
     pub lm_head_shortlist_bf16: CudaFunction,
     pub lm_head_shortlist_f32: CudaFunction,
+    ptxgen: OnceCell<Option<Dsv41PtxGenKernels>>,
+    non_bos_guard: OnceCell<Dsv41NonBosGuardDevice>,
+    non_bos_batch: RefCell<Dsv41NonBosBatchTracker>,
 }
 
 impl Dsv41CompactShortlistPtx {
@@ -758,7 +1022,132 @@ impl Dsv41CompactShortlistPtx {
             lm_head_shortlist_f16: module.function(DSV41_K_LM_HEAD_SHORTLIST_F16)?,
             lm_head_shortlist_bf16: module.function(DSV41_K_LM_HEAD_SHORTLIST_BF16)?,
             lm_head_shortlist_f32: module.function(DSV41_K_LM_HEAD_SHORTLIST_F32)?,
+            ptxgen: OnceCell::new(),
+            non_bos_guard: OnceCell::new(),
+            non_bos_batch: RefCell::new(Dsv41NonBosBatchTracker::new()),
         })
+    }
+
+    pub fn ensure_ptxgen(
+        &self,
+        ctx: &CudaContext,
+        enable_ptxgen: bool,
+    ) -> Result<Option<&Dsv41PtxGenKernels>, String> {
+        if !enable_ptxgen {
+            return Ok(None);
+        }
+        if let Some(opt) = self.ptxgen.get() {
+            return Ok(opt.as_ref());
+        }
+        let loaded = Dsv41PtxGenKernels::load(ctx)?;
+        let _ = self.ptxgen.set(Some(loaded));
+        Ok(self.ptxgen.get().and_then(|opt| opt.as_ref()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ptxgen_hfused_mla_q8_0(
+        &self,
+        ctx: &CudaContext,
+        enable_ptxgen: bool,
+        w_qa: CUdeviceptr,
+        w_kva: CUdeviceptr,
+        w_ki: CUdeviceptr,
+        w_is: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y_qa: CUdeviceptr,
+        y_kva: CUdeviceptr,
+        y_ki: CUdeviceptr,
+        y_is: CUdeviceptr,
+        n_qa: usize,
+        n_kva: usize,
+        n_ki: usize,
+        n_is: usize,
+        m: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<bool, String> {
+        let Some(g) = self.ensure_ptxgen(ctx, enable_ptxgen)? else {
+            return Ok(false);
+        };
+        g.hfused_mla_q8_0(
+            w_qa, w_kva, w_ki, w_is, x_q8, y_qa, y_kva, y_ki, y_is, n_qa, n_kva, n_ki, n_is, m, k,
+            stream,
+        )?;
+        Ok(true)
+    }
+
+    pub fn ensure_non_bos_guard(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        model: &GgufModel,
+        cfg: &Dsv41Config,
+        host_exp_probs_b: &[Vec<f32>],
+        policy: Dsv41NonBosGuardPolicy,
+    ) -> Result<bool, String> {
+        if let Some(dev) = self.non_bos_guard.get() {
+            return Ok(dev.is_active());
+        }
+        let dev = Dsv41NonBosGuardDevice::init_from_model(
+            ctx,
+            stream,
+            model,
+            cfg,
+            host_exp_probs_b,
+            policy,
+        )?;
+        let active = dev.is_active();
+        let _ = self.non_bos_guard.set(dev);
+        Ok(active)
+    }
+
+    #[inline]
+    pub fn non_bos_guard_active(&self) -> bool {
+        self.non_bos_guard
+            .get()
+            .is_some_and(Dsv41NonBosGuardDevice::is_active)
+    }
+
+    #[inline]
+    pub fn non_bos_guard_checkpoint_sha256(&self) -> Option<[u8; 32]> {
+        self.non_bos_guard
+            .get()
+            .and_then(Dsv41NonBosGuardDevice::checkpoint_sha256)
+    }
+
+    pub fn set_non_bos_batch_contiguous(&self, start_pos: usize, nt: usize) -> (bool, bool) {
+        self.non_bos_batch
+            .borrow_mut()
+            .set_contiguous(start_pos, nt)
+    }
+
+    pub fn set_non_bos_batch_positions(&self, positions: &[i32]) -> (bool, bool) {
+        self.non_bos_batch.borrow_mut().set_positions(positions)
+    }
+
+    #[inline]
+    pub fn non_bos_guarded_bias_dev(&self, layer_idx: usize) -> Option<CUdeviceptr> {
+        let dev = self.non_bos_guard.get()?;
+        if !dev.is_active() {
+            return None;
+        }
+        dev.dev_bias_ptr(layer_idx)
+    }
+
+    #[inline]
+    pub fn non_bos_bias_host_for_row(&self, layer_idx: usize, row_idx: usize) -> Option<&[f32]> {
+        let dev = self.non_bos_guard.get()?;
+        if !dev.is_active() {
+            return None;
+        }
+        if !self.non_bos_batch.borrow().row_is_non_bos(row_idx) {
+            return None;
+        }
+        dev.host_bias(layer_idx)
+    }
+
+    pub fn non_bos_subchunk_runs(&self, sub0: usize, sub_m: usize) -> Vec<(usize, usize, bool)> {
+        self.non_bos_batch.borrow().subchunk_runs(sub0, sub_m)
     }
 
     #[inline]

@@ -6059,6 +6059,15 @@ pub fn run_miri_wave_a11_hy41_gguf(seed: u64) -> Result<(u64, u64), SimFailure> 
     Ok((checks, digest))
 }
 
+pub fn run_miri_wave_a12_ptxgen_and_col_wdown(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    let (c_ptx, d_ptx) = crate::ptxgen_oracle::run_miri_wave_a12_ptxgen(seed)?;
+    let (c_col, d_col) = crate::nemochonk_oracle::run_miri_nemochonk_col_wdown(seed)?;
+    fold_digest(&mut digest, d_ptx);
+    fold_digest(&mut digest, d_col);
+    Ok((c_ptx + c_col, digest))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(8) };
@@ -6076,6 +6085,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c9, d9) = run_miri_wave_a9_nemosand_and_steer(seed)?;
         let (c10, d10) = run_miri_wave_a10_mailbox_and_hist(seed)?;
         let (c11, d11) = run_miri_wave_a11_hy41_gguf(seed)?;
+        let (c12, d12) = run_miri_wave_a12_ptxgen_and_col_wdown(seed)?;
         let mut combined = 0u64;
         fold_digest(&mut combined, d1);
         fold_digest(&mut combined, d2);
@@ -6088,12 +6098,13 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut combined, d9);
         fold_digest(&mut combined, d10);
         fold_digest(&mut combined, d11);
+        fold_digest(&mut combined, d12);
         if first_digest.is_none() {
             first_digest = Some((seed, combined));
         }
         report.seeds_run += 1;
         report.ticks_total += 64;
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12;
     }
 
     if let Some((seed0, exp_digest)) = first_digest {
@@ -6108,6 +6119,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r9) = run_miri_wave_a9_nemosand_and_steer(seed0)?;
         let (_, r10) = run_miri_wave_a10_mailbox_and_hist(seed0)?;
         let (_, r11) = run_miri_wave_a11_hy41_gguf(seed0)?;
+        let (_, r12) = run_miri_wave_a12_ptxgen_and_col_wdown(seed0)?;
         let mut replay = 0u64;
         fold_digest(&mut replay, r1);
         fold_digest(&mut replay, r2);
@@ -6120,6 +6132,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut replay, r9);
         fold_digest(&mut replay, r10);
         fold_digest(&mut replay, r11);
+        fold_digest(&mut replay, r12);
         check_invariant(
             SUITE,
             "deterministic_replay",

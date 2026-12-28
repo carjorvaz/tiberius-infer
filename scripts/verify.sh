@@ -655,6 +655,56 @@ run_ptx_compile_and_audit() {
   printf '%d\n' "$(( $(date +%s) - t0 ))" > "${VERIFY_TMP}/ptx_elapsed.txt"
 }
 
+run_ptxgen_audit() {
+  local target_dir="$1"
+  local tune_bin="${target_dir}/ti-ptxgen-tune"
+  if [[ ! -x "$tune_bin" ]]; then
+    return 0
+  fi
+  local ptx_root="${TI_PTX_CACHE_DIR:-$ROOT/ptx_out}"
+  local gen_dir="${ptx_root}/gen"
+  mkdir -p "$gen_dir"
+  rm -f "${gen_dir}"/*.ptx
+  if ! "$tune_bin" --dump-ptx "$gen_dir"; then
+    echo "ERROR: ti-ptxgen-tune --dump-ptx ${gen_dir} failed" >&2
+    return 1
+  fi
+  local gen_files=()
+  local gp
+  while IFS= read -r gp; do
+    [[ -n "$gp" ]] && gen_files+=("$gp")
+  done < <(find "$gen_dir" -maxdepth 1 -type f -name '*.ptx' | LC_ALL=C sort)
+  if ((${#gen_files[@]} == 0)); then
+    echo "ERROR: ti-ptxgen-tune --dump-ptx emitted 0 .ptx files in ${gen_dir}" >&2
+    return 1
+  fi
+  "$PYTHON_BIN" scripts/ptx_audit.py --audit-ptx "${gen_files[@]}" || return 1
+  local ptxas_bin=""
+  if command -v ptxas >/dev/null 2>&1; then
+    ptxas_bin="$(command -v ptxas)"
+  elif [[ -n "${CUDA_HOME:-}" && -x "${CUDA_HOME}/bin/ptxas" ]]; then
+    ptxas_bin="${CUDA_HOME}/bin/ptxas"
+  fi
+  if [[ -n "$ptxas_bin" ]]; then
+    "$PYTHON_BIN" scripts/ptx_audit.py --audit-spills "${gen_files[@]}" || return 1
+    local cuobjdump_bin=""
+    if command -v cuobjdump >/dev/null 2>&1; then
+      cuobjdump_bin="$(command -v cuobjdump)"
+    elif [[ -n "${CUDA_HOME:-}" && -x "${CUDA_HOME}/bin/cuobjdump" ]]; then
+      cuobjdump_bin="${CUDA_HOME}/bin/cuobjdump"
+    fi
+    if [[ -n "$cuobjdump_bin" ]]; then
+      "$PYTHON_BIN" scripts/ptx_audit.py --audit-sass-ur "${gen_files[@]}" || return 1
+    else
+      echo "  WARN: cuobjdump not found on PATH or CUDA_HOME/bin; skipping --audit-sass-ur on ti-ptxgen PTX (--audit-ptx & --audit-spills PASSED)"
+    fi
+  elif [[ "$RUN_FULL" -eq 1 ]]; then
+    echo "ERROR: ptxas not found on PATH or CUDA_HOME/bin for --full ti-ptxgen spill audit" >&2
+    return 1
+  fi
+  return 0
+}
+
 run_static_parallel
 
 if [[ "$STATIC_ONLY" -eq 1 ]]; then
@@ -742,12 +792,19 @@ if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
 
     VBMI_FAIL=0
     T_VBMI_ELAPSED=0
+    PTXGEN_FAIL=0
+    T_PTXGEN_ELAPSED=0
     if [[ "$RUST_BUILD_FAIL" -eq 0 ]]; then
       T_VBMI_START="$(date +%s)"
       if ! "$PYTHON_BIN" scripts/ptx_audit.py --root "$ROOT" --audit-vbmi-workspace "$BUILD_TARGET_DIR"; then
         VBMI_FAIL=1
       fi
       T_VBMI_ELAPSED="$(( $(date +%s) - T_VBMI_START ))"
+      T_PTXGEN_START="$(date +%s)"
+      if ! run_ptxgen_audit "$BUILD_TARGET_DIR"; then
+        PTXGEN_FAIL=1
+      fi
+      T_PTXGEN_ELAPSED="$(( $(date +%s) - T_PTXGEN_START ))"
     fi
 
     PTX_FAIL=0
@@ -762,8 +819,8 @@ if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
       PTX_ELAPSED="$(cat "${VERIFY_TMP}/ptx_elapsed.txt")"
     fi
 
-    printf '[verify.sh] [timing] build=%ds vbmi_audit=%ds ptx_bg=%ds\n' "$T_BUILD_ELAPSED" "$T_VBMI_ELAPSED" "$PTX_ELAPSED"
-    if [[ "$RUST_BUILD_FAIL" -ne 0 || "$VBMI_FAIL" -ne 0 || "$PTX_FAIL" -ne 0 ]]; then
+    printf '[verify.sh] [timing] build=%ds vbmi_audit=%ds ptxgen_audit=%ds ptx_bg=%ds\n' "$T_BUILD_ELAPSED" "$T_VBMI_ELAPSED" "$T_PTXGEN_ELAPSED" "$PTX_ELAPSED"
+    if [[ "$RUST_BUILD_FAIL" -ne 0 || "$VBMI_FAIL" -ne 0 || "$PTXGEN_FAIL" -ne 0 || "$PTX_FAIL" -ne 0 ]]; then
       exit 1
     fi
   else

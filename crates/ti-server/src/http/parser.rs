@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ti_format::json::JVal;
-use ti_sched::{Priority, SamplingParams};
+use ti_sched::{Priority, SamplingParams, CONTRASTIVE_BETA_MAX};
 
 use crate::tokenizer::{
     json_escape, jval_to_json, Hy4Tokenizer, ReasoningEffort, ToolCall, ToolSpec,
@@ -20,6 +20,7 @@ pub const ENGRAM_ALPHA_MIN: f32 = ti_format::ortho_proj::ENGRAM_ALPHA_MIN;
 pub const ENGRAM_ALPHA_MAX: f32 = ti_format::ortho_proj::ENGRAM_ALPHA_MAX;
 pub const ROUTER_STEER_STRENGTH_MIN: f32 = ti_format::router_steer::ROUTER_STEER_STRENGTH_MIN;
 pub const ROUTER_STEER_STRENGTH_MAX: f32 = ti_format::router_steer::ROUTER_STEER_STRENGTH_MAX;
+pub const CONTRASTIVE_BETA_MIN: f32 = 0.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpParseError {
@@ -553,17 +554,51 @@ fn parse_sampling_base(
         repetition_penalty: penalties.repetition_penalty,
         presence_penalty: penalties.presence_penalty,
         frequency_penalty: penalties.frequency_penalty,
+        contrastive_beta: 0.0,
     }
+}
+
+pub fn parse_contrastive_beta(root: &JVal) -> Result<Option<f32>, String> {
+    let Some(v) = root.get("contrastive_beta") else {
+        return Ok(None);
+    };
+    if matches!(v, JVal::Null) {
+        return Ok(None);
+    }
+    let raw = v
+        .as_f64()
+        .map_err(|_| "contrastive_beta: expected a finite number".to_string())?;
+    if !raw.is_finite()
+        || raw < (CONTRASTIVE_BETA_MIN as f64)
+        || raw > (CONTRASTIVE_BETA_MAX as f64)
+    {
+        return Err(format!(
+            "contrastive_beta: must be finite and within {CONTRASTIVE_BETA_MIN}..={CONTRASTIVE_BETA_MAX}"
+        ));
+    }
+    let val = raw as f32;
+    if !val.is_finite() || !(CONTRASTIVE_BETA_MIN..=CONTRASTIVE_BETA_MAX).contains(&val) {
+        return Err(format!(
+            "contrastive_beta: must be finite and within {CONTRASTIVE_BETA_MIN}..={CONTRASTIVE_BETA_MAX}"
+        ));
+    }
+    Ok(Some(if val == 0.0 { 0.0 } else { val }))
 }
 
 pub fn parse_sampling_checked(root: &JVal, stop_tokens: &[i32]) -> Result<SamplingParams, String> {
     let penalties = parse_sampling_penalties(root)?;
-    Ok(parse_sampling_base(root, stop_tokens, penalties))
+    let contrastive_beta = parse_contrastive_beta(root)?.unwrap_or(0.0);
+    let mut sp = parse_sampling_base(root, stop_tokens, penalties);
+    sp.contrastive_beta = contrastive_beta;
+    Ok(sp)
 }
 
 pub fn parse_sampling(root: &JVal, stop_tokens: &[i32]) -> SamplingParams {
     let penalties = parse_sampling_penalties(root).unwrap_or_default();
-    parse_sampling_base(root, stop_tokens, penalties)
+    let contrastive_beta = parse_contrastive_beta(root).ok().flatten().unwrap_or(0.0);
+    let mut sp = parse_sampling_base(root, stop_tokens, penalties);
+    sp.contrastive_beta = contrastive_beta;
+    sp
 }
 
 pub fn parse_lora_scale(root: &JVal) -> Result<Option<f32>, String> {

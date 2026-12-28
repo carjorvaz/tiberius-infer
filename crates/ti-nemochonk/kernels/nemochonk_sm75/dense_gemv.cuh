@@ -647,6 +647,249 @@ __device__ __forceinline__ void nc_gemv_f32_row_impl(
     }
 }
 
+__device__ __forceinline__ void nc_q4k_scale_min_u32(
+    int j,
+    uint32_t sc0,
+    uint32_t sc1,
+    uint32_t sc2,
+    uint8_t& sc,
+    uint8_t& mn
+) {
+    if (j < 4) {
+        const int sh = j << 3;
+        sc = (uint8_t)((sc0 >> sh) & 63u);
+        mn = (uint8_t)((sc1 >> sh) & 63u);
+    } else {
+        const int sh = (j - 4) << 3;
+        const uint8_t b_lo = (uint8_t)((sc2 >> sh) & 0xffu);
+        const uint8_t b_hi_d = (uint8_t)((sc0 >> sh) & 0xffu);
+        const uint8_t b_hi_m = (uint8_t)((sc1 >> sh) & 0xffu);
+        sc = (uint8_t)((b_lo & 0x0fu) | ((b_hi_d >> 6) << 4));
+        mn = (uint8_t)((b_lo >> 4) | ((b_hi_m >> 6) << 4));
+    }
+}
+
+template<int MC>
+__device__ __forceinline__ void nc_gemv_col_q8_0_sparse_impl(
+    const uint8_t* __restrict__ W_col,
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ union_mask,
+    float* __restrict__ Y,
+    int r,
+    int N,
+    int K
+) {
+    const int nb_cols = K >> 5;
+    const size_t group_bytes = (size_t)N * 34u;
+    const size_t scale_bytes = (size_t)N * 2u;
+    float tot[MC];
+    #pragma unroll
+    for (int m = 0; m < MC; ++m) {
+        tot[m] = 0.0f;
+    }
+
+    for (int bg = 0; bg < nb_cols; ++bg) {
+        uint32_t um = __ldg(union_mask + bg);
+        if (um == 0u) {
+            continue;
+        }
+        const uint8_t* grp = W_col + (size_t)bg * group_bytes;
+        const float dw = nc_load_f16_as_f32_ldg(grp + (size_t)r * 2u);
+        const int8_t* cols_data = reinterpret_cast<const int8_t*>(grp + scale_bytes);
+        float grp_acc[MC];
+        #pragma unroll
+        for (int m = 0; m < MC; ++m) {
+            grp_acc[m] = 0.0f;
+        }
+        const int k_base = bg << 5;
+        while (um != 0u) {
+            const int c = __ffs((int)um) - 1;
+            um &= (um - 1u);
+            const float wv = (float)__ldg(cols_data + (size_t)c * (size_t)N + r);
+            const int k = k_base + c;
+            #pragma unroll
+            for (int m = 0; m < MC; ++m) {
+                const float xv = __ldg(X + (size_t)m * (size_t)K + k);
+                grp_acc[m] = fmaf(wv, xv, grp_acc[m]);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < MC; ++m) {
+            tot[m] = fmaf(dw, grp_acc[m], tot[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MC; ++m) {
+        Y[(size_t)m * (size_t)N + r] = tot[m];
+    }
+}
+
+template<int MC>
+__device__ __forceinline__ void nc_gemv_col_q4_k_sparse_impl(
+    const uint8_t* __restrict__ W_col,
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ union_mask,
+    const float* __restrict__ sum_y_sub,
+    float* __restrict__ Y,
+    int row_lo,
+    int row_hi,
+    bool has_hi,
+    size_t byte_off,
+    size_t col_nb,
+    int N,
+    int K
+) {
+    const int nsb = K >> 8;
+    const int nb32 = K >> 5;
+    const size_t hdr_bytes = (size_t)N * 16u;
+    const size_t sb_bytes = hdr_bytes + 256u * col_nb;
+
+    float tot_lo[MC];
+    float tot_hi[MC];
+    #pragma unroll
+    for (int m = 0; m < MC; ++m) {
+        tot_lo[m] = 0.0f;
+        tot_hi[m] = 0.0f;
+    }
+
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int bg0 = sb << 3;
+        uint32_t sb_any = 0u;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sb_any |= __ldg(union_mask + bg0 + j);
+        }
+        if (sb_any == 0u) {
+            continue;
+        }
+        const uint8_t* grp = W_col + (size_t)sb * sb_bytes;
+        const uint32_t* p_ddmin = reinterpret_cast<const uint32_t*>(grp);
+        const uint32_t* p_sc0 = p_ddmin + (size_t)N;
+        const uint32_t* p_sc1 = p_sc0 + (size_t)N;
+        const uint32_t* p_sc2 = p_sc1 + (size_t)N;
+
+        const uint32_t dd_lo = __ldg(p_ddmin + row_lo);
+        const float d_lo = __half2float(__ushort_as_half((uint16_t)(dd_lo & 0xffffu)));
+        const float dmin_lo = __half2float(__ushort_as_half((uint16_t)(dd_lo >> 16)));
+        const uint32_t sc0_lo = __ldg(p_sc0 + row_lo);
+        const uint32_t sc1_lo = __ldg(p_sc1 + row_lo);
+        const uint32_t sc2_lo = __ldg(p_sc2 + row_lo);
+
+        float d_hi = 0.0f;
+        float dmin_hi = 0.0f;
+        uint32_t sc0_hi = 0u;
+        uint32_t sc1_hi = 0u;
+        uint32_t sc2_hi = 0u;
+        if (has_hi) {
+            const uint32_t dd_hi = __ldg(p_ddmin + row_hi);
+            d_hi = __half2float(__ushort_as_half((uint16_t)(dd_hi & 0xffffu)));
+            dmin_hi = __half2float(__ushort_as_half((uint16_t)(dd_hi >> 16)));
+            sc0_hi = __ldg(p_sc0 + row_hi);
+            sc1_hi = __ldg(p_sc1 + row_hi);
+            sc2_hi = __ldg(p_sc2 + row_hi);
+        }
+        const uint8_t* cols_data = grp + hdr_bytes;
+
+        #pragma unroll 1
+        for (int j = 0; j < 8; ++j) {
+            uint32_t um = __ldg(union_mask + bg0 + j);
+            if (um == 0u) {
+                continue;
+            }
+            float grp_lo[MC];
+            float grp_hi[MC];
+            #pragma unroll
+            for (int m = 0; m < MC; ++m) {
+                grp_lo[m] = 0.0f;
+                grp_hi[m] = 0.0f;
+            }
+            const int c_sub_base = j << 5;
+            const int k_sub_base = (bg0 + j) << 5;
+            while (um != 0u) {
+                const int l = __ffs((int)um) - 1;
+                um &= (um - 1u);
+                const uint8_t packed = __ldg(cols_data + (size_t)(c_sub_base + l) * col_nb + byte_off);
+                const float w_lo = (float)(packed & 0x0fu);
+                const float w_hi = (float)(packed >> 4);
+                const int k = k_sub_base + l;
+                #pragma unroll
+                for (int m = 0; m < MC; ++m) {
+                    const float xv = __ldg(X + (size_t)m * (size_t)K + k);
+                    grp_lo[m] = fmaf(w_lo, xv, grp_lo[m]);
+                    grp_hi[m] = fmaf(w_hi, xv, grp_hi[m]);
+                }
+            }
+            uint8_t s_lo, m_lo;
+            nc_q4k_scale_min_u32(j, sc0_lo, sc1_lo, sc2_lo, s_lo, m_lo);
+            const float dl_lo = d_lo * (float)s_lo;
+            const float ml_lo = dmin_lo * (float)m_lo;
+            uint8_t s_hi = 0u, m_hi = 0u;
+            if (has_hi) {
+                nc_q4k_scale_min_u32(j, sc0_hi, sc1_hi, sc2_hi, s_hi, m_hi);
+            }
+            const float dl_hi = d_hi * (float)s_hi;
+            const float ml_hi = dmin_hi * (float)m_hi;
+            #pragma unroll
+            for (int m = 0; m < MC; ++m) {
+                const float sy = __ldg(sum_y_sub + (size_t)m * (size_t)nb32 + bg0 + j);
+                tot_lo[m] = fmaf(dl_lo, grp_lo[m], fmaf(-ml_lo, sy, tot_lo[m]));
+                tot_hi[m] = fmaf(dl_hi, grp_hi[m], fmaf(-ml_hi, sy, tot_hi[m]));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MC; ++m) {
+        Y[(size_t)m * (size_t)N + row_lo] = tot_lo[m];
+        if (has_hi) {
+            Y[(size_t)m * (size_t)N + row_hi] = tot_hi[m];
+        }
+    }
+}
+
+template<int MC>
+__device__ __forceinline__ void nc_gemv_col_bf16_sparse_impl(
+    const uint16_t* __restrict__ W_col,
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ union_mask,
+    float* __restrict__ Y,
+    int r,
+    int N,
+    int K
+) {
+    const int nb_cols = K >> 5;
+    float tot[MC];
+    #pragma unroll
+    for (int m = 0; m < MC; ++m) {
+        tot[m] = 0.0f;
+    }
+
+    for (int bg = 0; bg < nb_cols; ++bg) {
+        uint32_t um = __ldg(union_mask + bg);
+        if (um == 0u) {
+            continue;
+        }
+        const int k_base = bg << 5;
+        while (um != 0u) {
+            const int c = __ffs((int)um) - 1;
+            um &= (um - 1u);
+            const int k = k_base + c;
+            const float wv = nc_bf16_to_f32(__ldg(W_col + (size_t)k * (size_t)N + r));
+            #pragma unroll
+            for (int m = 0; m < MC; ++m) {
+                const float xv = __ldg(X + (size_t)m * (size_t)K + k);
+                tot[m] = fmaf(wv, xv, tot[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MC; ++m) {
+        Y[(size_t)m * (size_t)N + r] = tot[m];
+    }
+}
+
 extern "C" {
 
 __global__ void __launch_bounds__(256, 2) k_nc_gemv_bf16_f32(
@@ -1836,6 +2079,480 @@ __global__ void __launch_bounds__(256, 2) k_nc_lm_head_shortlist_f32(
             case 7: nc_gemv_f32_row_impl<7>(wr, xm, ym, idx, shortlist_n, K); break;
             default: nc_gemv_f32_row_impl<8>(wr, xm, ym, idx, shortlist_n, K); break;
         }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_nc_relu2_build_mask_f32(
+    const float* __restrict__ X,
+    uint32_t* __restrict__ mid_mask,
+    uint32_t* __restrict__ union_mask,
+    float* __restrict__ sum_y_sub,
+    int M,
+    int K
+) {
+    if (M <= 0 || K <= 0 || (K & 31) != 0) {
+        return;
+    }
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 5;
+    const int bg = (int)blockIdx.x * 8 + wid;
+    if (bg >= nb) {
+        return;
+    }
+    uint32_t um = 0u;
+    const bool want_sum = (sum_y_sub != nullptr);
+    const int k_col = (bg << 5) + lane;
+    for (int t = 0; t < M; ++t) {
+        const float v = __ldg(X + (size_t)t * (size_t)K + k_col);
+        const uint32_t mask = __ballot_sync(0xffffffffu, v != 0.0f);
+        if (lane == 0 && mid_mask != nullptr) {
+            mid_mask[(size_t)t * (size_t)nb + bg] = mask;
+        }
+        um |= mask;
+        if (want_sum) {
+            const float s = nc_warp_reduce_sum(v);
+            if (lane == 0) {
+                sum_y_sub[(size_t)t * (size_t)nb + bg] = s;
+            }
+        }
+    }
+    if (lane == 0) {
+        union_mask[bg] = um;
+    }
+}
+
+__global__ void __launch_bounds__(32, 8) k_nc_gemv_col_q8_0_sparse_f32(
+    const uint8_t* __restrict__ W_col,
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ union_mask,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int r = (int)blockIdx.x * 32 + (int)threadIdx.x;
+    if (r >= N || M <= 0 || M > 4 || K <= 0 || (K & 31) != 0) {
+        return;
+    }
+    switch (M) {
+        case 1: nc_gemv_col_q8_0_sparse_impl<1>(W_col, X, union_mask, Y, r, N, K); break;
+        case 2: nc_gemv_col_q8_0_sparse_impl<2>(W_col, X, union_mask, Y, r, N, K); break;
+        case 3: nc_gemv_col_q8_0_sparse_impl<3>(W_col, X, union_mask, Y, r, N, K); break;
+        default: nc_gemv_col_q8_0_sparse_impl<4>(W_col, X, union_mask, Y, r, N, K); break;
+    }
+}
+
+__global__ void __launch_bounds__(32, 4) k_nc_gemv_col_q8_0_sparse_m8_f32(
+    const uint8_t* __restrict__ W_col,
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ union_mask,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int r = (int)blockIdx.x * 32 + (int)threadIdx.x;
+    if (r >= N || M <= 0 || M > 8 || K <= 0 || (K & 31) != 0) {
+        return;
+    }
+    switch (M) {
+        case 5: nc_gemv_col_q8_0_sparse_impl<5>(W_col, X, union_mask, Y, r, N, K); break;
+        case 6: nc_gemv_col_q8_0_sparse_impl<6>(W_col, X, union_mask, Y, r, N, K); break;
+        case 7: nc_gemv_col_q8_0_sparse_impl<7>(W_col, X, union_mask, Y, r, N, K); break;
+        case 8: nc_gemv_col_q8_0_sparse_impl<8>(W_col, X, union_mask, Y, r, N, K); break;
+        case 1: nc_gemv_col_q8_0_sparse_impl<1>(W_col, X, union_mask, Y, r, N, K); break;
+        case 2: nc_gemv_col_q8_0_sparse_impl<2>(W_col, X, union_mask, Y, r, N, K); break;
+        case 3: nc_gemv_col_q8_0_sparse_impl<3>(W_col, X, union_mask, Y, r, N, K); break;
+        default: nc_gemv_col_q8_0_sparse_impl<4>(W_col, X, union_mask, Y, r, N, K); break;
+    }
+}
+
+__global__ void __launch_bounds__(32, 8) k_nc_gemv_col_q4_k_sparse_f32(
+    const uint8_t* __restrict__ W_col,
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ union_mask,
+    const float* __restrict__ sum_y_sub,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    if (M <= 0 || M > 4 || N <= 0 || K <= 0 || (K & 255) != 0) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int local_rblk = tid >> 4;
+    const int i = tid & 15;
+    const int r_blk = (int)blockIdx.x * 2 + local_rblk;
+    const int n_full_r32 = N >> 5;
+    const int rem_r = N & 31;
+    const int full_rows = n_full_r32 << 5;
+    const size_t col_nb = (size_t)n_full_r32 * 16u + (size_t)((rem_r + 1) >> 1);
+
+    int row_lo = 0;
+    int row_hi = 0;
+    bool has_lo = false;
+    bool has_hi = false;
+    size_t byte_off = 0u;
+    if (r_blk < n_full_r32) {
+        row_lo = r_blk * 32 + i;
+        row_hi = row_lo + 16;
+        byte_off = (size_t)r_blk * 16u + (size_t)i;
+        has_lo = true;
+        has_hi = true;
+    } else if (r_blk == n_full_r32 && rem_r > 0) {
+        const int n_pairs = (rem_r + 1) >> 1;
+        if (i < n_pairs) {
+            row_lo = full_rows + i * 2;
+            row_hi = row_lo + 1;
+            byte_off = (size_t)n_full_r32 * 16u + (size_t)i;
+            has_lo = true;
+            has_hi = (row_hi < N);
+        }
+    }
+    if (!has_lo) {
+        return;
+    }
+
+    switch (M) {
+        case 1:
+            nc_gemv_col_q4_k_sparse_impl<1>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        case 2:
+            nc_gemv_col_q4_k_sparse_impl<2>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        case 3:
+            nc_gemv_col_q4_k_sparse_impl<3>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        default:
+            nc_gemv_col_q4_k_sparse_impl<4>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+    }
+}
+
+__global__ void __launch_bounds__(32, 4) k_nc_gemv_col_q4_k_sparse_m8_f32(
+    const uint8_t* __restrict__ W_col,
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ union_mask,
+    const float* __restrict__ sum_y_sub,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    if (M <= 0 || M > 8 || N <= 0 || K <= 0 || (K & 255) != 0) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int local_rblk = tid >> 4;
+    const int i = tid & 15;
+    const int r_blk = (int)blockIdx.x * 2 + local_rblk;
+    const int n_full_r32 = N >> 5;
+    const int rem_r = N & 31;
+    const int full_rows = n_full_r32 << 5;
+    const size_t col_nb = (size_t)n_full_r32 * 16u + (size_t)((rem_r + 1) >> 1);
+
+    int row_lo = 0;
+    int row_hi = 0;
+    bool has_lo = false;
+    bool has_hi = false;
+    size_t byte_off = 0u;
+    if (r_blk < n_full_r32) {
+        row_lo = r_blk * 32 + i;
+        row_hi = row_lo + 16;
+        byte_off = (size_t)r_blk * 16u + (size_t)i;
+        has_lo = true;
+        has_hi = true;
+    } else if (r_blk == n_full_r32 && rem_r > 0) {
+        const int n_pairs = (rem_r + 1) >> 1;
+        if (i < n_pairs) {
+            row_lo = full_rows + i * 2;
+            row_hi = row_lo + 1;
+            byte_off = (size_t)n_full_r32 * 16u + (size_t)i;
+            has_lo = true;
+            has_hi = (row_hi < N);
+        }
+    }
+    if (!has_lo) {
+        return;
+    }
+
+    switch (M) {
+        case 5:
+            nc_gemv_col_q4_k_sparse_impl<5>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        case 6:
+            nc_gemv_col_q4_k_sparse_impl<6>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        case 7:
+            nc_gemv_col_q4_k_sparse_impl<7>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        case 8:
+            nc_gemv_col_q4_k_sparse_impl<8>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        case 1:
+            nc_gemv_col_q4_k_sparse_impl<1>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        case 2:
+            nc_gemv_col_q4_k_sparse_impl<2>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        case 3:
+            nc_gemv_col_q4_k_sparse_impl<3>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+        default:
+            nc_gemv_col_q4_k_sparse_impl<4>(W_col, X, union_mask, sum_y_sub, Y, row_lo, row_hi, has_hi, byte_off, col_nb, N, K);
+            break;
+    }
+}
+
+__global__ void __launch_bounds__(64, 8) k_nc_gemv_col_bf16_sparse_f32(
+    const uint16_t* __restrict__ W_col,
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ union_mask,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int r = (int)blockIdx.x * 64 + (int)threadIdx.x;
+    if (r >= N || M <= 0 || M > 4 || K <= 0 || (K & 31) != 0) {
+        return;
+    }
+    switch (M) {
+        case 1: nc_gemv_col_bf16_sparse_impl<1>(W_col, X, union_mask, Y, r, N, K); break;
+        case 2: nc_gemv_col_bf16_sparse_impl<2>(W_col, X, union_mask, Y, r, N, K); break;
+        case 3: nc_gemv_col_bf16_sparse_impl<3>(W_col, X, union_mask, Y, r, N, K); break;
+        default: nc_gemv_col_bf16_sparse_impl<4>(W_col, X, union_mask, Y, r, N, K); break;
+    }
+}
+
+__global__ void __launch_bounds__(64, 4) k_nc_gemv_col_bf16_sparse_m8_f32(
+    const uint16_t* __restrict__ W_col,
+    const float* __restrict__ X,
+    const uint32_t* __restrict__ union_mask,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int r = (int)blockIdx.x * 64 + (int)threadIdx.x;
+    if (r >= N || M <= 0 || M > 8 || K <= 0 || (K & 31) != 0) {
+        return;
+    }
+    switch (M) {
+        case 5: nc_gemv_col_bf16_sparse_impl<5>(W_col, X, union_mask, Y, r, N, K); break;
+        case 6: nc_gemv_col_bf16_sparse_impl<6>(W_col, X, union_mask, Y, r, N, K); break;
+        case 7: nc_gemv_col_bf16_sparse_impl<7>(W_col, X, union_mask, Y, r, N, K); break;
+        case 8: nc_gemv_col_bf16_sparse_impl<8>(W_col, X, union_mask, Y, r, N, K); break;
+        case 1: nc_gemv_col_bf16_sparse_impl<1>(W_col, X, union_mask, Y, r, N, K); break;
+        case 2: nc_gemv_col_bf16_sparse_impl<2>(W_col, X, union_mask, Y, r, N, K); break;
+        case 3: nc_gemv_col_bf16_sparse_impl<3>(W_col, X, union_mask, Y, r, N, K); break;
+        default: nc_gemv_col_bf16_sparse_impl<4>(W_col, X, union_mask, Y, r, N, K); break;
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) k_nc_dequant_q8_0_col_f16(
+    const uint8_t* __restrict__ W_col,
+    __half* __restrict__ dst_f16,
+    int row_start,
+    int tn,
+    int total_n,
+    int K
+) {
+    __shared__ int8_t s_q[32][33];
+    __shared__ float s_scale[32];
+
+    const int nb_cols = K >> 5;
+    const int bg = (int)blockIdx.y;
+    const int r_tile = (int)blockIdx.x;
+    const int r_loc_base = r_tile * 32;
+    if (tn <= 0 || total_n <= 0 || nb_cols <= 0 || (K & 31) != 0 || bg >= nb_cols || r_loc_base >= tn) {
+        return;
+    }
+    const int r_abs_base = row_start + r_loc_base;
+    const size_t group_bytes = (size_t)total_n * 34u;
+    const uint8_t* g = W_col + (size_t)bg * group_bytes;
+    const uint8_t* scales = g;
+    const int8_t* cols_data = reinterpret_cast<const int8_t*>(g + (size_t)total_n * 2u);
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int r_off = tid & 31;
+
+    if (tid < 32) {
+        const int rl = r_loc_base + tid;
+        s_scale[tid] = (rl < tn && r_abs_base + tid < total_n)
+            ? nc_load_f16_as_f32_ldg(scales + (size_t)(r_abs_base + tid) * 2u)
+            : 0.0f;
+    }
+    if (r_loc_base + r_off < tn && r_abs_base + r_off < total_n) {
+        const size_t r_abs = (size_t)(r_abs_base + r_off);
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int c = wid + u * 4;
+            s_q[r_off][c] = __ldg(cols_data + (size_t)c * (size_t)total_n + r_abs);
+        }
+    }
+    __syncthreads();
+
+    const int r_loc = tid >> 2;
+    const int seg = tid & 3;
+    if (r_loc_base + r_loc >= tn || r_abs_base + r_loc >= total_n) {
+        return;
+    }
+    const float dw = s_scale[r_loc];
+    const int8_t* qr = &s_q[r_loc][seg * 8];
+    __align__(8) __half2 p0[2];
+    p0[0] = __floats2half2_rn(
+        nc_clamp_f16_range(dw * (float)qr[0]),
+        nc_clamp_f16_range(dw * (float)qr[1])
+    );
+    p0[1] = __floats2half2_rn(
+        nc_clamp_f16_range(dw * (float)qr[2]),
+        nc_clamp_f16_range(dw * (float)qr[3])
+    );
+    __align__(8) __half2 p1[2];
+    p1[0] = __floats2half2_rn(
+        nc_clamp_f16_range(dw * (float)qr[4]),
+        nc_clamp_f16_range(dw * (float)qr[5])
+    );
+    p1[1] = __floats2half2_rn(
+        nc_clamp_f16_range(dw * (float)qr[6]),
+        nc_clamp_f16_range(dw * (float)qr[7])
+    );
+    __half* out = dst_f16 + (size_t)(r_loc_base + r_loc) * (size_t)K + (size_t)bg * 32u + (size_t)seg * 8u;
+    *reinterpret_cast<uint2*>(out) = *reinterpret_cast<const uint2*>(p0);
+    *reinterpret_cast<uint2*>(out + 4) = *reinterpret_cast<const uint2*>(p1);
+}
+
+__global__ void __launch_bounds__(128, 4) k_nc_dequant_q4_k_col_f16(
+    const uint8_t* __restrict__ W_col,
+    __half* __restrict__ dst_f16,
+    int row_start,
+    int tn,
+    int total_n,
+    int K
+) {
+    __shared__ uint8_t s_q[32][33];
+    __shared__ float s_dl[32];
+    __shared__ float s_ml[32];
+
+    const int nb32 = K >> 5;
+    const int bg = (int)blockIdx.y;
+    const int r_tile = (int)blockIdx.x;
+    const int r_loc_base = r_tile * 32;
+    if (tn <= 0 || total_n <= 0 || nb32 <= 0 || (K & 255) != 0 || bg >= nb32 || r_loc_base >= tn) {
+        return;
+    }
+    const int sb = bg >> 3;
+    const int j = bg & 7;
+    const int r_abs_base = row_start + r_loc_base;
+    const int n_full_r32 = total_n >> 5;
+    const int rem_r = total_n & 31;
+    const int full_rows = n_full_r32 << 5;
+    const size_t col_nb = (size_t)n_full_r32 * 16u + (size_t)((rem_r + 1) >> 1);
+    const size_t hdr_bytes = (size_t)total_n * 16u;
+    const size_t sb_bytes = hdr_bytes + 256u * col_nb;
+    const uint8_t* g = W_col + (size_t)sb * sb_bytes;
+    const uint32_t* p_ddmin = reinterpret_cast<const uint32_t*>(g);
+    const uint32_t* p_sc0 = p_ddmin + (size_t)total_n;
+    const uint32_t* p_sc1 = p_sc0 + (size_t)total_n;
+    const uint32_t* p_sc2 = p_sc1 + (size_t)total_n;
+    const uint8_t* cols_data = g + hdr_bytes;
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int r_off = tid & 31;
+
+    if (tid < 32) {
+        const int rl = r_loc_base + tid;
+        const int r_abs = r_abs_base + tid;
+        if (rl < tn && r_abs < total_n) {
+            const uint32_t dd = __ldg(p_ddmin + r_abs);
+            const float d = __half2float(__ushort_as_half((uint16_t)(dd & 0xffffu)));
+            const float dmin = __half2float(__ushort_as_half((uint16_t)(dd >> 16)));
+            const uint32_t sc0 = __ldg(p_sc0 + r_abs);
+            const uint32_t sc1 = __ldg(p_sc1 + r_abs);
+            const uint32_t sc2 = __ldg(p_sc2 + r_abs);
+            uint8_t sc_j, mn_j;
+            nc_q4k_scale_min_u32(j, sc0, sc1, sc2, sc_j, mn_j);
+            s_dl[tid] = d * (float)sc_j;
+            s_ml[tid] = dmin * (float)mn_j;
+        } else {
+            s_dl[tid] = 0.0f;
+            s_ml[tid] = 0.0f;
+        }
+    }
+    if (r_loc_base + r_off < tn && r_abs_base + r_off < total_n) {
+        const int r_abs = r_abs_base + r_off;
+        size_t byte_off;
+        bool is_hi;
+        if (r_abs < full_rows) {
+            const int r_blk = r_abs >> 5;
+            const int r_in = r_abs & 31;
+            byte_off = (size_t)r_blk * 16u + (size_t)(r_in & 15);
+            is_hi = (r_in >= 16);
+        } else {
+            const int rem_i = r_abs - full_rows;
+            byte_off = (size_t)n_full_r32 * 16u + (size_t)(rem_i >> 1);
+            is_hi = ((rem_i & 1) != 0);
+        }
+        const int c_sub_base = j << 5;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int c_loc = wid + u * 4;
+            const uint8_t packed = __ldg(cols_data + (size_t)(c_sub_base + c_loc) * col_nb + byte_off);
+            s_q[r_off][c_loc] = is_hi ? (uint8_t)(packed >> 4) : (uint8_t)(packed & 0x0fu);
+        }
+    }
+    __syncthreads();
+
+    const int r_loc = tid >> 2;
+    const int seg = tid & 3;
+    if (r_loc_base + r_loc >= tn || r_abs_base + r_loc >= total_n) {
+        return;
+    }
+    const float dl = s_dl[r_loc];
+    const float ml = s_ml[r_loc];
+    const uint8_t* qr = &s_q[r_loc][seg * 8];
+    __align__(16) __half2 p[4];
+    p[0] = __floats2half2_rn(
+        nc_clamp_f16_range(fmaf(dl, (float)qr[0], -ml)),
+        nc_clamp_f16_range(fmaf(dl, (float)qr[1], -ml))
+    );
+    p[1] = __floats2half2_rn(
+        nc_clamp_f16_range(fmaf(dl, (float)qr[2], -ml)),
+        nc_clamp_f16_range(fmaf(dl, (float)qr[3], -ml))
+    );
+    p[2] = __floats2half2_rn(
+        nc_clamp_f16_range(fmaf(dl, (float)qr[4], -ml)),
+        nc_clamp_f16_range(fmaf(dl, (float)qr[5], -ml))
+    );
+    p[3] = __floats2half2_rn(
+        nc_clamp_f16_range(fmaf(dl, (float)qr[6], -ml)),
+        nc_clamp_f16_range(fmaf(dl, (float)qr[7], -ml))
+    );
+    __half* out = dst_f16 + (size_t)(r_loc_base + r_loc) * (size_t)K + (size_t)bg * 32u + (size_t)seg * 8u;
+    *reinterpret_cast<uint4*>(out) = *reinterpret_cast<const uint4*>(p);
+}
+
+__global__ void __launch_bounds__(256, 4) k_nc_dequant_bf16_col_f16(
+    const uint16_t* __restrict__ W_col,
+    __half* __restrict__ dst_f16_kn,
+    int row_start,
+    int tn,
+    int total_n,
+    int K
+) {
+    const int r_loc = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (r_loc >= tn || row_start + r_loc >= total_n || K <= 0) {
+        return;
+    }
+    const int r_abs = row_start + r_loc;
+    for (int k = (int)blockIdx.y; k < K; k += (int)gridDim.y) {
+        const float v = nc_clamp_f16_range(nc_bf16_to_f32(__ldg(W_col + (size_t)k * (size_t)total_n + r_abs)));
+        dst_f16_kn[(size_t)k * (size_t)tn + r_loc] = __float2half_rn(v);
     }
 }
 

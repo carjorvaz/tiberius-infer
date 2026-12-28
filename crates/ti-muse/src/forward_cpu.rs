@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use ti_format::gguf::{GgmlType, GgufModel};
+use ti_format::lora::LoraAdapter;
 
 use crate::config::{
-    DFlash2Config, DFlash2TensorMap, MuseConfig, MuseTensorMap, MuseTensorSpec,
+    parse_muse_lora_target, DFlash2Config, DFlash2TensorMap, MuseConfig, MuseLoraTarget,
+    MuseTensorMap, MuseTensorSpec, MUSE_LORA_MAX_RANK,
 };
 use crate::dflash2::{
     extract_top_k_candidates, solve_dflash2_selector_chain, verify_greedy_draft_block,
@@ -331,6 +333,150 @@ pub fn argmax_logits(logits: &[f32]) -> Result<i32, String> {
     Ok(best_idx as i32)
 }
 
+#[derive(Clone, Debug)]
+pub struct MuseCpuLoraPair {
+    pub rank: usize,
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub a_row_major: Vec<f32>,
+    pub b_t_scaled: Vec<f32>,
+}
+
+impl MuseCpuLoraPair {
+    pub fn apply_add(&self, x: &[f32], y: &mut [f32], scale: f32) -> Result<(), String> {
+        if scale == 0.0 {
+            return Ok(());
+        }
+        if x.len() != self.in_dim || y.len() != self.out_dim {
+            return Err(format!(
+                "MuseCpuLoraPair dim mismatch: x={} y={} expected ({}, {})",
+                x.len(),
+                y.len(),
+                self.in_dim,
+                self.out_dim
+            ));
+        }
+        let mut z = [0.0f64; MUSE_LORA_MAX_RANK];
+        for r in 0..self.rank {
+            let a_row = &self.a_row_major[r * self.in_dim..(r + 1) * self.in_dim];
+            let mut acc = 0.0f64;
+            for k in 0..self.in_dim {
+                acc += (a_row[k] as f64) * (x[k] as f64);
+            }
+            z[r] = acc * (scale as f64);
+        }
+        for o in 0..self.out_dim {
+            let mut delta = 0.0f64;
+            for r in 0..self.rank {
+                delta += (self.b_t_scaled[r * self.out_dim + o] as f64) * z[r];
+            }
+            y[o] += delta as f32;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MuseCpuLora {
+    pub hash_u64: u64,
+    pub pairs: BTreeMap<(usize, MuseLoraTarget), MuseCpuLoraPair>,
+}
+
+impl MuseCpuLora {
+    pub fn from_adapter(cfg: &MuseConfig, adapter: &LoraAdapter) -> Result<Self, String> {
+        if let Some(arch) = adapter.architecture() {
+            let a = arch.trim();
+            if !a.is_empty()
+                && !a.eq_ignore_ascii_case("muse-glimmer")
+                && !a.eq_ignore_ascii_case("muse")
+                && !a.eq_ignore_ascii_case("muse_glimmer")
+            {
+                return Err(format!(
+                    "MuseCpuLora architecture mismatch: expected 'muse-glimmer', got '{a}'"
+                ));
+            }
+        }
+        let d = cfg.hidden_size;
+        let qd = cfg.q_dim();
+        let kvd = cfg.kv_dim();
+        let ff = cfg.ffn_size;
+        let mut pairs = BTreeMap::new();
+        for (base_name, spec) in adapter.pairs() {
+            if spec.is_3d_experts {
+                return Err(format!("MuseCpuLora unsupported 3D expert LoRA '{base_name}'"));
+            }
+            let Some((il, target)) = parse_muse_lora_target(base_name) else {
+                return Err(format!("MuseCpuLora unsupported target '{base_name}'"));
+            };
+            if il >= cfg.n_layers {
+                return Err(format!(
+                    "MuseCpuLora target '{base_name}' layer {il} >= n_layers {}",
+                    cfg.n_layers
+                ));
+            }
+            if spec.rank == 0 || spec.rank > MUSE_LORA_MAX_RANK {
+                return Err(format!(
+                    "MuseCpuLora '{base_name}' rank {} outside 1..={MUSE_LORA_MAX_RANK}",
+                    spec.rank
+                ));
+            }
+            let (exp_in, exp_out) = match target {
+                MuseLoraTarget::AttnQ | MuseLoraTarget::AttnGate => (d, qd),
+                MuseLoraTarget::AttnK | MuseLoraTarget::AttnV => (d, kvd),
+                MuseLoraTarget::AttnOutput => (qd, d),
+                MuseLoraTarget::FfnGate | MuseLoraTarget::FfnUp => (d, ff),
+                MuseLoraTarget::FfnDown => (ff, d),
+            };
+            if spec.in_dim != exp_in || spec.out_dim != exp_out {
+                return Err(format!(
+                    "MuseCpuLora '{base_name}' shape ({}, {}) != expected ({exp_in}, {exp_out})",
+                    spec.in_dim, spec.out_dim
+                ));
+            }
+            let (a_row_major, b_t_scaled) = adapter.load_pair_f32(base_name)?;
+            pairs.insert(
+                (il, target),
+                MuseCpuLoraPair {
+                    rank: spec.rank,
+                    in_dim: spec.in_dim,
+                    out_dim: spec.out_dim,
+                    a_row_major,
+                    b_t_scaled,
+                },
+            );
+        }
+        if pairs.is_empty() {
+            return Err("MuseCpuLora adapter has 0 LoRA pairs".to_string());
+        }
+        Ok(Self {
+            hash_u64: adapter.adapter_hash_u64(),
+            pairs,
+        })
+    }
+
+    #[inline]
+    pub fn pair_count(&self) -> usize {
+        self.pairs.len()
+    }
+
+    pub fn apply_if_present(
+        &self,
+        layer_idx: usize,
+        target: MuseLoraTarget,
+        x: &[f32],
+        y: &mut [f32],
+        scale: f32,
+    ) -> Result<(), String> {
+        if scale == 0.0 {
+            return Ok(());
+        }
+        if let Some(pair) = self.pairs.get(&(layer_idx, target)) {
+            pair.apply_add(x, y, scale)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn forward_token_cpu(
     model: &MuseCpuModel<'_>,
     kv: &mut MuseKvCache,
@@ -338,6 +484,29 @@ pub fn forward_token_cpu(
     pos: usize,
     tap_layers: &[usize],
     record_checkpoints: bool,
+) -> Result<MuseForwardOutput, String> {
+    forward_token_cpu_with_lora(
+        model,
+        kv,
+        token_id,
+        pos,
+        tap_layers,
+        record_checkpoints,
+        None,
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_token_cpu_with_lora(
+    model: &MuseCpuModel<'_>,
+    kv: &mut MuseKvCache,
+    token_id: i32,
+    pos: usize,
+    tap_layers: &[usize],
+    record_checkpoints: bool,
+    lora: Option<&MuseCpuLora>,
+    lora_scale: f32,
 ) -> Result<MuseForwardOutput, String> {
     let cfg = &model.cfg;
     if kv.n_layers != cfg.n_layers || kv.n_kv_heads != cfg.n_kv_heads || kv.head_dim != cfg.head_dim
@@ -404,6 +573,11 @@ pub fn forward_token_cpu(
         layer.attn_q.gemv(&attn_inp, &mut q)?;
         layer.attn_k.gemv(&attn_inp, &mut k)?;
         layer.attn_v.gemv(&attn_inp, &mut v)?;
+        if let Some(la) = lora {
+            la.apply_if_present(il, MuseLoraTarget::AttnQ, &attn_inp, &mut q, lora_scale)?;
+            la.apply_if_present(il, MuseLoraTarget::AttnK, &attn_inp, &mut k, lora_scale)?;
+            la.apply_if_present(il, MuseLoraTarget::AttnV, &attn_inp, &mut v, lora_scale)?;
+        }
 
         for qh in 0..cfg.n_heads {
             rmsnorm_inplace(
@@ -478,6 +652,9 @@ pub fn forward_token_cpu(
         }
 
         layer.attn_gate.gemv(&attn_inp, &mut gate)?;
+        if let Some(la) = lora {
+            la.apply_if_present(il, MuseLoraTarget::AttnGate, &attn_inp, &mut gate, lora_scale)?;
+        }
         for gv in &mut gate {
             *gv = sigmoid_f32(*gv);
         }
@@ -489,6 +666,9 @@ pub fn forward_token_cpu(
         }
 
         layer.attn_output.gemv(&gated, &mut attn_proj)?;
+        if let Some(la) = lora {
+            la.apply_if_present(il, MuseLoraTarget::AttnOutput, &gated, &mut attn_proj, lora_scale)?;
+        }
         rmsnorm(
             &attn_proj,
             &layer.post_attention_norm,
@@ -505,10 +685,17 @@ pub fn forward_token_cpu(
         rmsnorm(&ffn_inp, &layer.ffn_norm, cfg.rms_eps, &mut ffn_normed)?;
         layer.ffn_gate.gemv(&ffn_normed, &mut ffn_g)?;
         layer.ffn_up.gemv(&ffn_normed, &mut ffn_u)?;
+        if let Some(la) = lora {
+            la.apply_if_present(il, MuseLoraTarget::FfnGate, &ffn_normed, &mut ffn_g, lora_scale)?;
+            la.apply_if_present(il, MuseLoraTarget::FfnUp, &ffn_normed, &mut ffn_u, lora_scale)?;
+        }
         for j in 0..ff {
             ffn_act[j] = silu_f32(ffn_g[j]) * ffn_u[j];
         }
         layer.ffn_down.gemv(&ffn_act, &mut ffn_raw)?;
+        if let Some(la) = lora {
+            la.apply_if_present(il, MuseLoraTarget::FfnDown, &ffn_act, &mut ffn_raw, lora_scale)?;
+        }
         rmsnorm(
             &ffn_raw,
             &layer.post_ffw_norm,

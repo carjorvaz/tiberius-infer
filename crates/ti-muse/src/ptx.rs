@@ -4,12 +4,14 @@ use std::path::Path;
 use ti_cuda::ffi::CUdeviceptr;
 pub use ti_cuda::ptx::audit_ptx_sm75;
 use ti_cuda::{
-    CublasHandle, CudaBuffer, CudaContext, CudaFunction, CudaModule, CudaStream, CUBLAS_OP_N,
-    CUBLAS_OP_T, CUDA_R_32F, MAX_CTA_SMEM_BYTES,
+    emit_and_load_ptxgen_module, ptxgen_enabled_from_env, CublasHandle, CudaBuffer, CudaContext,
+    CudaFunction, CudaModule, CudaStream, CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F,
+    MAX_CTA_SMEM_BYTES,
 };
 use ti_moe::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
 };
+use ti_ptxgen::{emit_muse_builtin_module, SM75_MAX_LORA_RANK, SM75_SM_COUNT};
 
 pub const MUSE_CUDA_SRC: &str = concat!(
     include_str!("../kernels/muse_sm75/common.cuh"),
@@ -202,6 +204,18 @@ pub const MUSE_K_QUANTIZE_Q8_1: &str = "k_muse_quantize_q8_1";
 pub const MUSE_K_F32_TO_F16: &str = "k_muse_f32_to_f16";
 pub const MUSE_K_F32_TO_F16_SPLIT2: &str = "k_muse_f32_to_f16_split2";
 pub const MUSE_K_FILL_POSITIONS_FROM_STEP: &str = "k_muse_fill_positions_from_step";
+pub const MUSE_K_LORA_LOW_RANK_ADD_F16_R32: &str = "k_muse_lora_low_rank_add_f16_r32";
+
+pub const PTXGEN_K_GEMV_Q4_K_M1: &str = "k_ptxgen_gemv_q4_k_q8_1_m1";
+pub const PTXGEN_K_GEMV_Q5_K_M1: &str = "k_ptxgen_gemv_q5_k_q8_1_m1";
+pub const PTXGEN_K_GEMV_Q6_K_M1: &str = "k_ptxgen_gemv_q6_k_q8_1_m1";
+pub const PTXGEN_K_GEMV_Q8_0_M1: &str = "k_ptxgen_gemv_q8_0_q8_1_m1";
+pub const PTXGEN_K_GEMV_Q4_K_MT: &str = "k_ptxgen_gemv_q4_k_q8_1_mt";
+pub const PTXGEN_K_MUSE_HFUSED_QKVG_Q4_K: &str = "k_ptxgen_muse_hfused_qkvg_q4_k";
+pub const PTXGEN_K_MUSE_GATE_UP_SWIGLU_Q8_Q4_K: &str = "k_ptxgen_muse_gate_up_swiglu_q8_q4_k";
+pub const PTXGEN_K_MUSE_DOWN_RES_NORM_Q8_Q4_K: &str = "k_ptxgen_muse_down_res_norm_q8_q4_k";
+pub const PTXGEN_K_LORA_LOW_RANK_ADD_F16_R32: &str = "k_ptxgen_lora_low_rank_add_f16_r32";
+pub const PTXGEN_K_DFLASH2_PERSISTENT: &str = "k_ptxgen_dflash2_persistent";
 
 pub const MUSE_K_GEMV_Q4_K_Q8_1_M1: &str = "k_muse_gemv_q4_k_q8_1_m1";
 pub const MUSE_K_GEMV_Q4_K_Q8_1_MT2: &str = "k_muse_gemv_q4_k_q8_1_mt2";
@@ -332,6 +346,7 @@ pub const MUSE_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: MUSE_K_F32_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_F32_TO_F16_SPLIT2, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_FILL_POSITIONS_FROM_STEP, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_LORA_LOW_RANK_ADD_F16_R32, static_smem_bytes: 128, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_Q8_1_M1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_Q8_1_MT2, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_Q8_1_MT4, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
@@ -563,6 +578,51 @@ fn upload_grid_buf<T>(
     Ok(buf)
 }
 
+pub struct MusePtxGenKernels {
+    _module: CudaModule,
+    pub gemv_q4_k_m1: CudaFunction,
+    pub gemv_q5_k_m1: CudaFunction,
+    pub gemv_q6_k_m1: CudaFunction,
+    pub gemv_q8_0_m1: CudaFunction,
+    pub gemv_q4_k_mt: CudaFunction,
+    pub hfused_qkvg_q4_k: CudaFunction,
+    pub gate_up_swiglu_q8_q4_k: CudaFunction,
+    pub down_res_norm_q8_q4_k: CudaFunction,
+    pub lora_low_rank_add_f16_r32: CudaFunction,
+    pub dflash2_persistent: CudaFunction,
+}
+
+impl MusePtxGenKernels {
+    pub fn load(ctx: &CudaContext) -> Result<Self, String> {
+        let pm = emit_muse_builtin_module()
+            .map_err(|e| format!("ti_ptxgen emit_muse_builtin_module failed: {e:?}"))?;
+        let module = emit_and_load_ptxgen_module(ctx, &pm)?;
+        let gemv_q4_k_m1 = module.function(PTXGEN_K_GEMV_Q4_K_M1)?;
+        let gemv_q5_k_m1 = module.function(PTXGEN_K_GEMV_Q5_K_M1)?;
+        let gemv_q6_k_m1 = module.function(PTXGEN_K_GEMV_Q6_K_M1)?;
+        let gemv_q8_0_m1 = module.function(PTXGEN_K_GEMV_Q8_0_M1)?;
+        let gemv_q4_k_mt = module.function(PTXGEN_K_GEMV_Q4_K_MT)?;
+        let hfused_qkvg_q4_k = module.function(PTXGEN_K_MUSE_HFUSED_QKVG_Q4_K)?;
+        let gate_up_swiglu_q8_q4_k = module.function(PTXGEN_K_MUSE_GATE_UP_SWIGLU_Q8_Q4_K)?;
+        let down_res_norm_q8_q4_k = module.function(PTXGEN_K_MUSE_DOWN_RES_NORM_Q8_Q4_K)?;
+        let lora_low_rank_add_f16_r32 = module.function(PTXGEN_K_LORA_LOW_RANK_ADD_F16_R32)?;
+        let dflash2_persistent = module.function(PTXGEN_K_DFLASH2_PERSISTENT)?;
+        Ok(Self {
+            _module: module,
+            gemv_q4_k_m1,
+            gemv_q5_k_m1,
+            gemv_q6_k_m1,
+            gemv_q8_0_m1,
+            gemv_q4_k_mt,
+            hfused_qkvg_q4_k,
+            gate_up_swiglu_q8_q4_k,
+            down_res_norm_q8_q4_k,
+            lora_low_rank_add_f16_r32,
+            dflash2_persistent,
+        })
+    }
+}
+
 pub struct MusePtx {
     d_iq3s_grid: CudaBuffer,
     d_iq3xxs_grid: CudaBuffer,
@@ -571,6 +631,7 @@ pub struct MusePtx {
     d_iq2xxs_grid: CudaBuffer,
     d_iq1s_grid: CudaBuffer,
     module: CudaModule,
+    ptxgen: Option<MusePtxGenKernels>,
     pub embed_gather_f32: CudaFunction,
     pub rmsnorm_f32: CudaFunction,
     pub rmsnorm_q8_1: CudaFunction,
@@ -585,6 +646,7 @@ pub struct MusePtx {
     pub f32_to_f16: CudaFunction,
     pub f32_to_f16_split2: CudaFunction,
     pub fill_positions_from_step: CudaFunction,
+    pub lora_low_rank_add_f16_r32: CudaFunction,
     pub gemv_q4_k_q8_1_m1: CudaFunction,
     pub gemv_q4_k_q8_1_mt2: CudaFunction,
     pub gemv_q4_k_q8_1_mt4: CudaFunction,
@@ -696,13 +758,30 @@ pub struct MusePtx {
 
 impl MusePtx {
     pub fn load(ctx: &CudaContext) -> Result<Self, String> {
+        Self::load_with_ptxgen(ctx, ptxgen_enabled_from_env())
+    }
+
+    pub fn load_with_ptxgen(ctx: &CudaContext, enable_ptxgen: bool) -> Result<Self, String> {
         let ptx = load_or_compile_muse_ptx()?;
         let module = ctx.load_ptx(&ptx)?;
-        Self::from_module(ctx, module)
+        Self::from_module_with_ptxgen(ctx, module, enable_ptxgen)
     }
 
     pub fn from_module(ctx: &CudaContext, module: CudaModule) -> Result<Self, String> {
+        Self::from_module_with_ptxgen(ctx, module, ptxgen_enabled_from_env())
+    }
+
+    pub fn from_module_with_ptxgen(
+        ctx: &CudaContext,
+        module: CudaModule,
+        enable_ptxgen: bool,
+    ) -> Result<Self, String> {
         validate_smem_caps()?;
+        let ptxgen = if enable_ptxgen {
+            Some(MusePtxGenKernels::load(ctx)?)
+        } else {
+            None
+        };
         let init_stream = ctx.new_stream()?;
         let d_iq3s_grid = upload_grid_buf(ctx, &init_stream, &IQ3S_GRID)?;
         let d_iq3xxs_grid = upload_grid_buf(ctx, &init_stream, &IQ3XXS_GRID)?;
@@ -725,6 +804,7 @@ impl MusePtx {
         let f32_to_f16 = module.function(MUSE_K_F32_TO_F16)?;
         let f32_to_f16_split2 = module.function(MUSE_K_F32_TO_F16_SPLIT2)?;
         let fill_positions_from_step = module.function(MUSE_K_FILL_POSITIONS_FROM_STEP)?;
+        let lora_low_rank_add_f16_r32 = module.function(MUSE_K_LORA_LOW_RANK_ADD_F16_R32)?;
         let gemv_q4_k_q8_1_m1 = module.function(MUSE_K_GEMV_Q4_K_Q8_1_M1)?;
         let gemv_q4_k_q8_1_mt2 = module.function(MUSE_K_GEMV_Q4_K_Q8_1_MT2)?;
         let gemv_q4_k_q8_1_mt4 = module.function(MUSE_K_GEMV_Q4_K_Q8_1_MT4)?;
@@ -844,6 +924,7 @@ impl MusePtx {
             d_iq2xxs_grid,
             d_iq1s_grid,
             module,
+            ptxgen,
             embed_gather_f32,
             rmsnorm_f32,
             rmsnorm_q8_1,
@@ -858,6 +939,7 @@ impl MusePtx {
             f32_to_f16,
             f32_to_f16_split2,
             fill_positions_from_step,
+            lora_low_rank_add_f16_r32,
             gemv_q4_k_q8_1_m1,
             gemv_q4_k_q8_1_mt2,
             gemv_q4_k_q8_1_mt4,
@@ -970,6 +1052,16 @@ impl MusePtx {
 
     pub fn module(&self) -> &CudaModule {
         &self.module
+    }
+
+    #[inline]
+    pub fn ptxgen_active(&self) -> bool {
+        self.ptxgen.is_some()
+    }
+
+    #[inline]
+    pub fn ptxgen_kernels(&self) -> Option<&MusePtxGenKernels> {
+        self.ptxgen.as_ref()
     }
 
     pub fn embed_gather_f32(
@@ -1552,10 +1644,13 @@ impl MusePtx {
             &mut n_i as *mut i32 as *mut c_void,
             &mut k_i as *mut i32 as *mut c_void,
         ];
-        // SAFETY: Parameter layout matches k_muse_gemv_q4_k_q8_1_m1 ABI.
+        // SAFETY: Parameter layout matches k_muse_gemv_q4_k_q8_1_m1 / k_ptxgen_gemv_q4_k_q8_1_m1 ABI.
         unsafe {
-            self.gemv_q4_k_q8_1_m1
-                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
+            let func = self
+                .ptxgen
+                .as_ref()
+                .map_or(&self.gemv_q4_k_q8_1_m1, |g| &g.gemv_q4_k_m1);
+            func.launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
         }
     }
 
@@ -2201,6 +2296,21 @@ impl MusePtx {
         if n <= 256 && k >= 2048 {
             return self.gemv_q8_0_small_n_q8_1(w, x_q8, y, m, n, k, stream);
         }
+        if m == 1 {
+            if let Some(ref g) = self.ptxgen {
+                return self.launch_ptxgen_gemv_m1(
+                    &g.gemv_q8_0_m1,
+                    w,
+                    x_q8,
+                    y,
+                    n,
+                    k,
+                    32,
+                    PTXGEN_K_GEMV_Q8_0_M1,
+                    stream,
+                );
+            }
+        }
         if m > 8 {
             self.launch_gemv_6(
                 &self.gemv_q8_0_q8_1_mt16,
@@ -2449,6 +2559,21 @@ impl MusePtx {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        if m == 1 {
+            if let Some(ref g) = self.ptxgen {
+                return self.launch_ptxgen_gemv_m1(
+                    &g.gemv_q5_k_m1,
+                    w,
+                    x_q8,
+                    y,
+                    n,
+                    k,
+                    256,
+                    PTXGEN_K_GEMV_Q5_K_M1,
+                    stream,
+                );
+            }
+        }
         if m > 8 {
             self.launch_gemv_6(
                 &self.gemv_q5_k_q8_1_mt16,
@@ -2492,6 +2617,21 @@ impl MusePtx {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        if m == 1 {
+            if let Some(ref g) = self.ptxgen {
+                return self.launch_ptxgen_gemv_m1(
+                    &g.gemv_q6_k_m1,
+                    w,
+                    x_q8,
+                    y,
+                    n,
+                    k,
+                    256,
+                    PTXGEN_K_GEMV_Q6_K_M1,
+                    stream,
+                );
+            }
+        }
         if m > 8 {
             self.launch_gemv_6(
                 &self.gemv_q6_k_q8_1_mt16,
@@ -6504,5 +6644,433 @@ impl MusePtx {
             self.logits_hist1024_s2
                 .launch((grid_y, 1, 1), (256, 1, 1), 0, stream, &mut p2)
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_ptxgen_gemv_m1(
+        &self,
+        func: &CudaFunction,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        n: usize,
+        k: usize,
+        k_align: usize,
+        label: &str,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % k_align != 0 {
+            return Err(format!("{label} requires k % {k_align} == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        let mut w_p = w;
+        let mut x_p = x_q8;
+        let mut y_p = y;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches 5-arg k_ptxgen_gemv_*_q8_1_m1 ABI.
+        unsafe { func.launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ptxgen_gemv_q4_k_q8_1_mt(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("ptxgen_gemv_q4_k_q8_1_mt requires k % 256 == 0, got {k}"));
+        }
+        let g = self
+            .ptxgen
+            .as_ref()
+            .ok_or_else(|| "ti-ptxgen disabled (TI_PTXGEN=0)".to_string())?;
+        let grid_x = div_ceil_u32(n, 8)?;
+        let grid_y = div_ceil_u32(m, 4)?;
+        let mut w_p = w;
+        let mut x_p = x_q8;
+        let mut y_p = y;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_ptxgen_gemv_q4_k_q8_1_mt ABI.
+        unsafe {
+            g.gemv_q4_k_mt
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ptxgen_hfused_qkvg_q4_k(
+        &self,
+        w_q: CUdeviceptr,
+        w_k: CUdeviceptr,
+        w_v: CUdeviceptr,
+        w_g: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y_q: CUdeviceptr,
+        y_k: CUdeviceptr,
+        y_v: CUdeviceptr,
+        y_g: CUdeviceptr,
+        n_q: usize,
+        n_k: usize,
+        n_v: usize,
+        n_g: usize,
+        m: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("ptxgen_hfused_qkvg_q4_k requires k % 256 == 0, got {k}"));
+        }
+        let g = self
+            .ptxgen
+            .as_ref()
+            .ok_or_else(|| "ti-ptxgen disabled (TI_PTXGEN=0)".to_string())?;
+        let mut wq_p = w_q;
+        let mut wk_p = w_k;
+        let mut wv_p = w_v;
+        let mut wg_p = w_g;
+        let mut x_p = x_q8;
+        let mut yq_p = y_q;
+        let mut yk_p = y_k;
+        let mut yv_p = y_v;
+        let mut yg_p = y_g;
+        let mut nq_i = to_i32(n_q, "n_q")?;
+        let mut nk_i = to_i32(n_k, "n_k")?;
+        let mut nv_i = to_i32(n_v, "n_v")?;
+        let mut ng_i = to_i32(n_g, "n_g")?;
+        let mut m_i = to_i32(m, "m")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut wq_p as *mut u64 as *mut c_void,
+            &mut wk_p as *mut u64 as *mut c_void,
+            &mut wv_p as *mut u64 as *mut c_void,
+            &mut wg_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut yq_p as *mut u64 as *mut c_void,
+            &mut yk_p as *mut u64 as *mut c_void,
+            &mut yv_p as *mut u64 as *mut c_void,
+            &mut yg_p as *mut u64 as *mut c_void,
+            &mut nq_i as *mut i32 as *mut c_void,
+            &mut nk_i as *mut i32 as *mut c_void,
+            &mut nv_i as *mut i32 as *mut c_void,
+            &mut ng_i as *mut i32 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_ptxgen_muse_hfused_qkvg_q4_k ABI.
+        unsafe {
+            g.hfused_qkvg_q4_k
+                .launch((SM75_SM_COUNT, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ptxgen_gate_up_swiglu_q8_q4_k(
+        &self,
+        w_gate: CUdeviceptr,
+        w_up: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        out_f32: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 || n % 32 != 0 {
+            return Err(format!(
+                "ptxgen_gate_up_swiglu_q8_q4_k requires k % 256 == 0 and n % 32 == 0, got n={n}, k={k}"
+            ));
+        }
+        let g = self
+            .ptxgen
+            .as_ref()
+            .ok_or_else(|| "ti-ptxgen disabled (TI_PTXGEN=0)".to_string())?;
+        let grid_x = div_ceil_u32(n, 32)?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut wg_p = w_gate;
+        let mut wu_p = w_up;
+        let mut x_p = x_q8;
+        let mut of_p = out_f32;
+        let mut oq_p = out_q8_1;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut wg_p as *mut u64 as *mut c_void,
+            &mut wu_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut of_p as *mut u64 as *mut c_void,
+            &mut oq_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_ptxgen_muse_gate_up_swiglu_q8_q4_k ABI.
+        unsafe {
+            g.gate_up_swiglu_q8_q4_k
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ptxgen_down_res_norm_q8_q4_k(
+        &self,
+        w_down: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        h_io: CUdeviceptr,
+        norm_w: CUdeviceptr,
+        out_f32: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!(
+                "ptxgen_down_res_norm_q8_q4_k requires k % 256 == 0, got k={k}"
+            ));
+        }
+        if (out_q8_1 != 0 || norm_w != 0) && n % 32 != 0 {
+            return Err(format!(
+                "ptxgen_down_res_norm_q8_q4_k requires n % 32 == 0 when norm_w/out_q8_1 != 0, got n={n}"
+            ));
+        }
+        let g = self
+            .ptxgen
+            .as_ref()
+            .ok_or_else(|| "ti-ptxgen disabled (TI_PTXGEN=0)".to_string())?;
+        let grid_x = to_u32_nonzero(m, "m")?;
+        let mut wd_p = w_down;
+        let mut x_p = x_q8;
+        let mut h_p = h_io;
+        let mut nw_p = norm_w;
+        let mut of_p = out_f32;
+        let mut oq_p = out_q8_1;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut eps_f = eps;
+        let mut params = [
+            &mut wd_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut h_p as *mut u64 as *mut c_void,
+            &mut nw_p as *mut u64 as *mut c_void,
+            &mut of_p as *mut u64 as *mut c_void,
+            &mut oq_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut eps_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_ptxgen_muse_down_res_norm_q8_q4_k ABI.
+        unsafe {
+            g.down_res_norm_q8_q4_k
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ptxgen_dflash2_persistent(
+        &self,
+        state_ptr: CUdeviceptr,
+        tile_ready: CUdeviceptr,
+        barrier_ctr: CUdeviceptr,
+        ring_credits: CUdeviceptr,
+        n_layers: usize,
+        n_tiles: usize,
+        d_model: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_layers == 0 || n_tiles == 0 || d_model == 0 {
+            return Ok(());
+        }
+        let g = self
+            .ptxgen
+            .as_ref()
+            .ok_or_else(|| "ti-ptxgen disabled (TI_PTXGEN=0)".to_string())?;
+        let mut st_p = state_ptr;
+        let mut tr_p = tile_ready;
+        let mut bc_p = barrier_ctr;
+        let mut rc_p = ring_credits;
+        let mut nl_i = to_i32(n_layers, "n_layers")?;
+        let mut nt_i = to_i32(n_tiles, "n_tiles")?;
+        let mut dm_i = to_i32(d_model, "d_model")?;
+        let mut params = [
+            &mut st_p as *mut u64 as *mut c_void,
+            &mut tr_p as *mut u64 as *mut c_void,
+            &mut bc_p as *mut u64 as *mut c_void,
+            &mut rc_p as *mut u64 as *mut c_void,
+            &mut nl_i as *mut i32 as *mut c_void,
+            &mut nt_i as *mut i32 as *mut c_void,
+            &mut dm_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_ptxgen_dflash2_persistent ABI.
+        unsafe {
+            g.dflash2_persistent
+                .launch((SM75_SM_COUNT, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_low_rank_add_f16_r32_legacy(
+        &self,
+        x_f32: CUdeviceptr,
+        a_f16: CUdeviceptr,
+        b_f16: CUdeviceptr,
+        y_io: CUdeviceptr,
+        row_scales: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        rank: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if rank == 0 || rank > SM75_MAX_LORA_RANK as usize {
+            return Err(format!(
+                "lora_low_rank_add_f16_r32 rank {rank} outside 1..={SM75_MAX_LORA_RANK}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 128)?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut x_p = x_f32;
+        let mut a_p = a_f16;
+        let mut b_p = b_f16;
+        let mut y_p = y_io;
+        let mut s_p = row_scales;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut r_i = to_i32(rank, "rank")?;
+        let mut ds_f = default_scale;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut a_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut ds_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_lora_low_rank_add_f16_r32 ABI and rank in 1..=32 is validated.
+        unsafe {
+            self.lora_low_rank_add_f16_r32
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_low_rank_add_f16_r32(
+        &self,
+        x_f32: CUdeviceptr,
+        a_f16: CUdeviceptr,
+        b_f16: CUdeviceptr,
+        y_io: CUdeviceptr,
+        row_scales: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        rank: usize,
+        default_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if rank == 0 || rank > SM75_MAX_LORA_RANK as usize {
+            return Err(format!(
+                "lora_low_rank_add_f16_r32 rank {rank} outside 1..={SM75_MAX_LORA_RANK}"
+            ));
+        }
+        if let Some(ref g) = self.ptxgen {
+            let grid_x = div_ceil_u32(n, 4)?;
+            let grid_y = to_u32_nonzero(m, "m")?;
+            let mut x_p = x_f32;
+            let mut a_p = a_f16;
+            let mut b_p = b_f16;
+            let mut y_p = y_io;
+            let mut s_p = row_scales;
+            let mut m_i = to_i32(m, "m")?;
+            let mut n_i = to_i32(n, "n")?;
+            let mut k_i = to_i32(k, "k")?;
+            let mut r_i = to_i32(rank, "rank")?;
+            let mut ds_f = default_scale;
+            let mut params = [
+                &mut x_p as *mut u64 as *mut c_void,
+                &mut a_p as *mut u64 as *mut c_void,
+                &mut b_p as *mut u64 as *mut c_void,
+                &mut y_p as *mut u64 as *mut c_void,
+                &mut s_p as *mut u64 as *mut c_void,
+                &mut m_i as *mut i32 as *mut c_void,
+                &mut n_i as *mut i32 as *mut c_void,
+                &mut k_i as *mut i32 as *mut c_void,
+                &mut r_i as *mut i32 as *mut c_void,
+                &mut ds_f as *mut f32 as *mut c_void,
+            ];
+            // SAFETY: Parameter layout matches k_ptxgen_lora_low_rank_add_f16_r32 ABI and rank in 1..=32 is validated.
+            return unsafe {
+                g.lora_low_rank_add_f16_r32
+                    .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+            };
+        }
+        self.lora_low_rank_add_f16_r32_legacy(
+            x_f32,
+            a_f16,
+            b_f16,
+            y_io,
+            row_scales,
+            m,
+            n,
+            k,
+            rank,
+            default_scale,
+            stream,
+        )
     }
 }
