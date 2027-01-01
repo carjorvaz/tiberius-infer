@@ -178,9 +178,7 @@ impl ModelRunner for NemoChonkModelRunner {
         self.rt.commit_prefix(seq, full_tokens);
     }
 
-    fn commit_prefix_dsa_only(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
-        self.rt.commit_prefix(seq, full_tokens);
-    }
+    fn commit_prefix_dsa_only(&mut self, _seq: &SeqKvState, _full_tokens: &[i32]) {}
 
     fn free_seq(&mut self, seq: SeqKvState) {
         self.rt.free_seq(seq);

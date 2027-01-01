@@ -71,9 +71,11 @@ use hybrid_graph::NcWholeStepResources;
 use span_gpu::{forward_span_prefill_gpu_with_adapters, SpanPrefillGpuWorkspace};
 use span_prefill::SpanPrefillConfig;
 
-const MAX_PREFIX_CHECKPOINTS: usize = 6;
-const MAX_PREFIX_CACHE_BYTES: usize = 512 * 1024 * 1024;
-const PREFIX_CHECKPOINT_LENS: &[usize] = &[128, 256, 512, 1024, 2048, 4096];
+const MAX_PREFIX_CHECKPOINTS: usize = 24;
+const MAX_PREFIX_CACHE_BYTES: usize = 8 * 1024 * 1024 * 1024;
+const PREFIX_CHECKPOINT_LENS: &[usize] = &[
+    128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
+];
 const DEFAULT_PREFILL_SWAPS_PER_CHUNK: usize = 8;
 const MAX_PREFILL_SWAPS_PER_CHUNK: usize = 64;
 const MTP_POOL_ISOLATION_STRIDE_PAD: usize = 64;
@@ -3634,11 +3636,45 @@ impl NemoChonkRuntime {
                     return Ok(());
                 }
                 let sp = &g.slot_pool;
+                let kv_row_b = kv_row_bytes_for_quant(self.cfg.head_dim, sp.kv_quant);
+                let idx_row_b = kv_row_bytes_for_quant(self.cfg.indexer_head_dim, sp.kv_quant);
+                let k_bytes = n_tok.saturating_mul(kv_row_b);
+                let idx_bytes = n_tok.saturating_mul(idx_row_b);
+                let n_mqa = sp.mqa_k_caches[slot].len();
+                let mtp_len = sp.mtp_seq_len[slot];
+                let has_mtp_caches = mtp_len > 0
+                    && sp.mtp_k_caches[slot].is_some()
+                    && sp.mtp_v_caches[slot].is_some()
+                    && sp.mtp_idx_k_caches[slot].is_some();
+                let mtp_bytes = if has_mtp_caches {
+                    mtp_len
+                        .saturating_mul(kv_row_b)
+                        .saturating_mul(2)
+                        .saturating_add(mtp_len.saturating_mul(idx_row_b))
+                } else {
+                    0
+                };
+                let est_total_b = toks
+                    .len()
+                    .saturating_mul(4)
+                    .saturating_add(
+                        sp.gdp_conv_pools
+                            .len()
+                            .saturating_mul(sp.gdp_conv_slot_bytes),
+                    )
+                    .saturating_add(sp.gdp_s_pools.len().saturating_mul(sp.gdp_s_slot_bytes))
+                    .saturating_add(
+                        n_mqa.saturating_mul(k_bytes.saturating_mul(2).saturating_add(idx_bytes)),
+                    )
+                    .saturating_add(mtp_bytes);
+                if est_total_b > MAX_PREFIX_CACHE_BYTES {
+                    return Ok(());
+                }
                 let conv_off = slot.saturating_mul(sp.gdp_conv_slot_bytes);
                 let s_off = slot.saturating_mul(sp.gdp_s_slot_bytes);
                 let mut conv_states = Vec::with_capacity(sp.gdp_conv_pools.len());
                 let mut s_states = Vec::with_capacity(sp.gdp_s_pools.len());
-                let mut total_b = toks.len() * 4;
+                let mut total_b = toks.len().saturating_mul(4);
                 for cb in &sp.gdp_conv_pools {
                     let mut host = vec![0.0f32; sp.gdp_conv_slot_bytes / 4];
                     cb.download_at_async(conv_off, &mut host, &g.stream)?;
@@ -3651,11 +3687,6 @@ impl NemoChonkRuntime {
                     total_b = total_b.saturating_add(sp.gdp_s_slot_bytes);
                     s_states.push(host);
                 }
-                let kv_row_b = kv_row_bytes_for_quant(self.cfg.head_dim, sp.kv_quant);
-                let idx_row_b = kv_row_bytes_for_quant(self.cfg.indexer_head_dim, sp.kv_quant);
-                let k_bytes = n_tok.saturating_mul(kv_row_b);
-                let idx_bytes = n_tok.saturating_mul(idx_row_b);
-                let n_mqa = sp.mqa_k_caches[slot].len();
                 let mut mqa_k = Vec::with_capacity(n_mqa);
                 let mut mqa_v = Vec::with_capacity(n_mqa);
                 let mut mqa_idx_k = Vec::with_capacity(n_mqa);
@@ -3671,8 +3702,7 @@ impl NemoChonkRuntime {
                     mqa_v.push(vh);
                     mqa_idx_k.push(ih);
                 }
-                let mtp_len = sp.mtp_seq_len[slot];
-                let (mtp_k, mtp_v, mtp_idx_k) = if mtp_len > 0 {
+                let (mtp_k, mtp_v, mtp_idx_k) = if has_mtp_caches {
                     if let (Some(kc), Some(vc), Some(ic)) = (
                         &sp.mtp_k_caches[slot],
                         &sp.mtp_v_caches[slot],
@@ -3743,6 +3773,9 @@ impl NemoChonkRuntime {
                 }
                 let st_clone = c.slots[slot].clone();
                 let total_b = st_clone.gdp_state_bytes_f32() + toks.len() * 4;
+                if total_b > MAX_PREFIX_CACHE_BYTES {
+                    return Ok(());
+                }
                 while c.prefix_cache.len() >= MAX_PREFIX_CHECKPOINTS
                     || c.prefix_cache_bytes.saturating_add(total_b) > MAX_PREFIX_CACHE_BYTES
                 {
