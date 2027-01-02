@@ -45,9 +45,15 @@ use ti_nemochonk::repack_r4::{
     col_major_mxfp4_bytes, default_dax_throttle_config, r4_matrix_bytes, ColdDaxLayerInit,
     ColMajorMxfp4WDown, NemochonkCpuArena, OptaneDaxDirectStore, OPTANE_DAX_MAX_READ_MB_PER_S,
 };
+use ti_nemochonk::runtime::gpu_exec::{
+    dsa_scores_scratch_bytes, dsa_scores_tile_m, DECODE_BATCH_MAX, DSA_SCORE_SCRATCH_TARGET_BYTES,
+    PREFILL_CHUNK_MAX,
+};
 use ti_nemochonk::runtime::span_prefill::{
-    partition_span_misses_for_borrowed_owners, select_span_borrow_candidates, SpanPrefillConfig,
-    VcacheBorrowState, DEFAULT_SPAN_BORROW_SLOTS,
+    max_borrowable_span_tokens, partition_span_misses_for_borrowed_owners,
+    select_span_borrow_candidates, select_span_vram_borrow_plan, SpanActSlabLayout,
+    SpanPrefillConfig, VcacheBorrowState, DEFAULT_SPAN_BORROW_SLOTS, MAX_SINGLE_PASS_SPAN_TOKENS,
+    SPAN_ACT_SLAB_ALIGN,
 };
 use ti_nemochonk::runtime::{
     build_nemochonk_layer_weights, parse_mtp_vram_weight_env, resolve_vcache_min_floor_slots,
@@ -4030,6 +4036,143 @@ fn run_bmc_vcache_borrow_span_scoped() -> Result<BmcStats, SimFailure> {
         stats.checks_passed += 1;
         stats.states_explored += 1;
     }
+
+    for &(max_b, max_ctx, exp_bytes) in &[
+        (PREFILL_CHUNK_MAX, 262_144usize, 8 * 1024 * 1024usize),
+        (PREFILL_CHUNK_MAX, 524_288usize, 16 * 1024 * 1024usize),
+        (PREFILL_CHUNK_MAX, 1_048_576usize, 32 * 1024 * 1024usize),
+        (2048usize, 262_144usize, 8 * 1024 * 1024usize),
+        (PREFILL_CHUNK_MAX, 4_096usize, PREFILL_CHUNK_MAX * 4_096 * 4),
+    ] {
+        step += 1;
+        stats.transitions_checked += 1;
+        let got = dsa_scores_scratch_bytes(max_b, max_ctx);
+        let min_dec = DECODE_BATCH_MAX.min(max_b).max(1) * max_ctx * 4;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            got == exp_bytes
+                && got >= min_dec
+                && got <= max_b.saturating_mul(max_ctx).saturating_mul(4)
+                && (got <= DSA_SCORE_SCRATCH_TARGET_BYTES || got == min_dec),
+            "dsa_scores_scratch_bytes reclaims 256K..1M static VRAM while preserving 1-launch decode/MTP CUDA Graphs",
+            || format!("max_b={max_b} max_ctx={max_ctx} got={got} exp={exp_bytes}"),
+        )?;
+        stats.checks_passed += 1;
+        stats.states_explored += 1;
+    }
+
+    let buf_256k = dsa_scores_scratch_bytes(PREFILL_CHUNK_MAX, 262_144);
+    for &(m, n_kv) in &[
+        (1usize, 262_144usize),
+        (4, 262_144),
+        (8, 262_144),
+        (64, 262_144),
+        (256, 262_144),
+        (256, 65_536),
+        (256, 8_192),
+        (256, 4_096),
+    ] {
+        step += 1;
+        stats.transitions_checked += 1;
+        let tm = dsa_scores_tile_m(buf_256k, m, n_kv, 4, 128)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "dsa_scores_tile_m", e))?;
+        let decode_single_launch = m > DECODE_BATCH_MAX || tm == m;
+        let aligned_or_full = tm == m || (tm % 8 == 0);
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            tm >= 1 && tm <= m && tm * n_kv * 4 <= buf_256k && decode_single_launch && aligned_or_full,
+            "dsa_scores_tile_m strictly bounds tile_m*n_kv*4 <= scratch bytes and aligns Nano-95B tiles to 8",
+            || format!("m={m} n_kv={n_kv} tm={tm} buf={buf_256k}"),
+        )?;
+        stats.checks_passed += 1;
+        stats.states_explored += 1;
+    }
+
+    let sp24 = SpanPrefillConfig::single_pass_24k();
+    let lay24 = SpanActSlabLayout::compute(MAX_SINGLE_PASS_SPAN_TOKENS, 768, 10)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 1, "SpanActSlabLayout", e))?;
+    let slab_align_ok = lay24.z_lat_off % SPAN_ACT_SLAB_ALIGN == 0
+        && lay24.y_lat_off % SPAN_ACT_SLAB_ALIGN == 0
+        && lay24.row_ids_off % SPAN_ACT_SLAB_ALIGN == 0
+        && lay24.weights_off % SPAN_ACT_SLAB_ALIGN == 0
+        && lay24.total_bytes % SPAN_ACT_SLAB_ALIGN == 0
+        && lay24.z_lat_off + lay24.z_lat_bytes <= lay24.y_lat_off
+        && lay24.y_lat_off + lay24.y_lat_bytes <= lay24.row_ids_off
+        && lay24.row_ids_off + lay24.row_ids_bytes <= lay24.weights_off
+        && lay24.weights_off + lay24.weights_bytes <= lay24.total_bytes;
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        sp24.span_tokens == MAX_SINGLE_PASS_SPAN_TOKENS
+            && sp24.validate().is_ok()
+            && slab_align_ok
+            && lay24.total_bytes <= 112 * 1024 * 1024,
+        "SpanActSlabLayout packs 24K Nano-95B activations with 256B alignment under 112 MiB",
+        || format!("lay24={lay24:?}"),
+    )?;
+    stats.checks_passed += 1;
+
+    let nano_stride = 3_342_336usize;
+    let borrow_full = max_borrowable_span_tokens(&[(800, nano_stride)], 4, 768, 10, MAX_SINGLE_PASS_SPAN_TOKENS);
+    let borrow_tight = max_borrowable_span_tokens(&[(24, nano_stride)], 4, 768, 10, MAX_SINGLE_PASS_SPAN_TOKENS);
+    let tight_lay = SpanActSlabLayout::compute(borrow_tight, 768, 10)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 1, "tight SpanActSlabLayout", e))?;
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        borrow_full == MAX_SINGLE_PASS_SPAN_TOKENS
+            && borrow_tight > 10_000
+            && borrow_tight < MAX_SINGLE_PASS_SPAN_TOKENS
+            && tight_lay.total_bytes + SPAN_ACT_SLAB_ALIGN <= 20 * nano_stride,
+        "max_borrowable_span_tokens unlocks full 24K on Nano-95B and prevents OOM on tight vcache pools",
+        || format!("full={borrow_full} tight={borrow_tight} tight_bytes={}", tight_lay.total_bytes),
+    )?;
+    stats.checks_passed += 1;
+
+    let plan_slab_bytes = 3 * stride;
+    let bplan = select_span_vram_borrow_plan(&excl_vc, &[(12, stride)], plan_slab_bytes, 4, stride, stride);
+    let all_b = bplan.all_borrowed_slots();
+    let uniq_all: BTreeSet<(usize, usize)> = all_b.iter().map(|b| (b.pool_idx, b.slot)).collect();
+    let disjoint_pcie_slab = bplan.slab.is_some_and(|sb| {
+        bplan.pcie_slots.iter().all(|p| {
+            p.pool_idx != sb.pool_idx
+                || p.slot < sb.slot_start
+                || p.slot >= sb.slot_start + sb.n_slots
+        }) && bplan.slab_owners.iter().all(|o| {
+            bplan
+                .lookup_slab_owner_rel_slot(o.owner_moe_idx, o.owner_eid)
+                .is_some_and(|rel| sb.slot_start + rel == o.slot)
+        })
+    });
+    let mut plan_st = VcacheBorrowState::new();
+    let acquire_plan_ok = plan_st.acquire(&all_b).is_ok();
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        bplan.slab.is_some()
+            && bplan.pcie_slots.len() == 4
+            && uniq_all.len() == all_b.len()
+            && disjoint_pcie_slab
+            && acquire_plan_ok,
+        "select_span_vram_borrow_plan produces strictly disjoint pcie_slots and slab_owners accepted by VcacheBorrowState",
+        || format!("bplan={bplan:?}"),
+    )?;
+    stats.checks_passed += 1;
 
     Ok(stats)
 }

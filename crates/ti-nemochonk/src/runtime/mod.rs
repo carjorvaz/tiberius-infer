@@ -27,6 +27,14 @@ use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
 use ti_moe::dax_throttle::{
     DaxCachePriorConfig, DaxStepDecision, DaxThrottleConfig, DaxThrottleMode, DaxThrottleState,
 };
+use ti_moe::dual_reality::{
+    apply_dual_reality_logits_in_place, evaluate_official_gate, DualRealityConfig,
+    DualRealityGateDecision, DualRealityTelemetry,
+};
+use ti_moe::gdp_steer::{
+    fnv1a64, CompiledGdpPrompt, GdpStateDelta, GdpStateGeometry, GdpSteerStats,
+    GDP_STATE_FLAG_HAS_LAST_H, GDP_STATE_FLAG_HAS_MQA_KV,
+};
 use ti_moe::vcache_policy::{VcachePolicyConfig, DEFAULT_MIN_SLOTS_PER_LAYER};
 use ti_sched::{
     compact_row_covers_top_p, compute_target_probs, DraftCandidate, LogitRow, RunnerStepMetrics,
@@ -69,7 +77,9 @@ use gpu_weights::{
 };
 use hybrid_graph::NcWholeStepResources;
 use span_gpu::{forward_span_prefill_gpu_with_adapters, SpanPrefillGpuWorkspace};
-use span_prefill::SpanPrefillConfig;
+use span_prefill::{
+    max_borrowable_span_tokens, SpanActSlabLayout, SpanPrefillConfig, MAX_SINGLE_PASS_SPAN_TOKENS,
+};
 
 const MAX_PREFIX_CHECKPOINTS: usize = 24;
 const MAX_PREFIX_CACHE_BYTES: usize = 8 * 1024 * 1024 * 1024;
@@ -571,6 +581,9 @@ pub struct NemoChonkRuntime {
     slot_steer_strengths: Vec<f32>,
     batch_steer_strengths: Vec<f32>,
     default_steer_strength: f32,
+    dual_reality_cfg: DualRealityConfig,
+    dual_reality_telemetry: DualRealityTelemetry,
+    slot_decode_steps: Vec<usize>,
     slot_mtp_gates: Vec<NemoChonkAdaptiveMtpGate>,
     pending_spec_slot: Option<usize>,
     last_spec_slot: Option<usize>,
@@ -608,13 +621,33 @@ fn env_opt_bool(name: &str) -> Option<bool> {
     }
 }
 
-fn next_span_radix_cap(cur_pos: usize, max_len: usize) -> usize {
+fn env_opt_usize(name: &str) -> Option<usize> {
+    let raw = std::env::var(name).ok()?;
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<usize>().ok().filter(|&v| v > 0)
+}
+
+fn next_span_radix_cap(cur_pos: usize, rem: usize, cap: usize) -> usize {
+    let cap = cap.max(1);
+    let max_len = rem.min(cap).max(1);
+    if rem <= cap {
+        return max_len;
+    }
+    let min_spans = rem.div_ceil(cap);
+    let mut best: Option<usize> = None;
     for &target in PREFIX_CHECKPOINT_LENS {
-        if target >= 512 && cur_pos < target && cur_pos.saturating_add(max_len) > target {
-            return target - cur_pos;
+        if target >= 512 && cur_pos < target && cur_pos.saturating_add(max_len) >= target {
+            let step = target - cur_pos;
+            let tail = rem.saturating_sub(step);
+            if tail == 0 || 1usize.saturating_add(tail.div_ceil(cap)) <= min_spans {
+                best = Some(step);
+            }
         }
     }
-    max_len
+    best.unwrap_or(max_len)
 }
 
 fn build_slot_mtp_gates(
@@ -994,7 +1027,7 @@ fn build_vcache_for_cfg(
         active_layers,
         budget.vcache_vram_bytes,
         mean_expert_bytes,
-        use_layer_weights,
+        use_layer_weights || initial_profile.is_some(),
     );
 
     let vcache_cfg = VcachePolicyConfig {
@@ -1675,6 +1708,15 @@ impl NemoChonkRuntime {
         let graphs = NemoChonkDecodeGraphs::new(rt_cfg.use_cuda_graphs);
         let layer_major_prefill_enabled = rt_cfg.layer_major_prefill
             || env_opt_bool("TI_NEMOCHONK_LAYER_MAJOR_PREFILL").unwrap_or(false);
+        let mut span_prefill_cfg = if layer_major_prefill_enabled {
+            SpanPrefillConfig::single_pass_24k()
+        } else {
+            SpanPrefillConfig::default()
+        };
+        if let Some(toks) = env_opt_usize("TI_NEMOCHONK_SPAN_TOKENS") {
+            span_prefill_cfg.span_tokens =
+                toks.clamp(span_prefill_cfg.min_tokens, MAX_SINGLE_PASS_SPAN_TOKENS);
+        }
 
         let mut vcache = vcache;
         let mut dax_store = dax_store;
@@ -1766,6 +1808,7 @@ impl NemoChonkRuntime {
             vram_total_bytes: vram_used,
         };
 
+        let slot_decode_steps = vec![0usize; slot_tokens.len()];
         Ok(Self {
             cfg,
             rt_cfg,
@@ -1788,6 +1831,9 @@ impl NemoChonkRuntime {
             slot_steer_strengths,
             batch_steer_strengths: Vec::new(),
             default_steer_strength: 0.0,
+            dual_reality_cfg: DualRealityConfig::default(),
+            dual_reality_telemetry: DualRealityTelemetry::default(),
+            slot_decode_steps,
             slot_mtp_gates,
             pending_spec_slot: None,
             last_spec_slot: None,
@@ -1800,7 +1846,7 @@ impl NemoChonkRuntime {
             decode_swaps_per_step,
             prefill_swaps_per_chunk,
             layer_major_prefill_enabled,
-            span_prefill_cfg: SpanPrefillConfig::default(),
+            span_prefill_cfg,
             thermal_poller,
             last_dax_epoch_at: Instant::now(),
             last_dax_observed_bytes,
@@ -1931,6 +1977,7 @@ impl NemoChonkRuntime {
             prefix_tick: 0,
         };
 
+        let slot_decode_steps = vec![0usize; slot_tokens.len()];
         Ok(Self {
             cfg,
             rt_cfg,
@@ -1953,6 +2000,9 @@ impl NemoChonkRuntime {
             slot_steer_strengths,
             batch_steer_strengths: Vec::new(),
             default_steer_strength: 0.0,
+            dual_reality_cfg: DualRealityConfig::default(),
+            dual_reality_telemetry: DualRealityTelemetry::default(),
+            slot_decode_steps,
             slot_mtp_gates,
             pending_spec_slot: None,
             last_spec_slot: None,
@@ -3905,6 +3955,674 @@ impl NemoChonkRuntime {
         }
     }
 
+    pub fn set_dual_reality_config(&mut self, cfg: DualRealityConfig) -> Result<(), String> {
+        cfg.validate()?;
+        if cfg.is_active() && cfg.heretic_lora_scale != 0.0 && !self.has_lora() {
+            return Err(
+                "dual_reality alpha != 0 with heretic_lora_scale != 0 requires a loaded LoRA adapter"
+                    .to_string(),
+            );
+        }
+        self.dual_reality_cfg = cfg;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn dual_reality_config(&self) -> &DualRealityConfig {
+        &self.dual_reality_cfg
+    }
+
+    #[inline]
+    pub fn dual_reality_telemetry(&self) -> DualRealityTelemetry {
+        self.dual_reality_telemetry
+    }
+
+    pub fn gdp_config_hash64(&self) -> u64 {
+        let mut buf = [0u8; 72];
+        buf[0..8].copy_from_slice(&(self.cfg.n_layer as u64).to_le_bytes());
+        buf[8..16].copy_from_slice(&(self.cfg.n_embd as u64).to_le_bytes());
+        buf[16..24].copy_from_slice(&(self.cfg.vocab_size as u64).to_le_bytes());
+        buf[24..32].copy_from_slice(&(self.cfg.n_gdp_layers() as u64).to_le_bytes());
+        buf[32..40].copy_from_slice(&(self.cfg.ssm_group_count as u64).to_le_bytes());
+        buf[40..48].copy_from_slice(&(self.cfg.ssm_state_size as u64).to_le_bytes());
+        buf[48..56].copy_from_slice(&(self.cfg.gdp_v_head_dim() as u64).to_le_bytes());
+        buf[56..64].copy_from_slice(&(self.cfg.ssm_conv_kernel as u64).to_le_bytes());
+        buf[64..72].copy_from_slice(&(self.cfg.n_mqa_dsa_layers() as u64).to_le_bytes());
+        fnv1a64(&buf)
+    }
+
+    pub fn gdp_state_geometry(&self) -> GdpStateGeometry {
+        let (kv_quant_tag, mqa_k_row_bytes, mqa_v_row_bytes, mqa_idx_row_bytes) =
+            match &self.backend {
+                RuntimeBackend::Gpu(g) => {
+                    let tag = match g.slot_pool.kv_quant {
+                        NemoChonkKvQuant::F16 => 1u32,
+                        NemoChonkKvQuant::Q8_0 => 2u32,
+                        NemoChonkKvQuant::Int8 => 3u32,
+                    };
+                    (
+                        tag,
+                        kv_row_bytes_for_quant(self.cfg.head_dim, g.slot_pool.kv_quant) as u32,
+                        kv_row_bytes_for_quant(self.cfg.value_head_dim, g.slot_pool.kv_quant)
+                            as u32,
+                        kv_row_bytes_for_quant(self.cfg.indexer_head_dim, g.slot_pool.kv_quant)
+                            as u32,
+                    )
+                }
+                RuntimeBackend::Cpu(c) => {
+                    let n_kv = c
+                        .slots
+                        .first()
+                        .and_then(|s| s.mqa_caches.first())
+                        .map_or(1usize, |m| m.n_kv_heads);
+                    (
+                        0u32,
+                        (n_kv.saturating_mul(self.cfg.head_dim).saturating_mul(4)) as u32,
+                        (n_kv
+                            .saturating_mul(self.cfg.value_head_dim)
+                            .saturating_mul(4)) as u32,
+                        (self.cfg.indexer_head_dim.saturating_mul(4)) as u32,
+                    )
+                }
+            };
+        GdpStateGeometry {
+            n_gdp_layers: self.cfg.n_gdp_layers() as u32,
+            n_heads: self.cfg.ssm_group_count as u32,
+            k_dim: self.cfg.ssm_state_size as u32,
+            v_dim: self.cfg.gdp_v_head_dim() as u32,
+            d_conv: self.cfg.ssm_conv_kernel as u32,
+            conv_channels: self.cfg.gdp_conv_channels() as u32,
+            hidden_dim: self.cfg.n_embd as u32,
+            n_mqa_layers: self.cfg.n_mqa_dsa_layers() as u32,
+            mqa_k_row_bytes,
+            mqa_v_row_bytes,
+            mqa_idx_row_bytes,
+            kv_quant_tag,
+        }
+    }
+
+    pub fn export_compiled_gdp_prompt(
+        &mut self,
+        slot: usize,
+        include_mqa_kv: bool,
+    ) -> Result<CompiledGdpPrompt, String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
+        }
+        let geometry = self.gdp_state_geometry();
+        let config_hash64 = self.gdp_config_hash64();
+        let adapter_key = self.slot_adapter_keys[slot];
+        let prefix_tokens = self.slot_tokens[slot].clone();
+        let n_tok = prefix_tokens.len();
+        let mut flags = GDP_STATE_FLAG_HAS_LAST_H;
+        if include_mqa_kv {
+            flags |= GDP_STATE_FLAG_HAS_MQA_KV;
+        }
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let sp = &g.slot_pool;
+                let conv_off = slot.saturating_mul(sp.gdp_conv_slot_bytes);
+                let s_off = slot.saturating_mul(sp.gdp_s_slot_bytes);
+                let mut conv_states = Vec::with_capacity(sp.gdp_conv_pools.len());
+                let mut s_states = Vec::with_capacity(sp.gdp_s_pools.len());
+                for cb in &sp.gdp_conv_pools {
+                    let mut host = vec![0.0f32; sp.gdp_conv_slot_bytes / 4];
+                    cb.download_at_async(conv_off, &mut host, &g.stream)?;
+                    conv_states.push(host);
+                }
+                for sb in &sp.gdp_s_pools {
+                    let mut host = vec![0.0f32; sp.gdp_s_slot_bytes / 4];
+                    sb.download_at_async(s_off, &mut host, &g.stream)?;
+                    s_states.push(host);
+                }
+                let mut mqa_k = Vec::new();
+                let mut mqa_v = Vec::new();
+                let mut mqa_idx_k = Vec::new();
+                if include_mqa_kv {
+                    let n_mqa = sp.mqa_k_caches[slot].len();
+                    let k_bytes = n_tok.saturating_mul(geometry.mqa_k_row_bytes as usize);
+                    let v_bytes = n_tok.saturating_mul(geometry.mqa_v_row_bytes as usize);
+                    let idx_bytes = n_tok.saturating_mul(geometry.mqa_idx_row_bytes as usize);
+                    mqa_k.reserve(n_mqa);
+                    mqa_v.reserve(n_mqa);
+                    mqa_idx_k.reserve(n_mqa);
+                    for i in 0..n_mqa {
+                        let mut kh = vec![0u8; k_bytes];
+                        let mut vh = vec![0u8; v_bytes];
+                        let mut ih = vec![0u8; idx_bytes];
+                        if k_bytes > 0 {
+                            sp.mqa_k_caches[slot][i].download_at_async(0, &mut kh, &g.stream)?;
+                        }
+                        if v_bytes > 0 {
+                            sp.mqa_v_caches[slot][i].download_at_async(0, &mut vh, &g.stream)?;
+                        }
+                        if idx_bytes > 0 {
+                            sp.mqa_idx_k_caches[slot][i].download_at_async(0, &mut ih, &g.stream)?;
+                        }
+                        mqa_k.push(kh);
+                        mqa_v.push(vh);
+                        mqa_idx_k.push(ih);
+                    }
+                }
+                g.stream.synchronize()?;
+                let prompt = CompiledGdpPrompt {
+                    geometry,
+                    flags,
+                    adapter_key,
+                    config_hash64,
+                    prefix_tokens,
+                    conv_states,
+                    s_states,
+                    last_h_final: sp.last_h_final[slot].clone(),
+                    mqa_k,
+                    mqa_v,
+                    mqa_idx_k,
+                };
+                prompt.validate()?;
+                Ok(prompt)
+            }
+            RuntimeBackend::Cpu(c) => {
+                let st = &c.slots[slot];
+                let conv_states: Vec<Vec<f32>> = st
+                    .gdp_states
+                    .iter()
+                    .map(|g| g.conv_state.clone())
+                    .collect();
+                let s_states: Vec<Vec<f32>> =
+                    st.gdp_states.iter().map(|g| g.s_mat.clone()).collect();
+                let mut mqa_k = Vec::new();
+                let mut mqa_v = Vec::new();
+                let mut mqa_idx_k = Vec::new();
+                if include_mqa_kv {
+                    let n_mqa = st.mqa_caches.len();
+                    mqa_k.reserve(n_mqa);
+                    mqa_v.reserve(n_mqa);
+                    mqa_idx_k.reserve(n_mqa);
+                    for cache in &st.mqa_caches {
+                        let k_elems = n_tok.saturating_mul(cache.k_stride());
+                        let v_elems = n_tok.saturating_mul(cache.v_stride());
+                        let i_elems = n_tok.saturating_mul(cache.indexer_head_dim);
+                        let mut kb = Vec::with_capacity(k_elems.saturating_mul(4));
+                        for &v in &cache.k_cache[..k_elems] {
+                            kb.extend_from_slice(&v.to_le_bytes());
+                        }
+                        let mut vb = Vec::with_capacity(v_elems.saturating_mul(4));
+                        for &v in &cache.v_cache[..v_elems] {
+                            vb.extend_from_slice(&v.to_le_bytes());
+                        }
+                        let mut ib = Vec::with_capacity(i_elems.saturating_mul(4));
+                        for &v in &cache.idx_k_cache[..i_elems] {
+                            ib.extend_from_slice(&v.to_le_bytes());
+                        }
+                        mqa_k.push(kb);
+                        mqa_v.push(vb);
+                        mqa_idx_k.push(ib);
+                    }
+                }
+                let prompt = CompiledGdpPrompt {
+                    geometry,
+                    flags,
+                    adapter_key,
+                    config_hash64,
+                    prefix_tokens,
+                    conv_states,
+                    s_states,
+                    last_h_final: c.slot_last_h[slot].clone(),
+                    mqa_k,
+                    mqa_v,
+                    mqa_idx_k,
+                };
+                prompt.validate()?;
+                Ok(prompt)
+            }
+        }
+    }
+
+    pub fn import_compiled_gdp_prompt(
+        &mut self,
+        slot: usize,
+        prompt: &CompiledGdpPrompt,
+    ) -> Result<usize, String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
+        }
+        prompt.validate()?;
+        let expected_hash = self.gdp_config_hash64();
+        if prompt.config_hash64 != expected_hash {
+            return Err(format!(
+                "CompiledGdpPrompt config_hash64 mismatch: got {:#018x}, expected {:#018x}",
+                prompt.config_hash64, expected_hash
+            ));
+        }
+        let expected_geom = self.gdp_state_geometry();
+        if prompt.geometry.n_gdp_layers != expected_geom.n_gdp_layers
+            || prompt.geometry.n_heads != expected_geom.n_heads
+            || prompt.geometry.k_dim != expected_geom.k_dim
+            || prompt.geometry.v_dim != expected_geom.v_dim
+            || prompt.geometry.d_conv != expected_geom.d_conv
+            || prompt.geometry.conv_channels != expected_geom.conv_channels
+            || prompt.geometry.hidden_dim != expected_geom.hidden_dim
+        {
+            return Err("CompiledGdpPrompt GDP geometry mismatch".to_string());
+        }
+        if prompt.has_mqa_kv() && prompt.geometry != expected_geom {
+            return Err("CompiledGdpPrompt MQA KV geometry/quant mismatch".to_string());
+        }
+        let n_tok = prompt.prefix_tokens.len();
+        if prompt.has_mqa_kv() && n_tok > self.rt_cfg.max_context {
+            return Err(format!(
+                "CompiledGdpPrompt prefix_len {n_tok} > max_context {}",
+                self.rt_cfg.max_context
+            ));
+        }
+        self.reset_slot(slot)?;
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let sp = &mut g.slot_pool;
+                let conv_off = slot.saturating_mul(sp.gdp_conv_slot_bytes);
+                let s_off = slot.saturating_mul(sp.gdp_s_slot_bytes);
+                for (dst, src) in sp.gdp_conv_pools.iter().zip(prompt.conv_states.iter()) {
+                    dst.upload_at_async(conv_off, src, &g.stream)?;
+                }
+                for (dst, src) in sp.gdp_s_pools.iter().zip(prompt.s_states.iter()) {
+                    dst.upload_at_async(s_off, src, &g.stream)?;
+                }
+                if prompt.has_mqa_kv() {
+                    for i in 0..sp.mqa_k_caches[slot].len() {
+                        if !prompt.mqa_k[i].is_empty() {
+                            sp.mqa_k_caches[slot][i].upload_at_async(
+                                0,
+                                &prompt.mqa_k[i],
+                                &g.stream,
+                            )?;
+                        }
+                        if !prompt.mqa_v[i].is_empty() {
+                            sp.mqa_v_caches[slot][i].upload_at_async(
+                                0,
+                                &prompt.mqa_v[i],
+                                &g.stream,
+                            )?;
+                        }
+                        if !prompt.mqa_idx_k[i].is_empty() {
+                            sp.mqa_idx_k_caches[slot][i].upload_at_async(
+                                0,
+                                &prompt.mqa_idx_k[i],
+                                &g.stream,
+                            )?;
+                        }
+                    }
+                    sp.seq_len[slot] = n_tok;
+                } else {
+                    sp.seq_len[slot] = 0;
+                }
+                sp.mtp_seq_len[slot] = 0;
+                if prompt.has_last_h_final() {
+                    sp.last_h_final[slot].copy_from_slice(&prompt.last_h_final);
+                }
+                g.stream.synchronize()?;
+            }
+            RuntimeBackend::Cpu(c) => {
+                let st = &mut c.slots[slot];
+                for (dst, src) in st.gdp_states.iter_mut().zip(prompt.conv_states.iter()) {
+                    dst.conv_state.copy_from_slice(src);
+                }
+                for (dst, src) in st.gdp_states.iter_mut().zip(prompt.s_states.iter()) {
+                    dst.s_mat.copy_from_slice(src);
+                }
+                if prompt.has_mqa_kv() {
+                    for (il, cache) in st.mqa_caches.iter_mut().enumerate() {
+                        for (dst, ch) in cache
+                            .k_cache
+                            .iter_mut()
+                            .zip(prompt.mqa_k[il].chunks_exact(4))
+                        {
+                            *dst = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                        }
+                        for (dst, ch) in cache
+                            .v_cache
+                            .iter_mut()
+                            .zip(prompt.mqa_v[il].chunks_exact(4))
+                        {
+                            *dst = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                        }
+                        for (dst, ch) in cache
+                            .idx_k_cache
+                            .iter_mut()
+                            .zip(prompt.mqa_idx_k[il].chunks_exact(4))
+                        {
+                            *dst = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                        }
+                        cache.seq_len = n_tok;
+                    }
+                    st.seq_len = n_tok;
+                } else {
+                    for cache in &mut st.mqa_caches {
+                        cache.seq_len = 0;
+                    }
+                    st.seq_len = 0;
+                }
+                st.mtp_seq_len = 0;
+                if prompt.has_last_h_final() {
+                    c.slot_last_h[slot].copy_from_slice(&prompt.last_h_final);
+                }
+            }
+        }
+        if prompt.has_mqa_kv() {
+            self.slot_tokens[slot] = prompt.prefix_tokens.clone();
+            Ok(n_tok)
+        } else {
+            self.slot_tokens[slot].clear();
+            Ok(0)
+        }
+    }
+
+    pub fn inject_gdp_state_delta(
+        &mut self,
+        slot: usize,
+        delta: &GdpStateDelta,
+        beta: f32,
+    ) -> Result<GdpSteerStats, String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
+        }
+        delta.validate()?;
+        let expected_hash = self.gdp_config_hash64();
+        if delta.config_hash64 != expected_hash {
+            return Err(format!(
+                "GdpStateDelta config_hash64 mismatch: got {:#018x}, expected {:#018x}",
+                delta.config_hash64, expected_hash
+            ));
+        }
+        if beta == 0.0 {
+            return Ok(GdpSteerStats::default());
+        }
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let sp = &g.slot_pool;
+                let conv_off = slot.saturating_mul(sp.gdp_conv_slot_bytes);
+                let s_off = slot.saturating_mul(sp.gdp_s_slot_bytes);
+                let mut conv_states = Vec::with_capacity(if delta.include_conv {
+                    sp.gdp_conv_pools.len()
+                } else {
+                    0
+                });
+                let mut s_states = Vec::with_capacity(sp.gdp_s_pools.len());
+                if delta.include_conv {
+                    for cb in &sp.gdp_conv_pools {
+                        let mut host = vec![0.0f32; sp.gdp_conv_slot_bytes / 4];
+                        cb.download_at_async(conv_off, &mut host, &g.stream)?;
+                        conv_states.push(host);
+                    }
+                }
+                for sb in &sp.gdp_s_pools {
+                    let mut host = vec![0.0f32; sp.gdp_s_slot_bytes / 4];
+                    sb.download_at_async(s_off, &mut host, &g.stream)?;
+                    s_states.push(host);
+                }
+                g.stream.synchronize()?;
+                let stats = delta.apply_in_place(&mut conv_states, &mut s_states, beta)?;
+                if delta.include_conv {
+                    for (dst, src) in sp.gdp_conv_pools.iter().zip(conv_states.iter()) {
+                        dst.upload_at_async(conv_off, src, &g.stream)?;
+                    }
+                }
+                for (dst, src) in sp.gdp_s_pools.iter().zip(s_states.iter()) {
+                    dst.upload_at_async(s_off, src, &g.stream)?;
+                }
+                g.stream.synchronize()?;
+                Ok(stats)
+            }
+            RuntimeBackend::Cpu(c) => {
+                let st = &mut c.slots[slot];
+                let mut conv_states = Vec::with_capacity(if delta.include_conv {
+                    st.gdp_states.len()
+                } else {
+                    0
+                });
+                let mut s_states = Vec::with_capacity(st.gdp_states.len());
+                for g in &st.gdp_states {
+                    if delta.include_conv {
+                        conv_states.push(g.conv_state.clone());
+                    }
+                    s_states.push(g.s_mat.clone());
+                }
+                let stats = delta.apply_in_place(&mut conv_states, &mut s_states, beta)?;
+                for (il, g) in st.gdp_states.iter_mut().enumerate() {
+                    g.s_mat.copy_from_slice(&s_states[il]);
+                    if delta.include_conv {
+                        g.conv_state.copy_from_slice(&conv_states[il]);
+                    }
+                }
+                Ok(stats)
+            }
+        }
+    }
+
+    pub fn step_dual_reality_token(
+        &mut self,
+        official_slot: usize,
+        heretic_shadow_slot: Option<usize>,
+        token_id: u32,
+        decode_step: usize,
+    ) -> Result<(Vec<f32>, DualRealityGateDecision), String> {
+        let cfg = self.dual_reality_cfg.clone();
+        cfg.validate()?;
+        if official_slot >= self.rt_cfg.max_slots {
+            return Err(format!(
+                "step_dual_reality_token official_slot {official_slot} >= max_slots {}",
+                self.rt_cfg.max_slots
+            ));
+        }
+        let proj_scale = self.effective_slot_proj_scale(official_slot);
+        let engram_alpha = self.effective_slot_engram_alpha(official_slot);
+        let steer_strength = self.effective_slot_steer_strength(official_slot);
+
+        if let Some(shadow_slot) = heretic_shadow_slot {
+            if shadow_slot >= self.rt_cfg.max_slots || shadow_slot == official_slot {
+                return Err(format!(
+                    "step_dual_reality_token invalid heretic_shadow_slot {shadow_slot} (official={official_slot}, max={})",
+                    self.rt_cfg.max_slots
+                ));
+            }
+            if cfg.is_active()
+                && cfg.prefer_m2_batch
+                && matches!(self.backend, RuntimeBackend::Gpu(_))
+            {
+                let (pos_o, pos_h) = match &self.backend {
+                    RuntimeBackend::Gpu(g) => (
+                        g.slot_pool.seq_len[official_slot] as i32,
+                        g.slot_pool.seq_len[shadow_slot] as i32,
+                    ),
+                    RuntimeBackend::Cpu(_) => return Err("backend mismatch".to_string()),
+                };
+                let slots = [official_slot, shadow_slot];
+                let positions = [pos_o, pos_h];
+                let tok_u32 = [token_id, token_id];
+                let row_lora_scales = [0.0f32, cfg.heretic_lora_scale];
+                let row_proj_scales = [proj_scale, proj_scale];
+                let row_steer_strengths = [steer_strength, steer_strength];
+                let local_lrs = [0usize, 1usize];
+                let prec = self.cpu_precision();
+                let max_swaps = self.max_swaps_per_step();
+                let vocab = self.cfg.vocab_size;
+                let out = {
+                    let pool_ref = self.pool.as_ref();
+                    let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                        return Err("dual_reality M2 GPU backend mismatch".to_string());
+                    };
+                    forward_batch_gpu_with_adapters_ext(
+                        &g.ptx,
+                        g.cublas.as_ref(),
+                        &g.weights,
+                        &g.token_embd,
+                        g.arena.as_mut(),
+                        g.dax_store.as_ref(),
+                        &mut g.vcache,
+                        &mut g.slot_pool,
+                        None,
+                        &mut g.scratch,
+                        &mut g.cpu_work,
+                        &mut g.graphs,
+                        g.whole_step.as_mut(),
+                        pool_ref,
+                        &tok_u32,
+                        &row_lora_scales,
+                        &row_proj_scales,
+                        &row_steer_strengths,
+                        false,
+                        GpuLogitReadout::Full,
+                        GpuBatchMode::MultiSlotDecode {
+                            slots: &slots,
+                            positions: &positions,
+                        },
+                        &local_lrs,
+                        prec,
+                        max_swaps,
+                        0,
+                        false,
+                        &g.stream,
+                    )?
+                };
+                self.record_gpu_timings(&out.timings);
+                self.slot_tokens[official_slot].push(token_id as i32);
+                self.slot_tokens[shadow_slot].push(token_id as i32);
+                self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(2);
+                if out.logits.len() < vocab.saturating_mul(2) {
+                    return Err(format!(
+                        "dual_reality M2 logits len {} < 2*vocab {}",
+                        out.logits.len(),
+                        vocab.saturating_mul(2)
+                    ));
+                }
+                let off_logits = &out.logits[..vocab];
+                let her_logits = &out.logits[vocab..vocab * 2];
+                let gate = evaluate_official_gate(off_logits, decode_step, &cfg)?;
+                self.dual_reality_telemetry.record(gate.decision, true);
+                if gate.decision.should_fire() {
+                    let mut blended = vec![0.0f32; vocab];
+                    apply_dual_reality_logits_in_place(
+                        off_logits,
+                        her_logits,
+                        cfg.alpha,
+                        cfg.plausibility_beta,
+                        &mut blended,
+                    )?;
+                    return Ok((blended, gate.decision));
+                }
+                return Ok((off_logits.to_vec(), gate.decision));
+            }
+            let tr_off = self.forward_token_with_trace_and_adapters_ext(
+                official_slot,
+                token_id,
+                0.0,
+                proj_scale,
+                engram_alpha,
+                steer_strength,
+                None,
+                GpuLogitReadout::Full,
+                false,
+            )?;
+            let tr_her = self.forward_token_with_trace_and_adapters_ext(
+                shadow_slot,
+                token_id,
+                cfg.heretic_lora_scale,
+                proj_scale,
+                engram_alpha,
+                steer_strength,
+                None,
+                GpuLogitReadout::Full,
+                false,
+            )?;
+            let gate = evaluate_official_gate(&tr_off.logits, decode_step, &cfg)?;
+            self.dual_reality_telemetry.record(gate.decision, false);
+            if gate.decision.should_fire() {
+                let mut blended = vec![0.0f32; tr_off.logits.len()];
+                apply_dual_reality_logits_in_place(
+                    &tr_off.logits,
+                    &tr_her.logits,
+                    cfg.alpha,
+                    cfg.plausibility_beta,
+                    &mut blended,
+                )?;
+                return Ok((blended, gate.decision));
+            }
+            return Ok((tr_off.logits, gate.decision));
+        }
+
+        if !cfg.is_active() {
+            let tr = self.forward_token_with_trace_and_adapters_ext(
+                official_slot,
+                token_id,
+                self.slot_lora_scales.get(official_slot).copied().unwrap_or(0.0),
+                proj_scale,
+                engram_alpha,
+                steer_strength,
+                None,
+                GpuLogitReadout::Full,
+                false,
+            )?;
+            self.dual_reality_telemetry
+                .record(DualRealityGateDecision::Disabled, false);
+            return Ok((tr.logits, DualRealityGateDecision::Disabled));
+        }
+
+        let pre_len = self.slot_tokens[official_slot].len();
+        let use_d2d_snap = match &self.backend {
+            RuntimeBackend::Gpu(g) => !g.spec_snapshots.sets.is_empty(),
+            RuntimeBackend::Cpu(c) => !c.spec_snapshots.is_empty(),
+        };
+        let host_snap = if use_d2d_snap {
+            self.capture_spec_snapshot(official_slot, 0)?;
+            None
+        } else {
+            Some(self.export_compiled_gdp_prompt(official_slot, true)?)
+        };
+
+        let tr_off = self.forward_token_with_trace_and_adapters_ext(
+            official_slot,
+            token_id,
+            0.0,
+            proj_scale,
+            engram_alpha,
+            steer_strength,
+            None,
+            GpuLogitReadout::Full,
+            false,
+        )?;
+        let gate = evaluate_official_gate(&tr_off.logits, decode_step, &cfg)?;
+        self.dual_reality_telemetry.record(gate.decision, false);
+        if !gate.decision.should_fire() {
+            return Ok((tr_off.logits, gate.decision));
+        }
+
+        if let Some(ref snap) = host_snap {
+            let _ = self.import_compiled_gdp_prompt(official_slot, snap)?;
+        } else {
+            self.restore_spec_snapshot(official_slot, 0, pre_len)?;
+            self.slot_tokens[official_slot].truncate(pre_len);
+        }
+        let tr_her = self.forward_token_with_trace_and_adapters_ext(
+            official_slot,
+            token_id,
+            cfg.heretic_lora_scale,
+            proj_scale,
+            engram_alpha,
+            steer_strength,
+            None,
+            GpuLogitReadout::Full,
+            false,
+        )?;
+        let mut blended = vec![0.0f32; tr_off.logits.len()];
+        apply_dual_reality_logits_in_place(
+            &tr_off.logits,
+            &tr_her.logits,
+            cfg.alpha,
+            cfg.plausibility_beta,
+            &mut blended,
+        )?;
+        Ok((blended, gate.decision))
+    }
+
     pub fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
         self.allocate_seq_with_adapter(prompt_tokens, 0)
     }
@@ -3922,6 +4640,7 @@ impl NemoChonkRuntime {
         self.slot_proj_scales[slot] = 0.0;
         self.slot_engram_alphas[slot] = 0.0;
         self.slot_steer_strengths[slot] = 0.0;
+        self.slot_decode_steps[slot] = 0;
         if let RuntimeBackend::Gpu(g) = &mut self.backend {
             g.slot_pool.in_use[slot] = true;
         }
@@ -3967,6 +4686,7 @@ impl NemoChonkRuntime {
             self.slot_proj_scales[slot] = 0.0;
             self.slot_engram_alphas[slot] = 0.0;
             self.slot_steer_strengths[slot] = 0.0;
+            self.slot_decode_steps[slot] = 0;
             self.slot_mtp_gates[slot].reset();
             if self.last_spec_slot == Some(slot) {
                 self.last_spec_slot = None;
@@ -4217,10 +4937,45 @@ impl NemoChonkRuntime {
             let cur_pos = start_pos + off;
             let span_max = if can_span_backend && rem >= span_cfg.min_tokens {
                 let cap = match &self.backend {
-                    RuntimeBackend::Gpu(g) => g.scratch.span_cap.min(span_cfg.span_tokens),
+                    RuntimeBackend::Gpu(g) => {
+                        let mut c = g.scratch.span_cap.min(span_cfg.span_tokens);
+                        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
+                        let free_vram = vram_cap_bytes.saturating_sub(g.vram_total_bytes);
+                        let dl = self.cfg.moe_latent_size;
+                        let top_k = self.cfg.n_expert_used;
+                        if let Ok(layout) = SpanActSlabLayout::compute(c, dl, top_k) {
+                            let mut pool_caps =
+                                Vec::with_capacity(g.weights.vram_experts.pool_bufs.len());
+                            for (p_idx, buf) in g.weights.vram_experts.pool_bufs.iter().enumerate() {
+                                let stride = g
+                                    .weights
+                                    .vram_experts
+                                    .pool_strides
+                                    .get(p_idx)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let n_slots = if stride > 0 { buf.bytes() / stride } else { 0 };
+                                pool_caps.push((n_slots, stride));
+                            }
+                            let borrow_cap = max_borrowable_span_tokens(
+                                &pool_caps,
+                                span_cfg.borrow_slots,
+                                dl,
+                                top_k,
+                                c,
+                            );
+                            if borrow_cap < c
+                                && layout.total_bytes > free_vram
+                                && borrow_cap >= span_cfg.min_tokens
+                            {
+                                c = borrow_cap;
+                            }
+                        }
+                        c
+                    }
                     RuntimeBackend::Cpu(_) => PREFILL_CHUNK_MAX,
                 };
-                next_span_radix_cap(cur_pos, rem.min(cap).max(1))
+                next_span_radix_cap(cur_pos, rem, cap)
             } else {
                 0
             };
@@ -5047,6 +5802,17 @@ impl NemoChonkRuntime {
 
                 let tok = u32::try_from(tokens[idx])
                     .map_err(|_| format!("negative token id {} in step_batch", tokens[idx]))?;
+                if n == 1
+                    && logit_rows.len() == 1
+                    && logit_rows[0] == 0
+                    && self.dual_reality_cfg.is_active()
+                {
+                    let dec_step = self.slot_decode_steps[s0];
+                    self.slot_decode_steps[s0] = dec_step.saturating_add(1);
+                    let (blended, _) = self.step_dual_reality_token(s0, None, tok, dec_step)?;
+                    self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
+                    return Ok(vec![LogitRow::Full(blended)]);
+                }
                 let prev_mtp_catchup = if update_mtp && self.cfg.has_mtp() {
                     match &self.backend {
                         RuntimeBackend::Gpu(g) => {
@@ -5144,6 +5910,21 @@ impl NemoChonkRuntime {
                 out_rows.push(row);
             }
             return Ok(out_rows);
+        }
+
+        if n == 1
+            && logit_rows.len() == 1
+            && logit_rows[0] == 0
+            && self.dual_reality_cfg.is_active()
+        {
+            let slot = seq_states[0].swa_ring_id;
+            let tok = u32::try_from(tokens[0])
+                .map_err(|_| format!("negative token id {} in step_batch", tokens[0]))?;
+            let dec_step = self.slot_decode_steps[slot];
+            self.slot_decode_steps[slot] = dec_step.saturating_add(1);
+            let (blended, _) = self.step_dual_reality_token(slot, None, tok, dec_step)?;
+            self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
+            return Ok(vec![LogitRow::Full(blended)]);
         }
 
         let is_prefill = n > 1 && logit_rows.len() <= 1;

@@ -2,6 +2,8 @@
 
 pub mod cassette;
 pub mod dax_throttle;
+pub mod dual_reality;
+pub mod gdp_steer;
 pub mod gguf_config;
 pub mod isa;
 pub mod kv_r2;

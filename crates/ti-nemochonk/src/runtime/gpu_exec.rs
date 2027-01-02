@@ -37,13 +37,62 @@ use super::hybrid_graph::{
     kv_bucket_for_max_n_kv, run_whole_step_poll_loop, whole_graph_task_tag_for_layer,
     NcWholeStepResources, WholeStepGraphKey,
 };
-use super::span_prefill::DEFAULT_SPAN_PREFILL_TOKENS;
+use super::span_prefill::MAX_SINGLE_PASS_SPAN_TOKENS;
 use super::{sample_draft_candidate, sample_draft_from_topk};
 
 pub const MAX_MQA_SPLITS: usize = 8;
 pub const PREFILL_CHUNK_MAX: usize = 256;
 pub const DECODE_BATCH_MAX: usize = 8;
 pub const MTP_CATCHUP_CHUNK_MAX: usize = 64;
+pub const DSA_SCORE_SCRATCH_TARGET_BYTES: usize = 8 * 1024 * 1024;
+
+#[inline]
+pub fn dsa_scores_scratch_bytes(max_batch: usize, max_context: usize) -> usize {
+    let full = max_batch.saturating_mul(max_context).saturating_mul(4);
+    let min_decode = DECODE_BATCH_MAX
+        .min(max_batch)
+        .max(1)
+        .saturating_mul(max_context)
+        .saturating_mul(4);
+    let cap = DSA_SCORE_SCRATCH_TARGET_BYTES.max(min_decode);
+    full.min(cap).max(4)
+}
+
+#[inline]
+pub fn dsa_scores_tile_m(
+    score_buf_bytes: usize,
+    m: usize,
+    n_kv: usize,
+    idx_heads: usize,
+    idx_dim: usize,
+) -> Result<usize, String> {
+    if m == 0 || n_kv == 0 {
+        return Ok(0);
+    }
+    let row_bytes = n_kv
+        .checked_mul(4)
+        .ok_or_else(|| format!("dsa_scores_tile_m row_bytes overflow n_kv={n_kv}"))?;
+    let max_rows = score_buf_bytes / row_bytes;
+    if max_rows == 0 {
+        return Err(format!(
+            "d_dsa_scores buffer too small: bytes={score_buf_bytes} < row_bytes={row_bytes} (n_kv={n_kv})"
+        ));
+    }
+    if max_rows >= m {
+        return Ok(m);
+    }
+    let q_elems = idx_heads.saturating_mul(idx_dim);
+    let kernel_m_tile = if q_elems > 0 && q_elems <= 4096 {
+        (4096 / q_elems).clamp(1, 8)
+    } else {
+        1
+    };
+    if max_rows >= kernel_m_tile {
+        Ok((max_rows / kernel_m_tile) * kernel_m_tile)
+    } else {
+        Ok(max_rows)
+    }
+}
 const GPU_SAMPLE_BLOCKS_MAX: usize = 64;
 const PREFILL_WARMUP_MIN_TOKENS: usize = 64;
 const VCACHE_PROFILED_DECAY: f32 = 0.998;
@@ -710,7 +759,7 @@ impl GpuScratchLayout {
         let s_cnt = cfg.wide_stream_count;
         let dl = cfg.moe_latent_size.max(32);
         let max_batch = max_context.min(PREFILL_CHUNK_MAX).max(DECODE_BATCH_MAX);
-        let span_cap = max_context.min(DEFAULT_SPAN_PREFILL_TOKENS).max(max_batch);
+        let span_cap = max_context.min(MAX_SINGLE_PASS_SPAN_TOKENS).max(max_batch);
         let mtp_max_batch = max_batch.min(MTP_CATCHUP_CHUNK_MAX).max(1);
         let max_logit_batch = DECODE_BATCH_MAX;
         let split_batch = DECODE_BATCH_MAX.min(max_batch);
@@ -832,7 +881,7 @@ impl GpuScratchLayout {
         add(self.max_batch * self.idx_d * 4);
         add(self.max_batch * self.idx_d * 4);
         add(self.max_batch * self.idx_h * 4);
-        add(self.max_batch * max_context * 4);
+        add(dsa_scores_scratch_bytes(self.max_batch, max_context));
         add(self.max_batch * self.top_k * 4);
         add(self.max_batch * cfg.n_head.max(1) * cfg.value_head_dim.max(1) * 4);
         add(self.split_batch * cfg.n_head.max(1) * MAX_MQA_SPLITS * 4);
@@ -1098,7 +1147,12 @@ impl GpuScratch {
         let d_idx_k = alloc_tracked(ctx, max_batch * lay.idx_d * 4, vram_used, vram_cap)?;
         let d_idx_k_ln = alloc_tracked(ctx, max_batch * lay.idx_d * 4, vram_used, vram_cap)?;
         let d_idx_w = alloc_tracked(ctx, max_batch * lay.idx_h * 4, vram_used, vram_cap)?;
-        let d_dsa_scores = alloc_tracked(ctx, max_batch * max_context * 4, vram_used, vram_cap)?;
+        let d_dsa_scores = alloc_tracked(
+            ctx,
+            dsa_scores_scratch_bytes(max_batch, max_context),
+            vram_used,
+            vram_cap,
+        )?;
         let d_dsa_topk = alloc_tracked(ctx, max_batch * lay.top_k * 4, vram_used, vram_cap)?;
         let d_mqa_out = alloc_tracked(
             ctx,
@@ -2268,6 +2322,151 @@ pub(super) fn run_gdp_mixer_batch_gpu(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn launch_dsa_score_and_topk_single_gpu(
+    ptx: &NemoChonkPtx,
+    cfg: &NemoChonkConfig,
+    kv_quant: NemoChonkKvQuant,
+    d_idx_q: CUdeviceptr,
+    idx_k_cache: CUdeviceptr,
+    d_idx_w: CUdeviceptr,
+    d_pos: CUdeviceptr,
+    m: usize,
+    n_kv: usize,
+    sc: &GpuScratch,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    if m == 0 || n_kv == 0 {
+        return Ok(());
+    }
+    let tile_m = dsa_scores_tile_m(
+        sc.d_dsa_scores.bytes(),
+        m,
+        n_kv,
+        cfg.indexer_n_head,
+        cfg.indexer_head_dim,
+    )?;
+    let q_elems = cfg.indexer_n_head.saturating_mul(cfg.indexer_head_dim);
+    let mut t0 = 0usize;
+    while t0 < m {
+        let tm = (m - t0).min(tile_m);
+        let q_off = (t0.saturating_mul(q_elems).saturating_mul(4)) as u64;
+        let w_off = (t0.saturating_mul(cfg.indexer_n_head).saturating_mul(4)) as u64;
+        let p_off = (t0.saturating_mul(4)) as u64;
+        let tk_off = (t0.saturating_mul(cfg.indexer_top_k).saturating_mul(4)) as u64;
+        match kv_quant {
+            NemoChonkKvQuant::F16 => ptx.dsa_indexer_score_f16(
+                d_idx_q + q_off,
+                idx_k_cache,
+                d_idx_w + w_off,
+                d_pos + p_off,
+                sc.d_dsa_scores.as_device_ptr(),
+                tm,
+                n_kv,
+                cfg.indexer_n_head,
+                cfg.indexer_head_dim,
+                stream,
+            )?,
+            NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => ptx.dsa_indexer_score_q8_0(
+                d_idx_q + q_off,
+                idx_k_cache,
+                d_idx_w + w_off,
+                d_pos + p_off,
+                sc.d_dsa_scores.as_device_ptr(),
+                tm,
+                n_kv,
+                cfg.indexer_n_head,
+                cfg.indexer_head_dim,
+                stream,
+            )?,
+        }
+        ptx.dsa_topk_select(
+            sc.d_dsa_scores.as_device_ptr(),
+            d_pos + p_off,
+            sc.d_dsa_topk.as_device_ptr() + tk_off,
+            tm,
+            n_kv,
+            cfg.indexer_top_k,
+            stream,
+        )?;
+        t0 = t0.saturating_add(tm);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_dsa_score_and_topk_batched_gpu(
+    ptx: &NemoChonkPtx,
+    cfg: &NemoChonkConfig,
+    kv_quant: NemoChonkKvQuant,
+    d_idx_q: CUdeviceptr,
+    idx_k_ptrs_d: CUdeviceptr,
+    d_idx_w: CUdeviceptr,
+    d_pos: CUdeviceptr,
+    m: usize,
+    max_n_kv: usize,
+    sc: &GpuScratch,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    if m == 0 || max_n_kv == 0 {
+        return Ok(());
+    }
+    let tile_m = dsa_scores_tile_m(
+        sc.d_dsa_scores.bytes(),
+        m,
+        max_n_kv,
+        cfg.indexer_n_head,
+        cfg.indexer_head_dim,
+    )?;
+    let q_elems = cfg.indexer_n_head.saturating_mul(cfg.indexer_head_dim);
+    let mut t0 = 0usize;
+    while t0 < m {
+        let tm = (m - t0).min(tile_m);
+        let q_off = (t0.saturating_mul(q_elems).saturating_mul(4)) as u64;
+        let k_ptr_off = (t0.saturating_mul(8)) as u64;
+        let w_off = (t0.saturating_mul(cfg.indexer_n_head).saturating_mul(4)) as u64;
+        let p_off = (t0.saturating_mul(4)) as u64;
+        let tk_off = (t0.saturating_mul(cfg.indexer_top_k).saturating_mul(4)) as u64;
+        match kv_quant {
+            NemoChonkKvQuant::F16 => ptx.dsa_indexer_score_f16_batched(
+                d_idx_q + q_off,
+                idx_k_ptrs_d + k_ptr_off,
+                d_idx_w + w_off,
+                d_pos + p_off,
+                sc.d_dsa_scores.as_device_ptr(),
+                tm,
+                max_n_kv,
+                cfg.indexer_n_head,
+                cfg.indexer_head_dim,
+                stream,
+            )?,
+            NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => ptx.dsa_indexer_score_q8_0_batched(
+                d_idx_q + q_off,
+                idx_k_ptrs_d + k_ptr_off,
+                d_idx_w + w_off,
+                d_pos + p_off,
+                sc.d_dsa_scores.as_device_ptr(),
+                tm,
+                max_n_kv,
+                cfg.indexer_n_head,
+                cfg.indexer_head_dim,
+                stream,
+            )?,
+        }
+        ptx.dsa_topk_select(
+            sc.d_dsa_scores.as_device_ptr(),
+            d_pos + p_off,
+            sc.d_dsa_topk.as_device_ptr() + tk_off,
+            tm,
+            max_n_kv,
+            cfg.indexer_top_k,
+            stream,
+        )?;
+        t0 = t0.saturating_add(tm);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_mqa_single_cache_attn_gpu(
     ptx: &NemoChonkPtx,
     cfg: &NemoChonkConfig,
@@ -2320,39 +2519,17 @@ fn run_mqa_single_cache_attn_gpu(
     let n_kv = max_pos_in_batch + 1;
     let use_sparse = n_kv > cfg.indexer_top_k;
     let topk_ptr = if use_sparse {
-        match kv_quant {
-            NemoChonkKvQuant::F16 => ptx.dsa_indexer_score_f16(
-                d_idx_q,
-                idx_k_cache,
-                d_idx_w,
-                d_pos,
-                sc.d_dsa_scores.as_device_ptr(),
-                m,
-                n_kv,
-                cfg.indexer_n_head,
-                cfg.indexer_head_dim,
-                stream,
-            )?,
-            NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => ptx.dsa_indexer_score_q8_0(
-                d_idx_q,
-                idx_k_cache,
-                d_idx_w,
-                d_pos,
-                sc.d_dsa_scores.as_device_ptr(),
-                m,
-                n_kv,
-                cfg.indexer_n_head,
-                cfg.indexer_head_dim,
-                stream,
-            )?,
-        }
-        ptx.dsa_topk_select(
-            sc.d_dsa_scores.as_device_ptr(),
+        launch_dsa_score_and_topk_single_gpu(
+            ptx,
+            cfg,
+            kv_quant,
+            d_idx_q,
+            idx_k_cache,
+            d_idx_w,
             d_pos,
-            sc.d_dsa_topk.as_device_ptr(),
             m,
             n_kv,
-            cfg.indexer_top_k,
+            sc,
             stream,
         )?;
         sc.d_dsa_topk.as_device_ptr()
@@ -2615,41 +2792,17 @@ pub(super) fn run_mqa_core_attn_gpu(
                     .max(0) as usize;
                 let max_n_kv = max_pos + 1;
                 let topk_ptr = if any_sparse {
-                    match slot_pool.kv_quant {
-                        NemoChonkKvQuant::F16 => ptx.dsa_indexer_score_f16_batched(
-                            sc.d_idx_q.as_device_ptr(),
-                            idx_k_ptrs_d,
-                            sc.d_idx_w.as_device_ptr(),
-                            sc.d_pos.as_device_ptr(),
-                            sc.d_dsa_scores.as_device_ptr(),
-                            m,
-                            max_n_kv,
-                            cfg.indexer_n_head,
-                            cfg.indexer_head_dim,
-                            stream,
-                        )?,
-                        NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => {
-                            ptx.dsa_indexer_score_q8_0_batched(
-                                sc.d_idx_q.as_device_ptr(),
-                                idx_k_ptrs_d,
-                                sc.d_idx_w.as_device_ptr(),
-                                sc.d_pos.as_device_ptr(),
-                                sc.d_dsa_scores.as_device_ptr(),
-                                m,
-                                max_n_kv,
-                                cfg.indexer_n_head,
-                                cfg.indexer_head_dim,
-                                stream,
-                            )?
-                        }
-                    }
-                    ptx.dsa_topk_select(
-                        sc.d_dsa_scores.as_device_ptr(),
+                    launch_dsa_score_and_topk_batched_gpu(
+                        ptx,
+                        cfg,
+                        slot_pool.kv_quant,
+                        sc.d_idx_q.as_device_ptr(),
+                        idx_k_ptrs_d,
+                        sc.d_idx_w.as_device_ptr(),
                         sc.d_pos.as_device_ptr(),
-                        sc.d_dsa_topk.as_device_ptr(),
                         m,
                         max_n_kv,
-                        cfg.indexer_top_k,
+                        sc,
                         stream,
                     )?;
                     sc.d_dsa_topk.as_device_ptr()
@@ -4063,39 +4216,17 @@ fn run_mqa_core_attn_bucketed_gpu(
                 }
             }
             let topk_ptr = if use_sparse {
-                match slot_pool.kv_quant {
-                    NemoChonkKvQuant::F16 => ptx.dsa_indexer_score_f16(
-                        sc.d_idx_q.as_device_ptr(),
-                        idx_k_cache,
-                        sc.d_idx_w.as_device_ptr(),
-                        sc.d_pos.as_device_ptr(),
-                        sc.d_dsa_scores.as_device_ptr(),
-                        m,
-                        bucketed_max_n_kv,
-                        cfg.indexer_n_head,
-                        cfg.indexer_head_dim,
-                        stream,
-                    )?,
-                    NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => ptx.dsa_indexer_score_q8_0(
-                        sc.d_idx_q.as_device_ptr(),
-                        idx_k_cache,
-                        sc.d_idx_w.as_device_ptr(),
-                        sc.d_pos.as_device_ptr(),
-                        sc.d_dsa_scores.as_device_ptr(),
-                        m,
-                        bucketed_max_n_kv,
-                        cfg.indexer_n_head,
-                        cfg.indexer_head_dim,
-                        stream,
-                    )?,
-                }
-                ptx.dsa_topk_select(
-                    sc.d_dsa_scores.as_device_ptr(),
+                launch_dsa_score_and_topk_single_gpu(
+                    ptx,
+                    cfg,
+                    slot_pool.kv_quant,
+                    sc.d_idx_q.as_device_ptr(),
+                    idx_k_cache,
+                    sc.d_idx_w.as_device_ptr(),
                     sc.d_pos.as_device_ptr(),
-                    sc.d_dsa_topk.as_device_ptr(),
                     m,
                     bucketed_max_n_kv,
-                    cfg.indexer_top_k,
+                    sc,
                     stream,
                 )?;
                 sc.d_dsa_topk.as_device_ptr()
@@ -4197,41 +4328,17 @@ fn run_mqa_core_attn_bucketed_gpu(
                 }
             }
             let topk_ptr = if use_sparse {
-                match slot_pool.kv_quant {
-                    NemoChonkKvQuant::F16 => ptx.dsa_indexer_score_f16_batched(
-                        sc.d_idx_q.as_device_ptr(),
-                        idx_k_ptrs_d,
-                        sc.d_idx_w.as_device_ptr(),
-                        sc.d_pos.as_device_ptr(),
-                        sc.d_dsa_scores.as_device_ptr(),
-                        m,
-                        bucketed_max_n_kv,
-                        cfg.indexer_n_head,
-                        cfg.indexer_head_dim,
-                        stream,
-                    )?,
-                    NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => {
-                        ptx.dsa_indexer_score_q8_0_batched(
-                            sc.d_idx_q.as_device_ptr(),
-                            idx_k_ptrs_d,
-                            sc.d_idx_w.as_device_ptr(),
-                            sc.d_pos.as_device_ptr(),
-                            sc.d_dsa_scores.as_device_ptr(),
-                            m,
-                            bucketed_max_n_kv,
-                            cfg.indexer_n_head,
-                            cfg.indexer_head_dim,
-                            stream,
-                        )?
-                    }
-                }
-                ptx.dsa_topk_select(
-                    sc.d_dsa_scores.as_device_ptr(),
+                launch_dsa_score_and_topk_batched_gpu(
+                    ptx,
+                    cfg,
+                    slot_pool.kv_quant,
+                    sc.d_idx_q.as_device_ptr(),
+                    idx_k_ptrs_d,
+                    sc.d_idx_w.as_device_ptr(),
                     sc.d_pos.as_device_ptr(),
-                    sc.d_dsa_topk.as_device_ptr(),
                     m,
                     bucketed_max_n_kv,
-                    cfg.indexer_top_k,
+                    sc,
                     stream,
                 )?;
                 sc.d_dsa_topk.as_device_ptr()

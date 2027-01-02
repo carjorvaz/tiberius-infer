@@ -1042,3 +1042,177 @@ where
     cands.truncate(max_promote);
     cands
 }
+
+pub fn layer_routing_entropy_nats(counts: &[u64], layer: usize, n_experts: usize) -> f64 {
+    if n_experts <= 1 {
+        return 0.0;
+    }
+    let Some(base) = layer.checked_mul(n_experts) else {
+        return (n_experts as f64).ln();
+    };
+    let Some(row) = counts.get(base..base.saturating_add(n_experts)) else {
+        return (n_experts as f64).ln();
+    };
+    let tot: u64 = row.iter().copied().sum();
+    if tot == 0 {
+        return (n_experts as f64).ln();
+    }
+    let inv = 1.0f64 / (tot as f64);
+    let mut h = 0.0f64;
+    for &c in row {
+        if c > 0 {
+            let p = (c as f64) * inv;
+            h -= p * p.ln();
+        }
+    }
+    h.max(0.0)
+}
+
+pub fn solve_zipf_exponent_for_entropy(target_h_nats: f64, n_experts: usize) -> f64 {
+    if n_experts <= 1 || !target_h_nats.is_finite() {
+        return 0.0;
+    }
+    let h_max = (n_experts as f64).ln();
+    let tgt = target_h_nats.clamp(0.0, h_max);
+    if tgt >= h_max - 1e-12 {
+        return 0.0;
+    }
+    let mut lo = 0.0f64;
+    let mut hi = 4.0f64;
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        let mut z = 0.0f64;
+        for k in 1..=n_experts {
+            z += (k as f64).powf(-mid);
+        }
+        let inv_z = 1.0 / z;
+        let mut h = 0.0f64;
+        for k in 1..=n_experts {
+            let p = (k as f64).powf(-mid) * inv_z;
+            if p > 0.0 {
+                h -= p * p.ln();
+            }
+        }
+        if h > tgt {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+pub fn compute_entropy_zipf_slot_allocation(
+    slot_strides: &[usize],
+    n_expert: usize,
+    target_bytes: usize,
+    layer_entropies_nats: &[f64],
+    layer_weights: Option<&[f64]>,
+    min_floor_slots: usize,
+) -> Vec<usize> {
+    let n_layers = slot_strides.len();
+    if n_layers == 0 || n_expert == 0 || layer_entropies_nats.len() != n_layers {
+        return Vec::new();
+    }
+    let active_sum_strides: usize = slot_strides
+        .iter()
+        .enumerate()
+        .filter(|&(il, _)| sanitize_layer_weight(layer_weights, n_layers, il) > 0.0)
+        .map(|(_, &st)| st)
+        .sum();
+    if active_sum_strides == 0 || target_bytes < active_sum_strides {
+        return vec![0; n_layers];
+    }
+    let max_feasible_floor = (target_bytes / active_sum_strides).min(n_expert);
+    let eff_floor = min_floor_slots.min(max_feasible_floor);
+    let mut slots = vec![0usize; n_layers];
+    let mut used_bytes = 0usize;
+    for il in 0..n_layers {
+        if sanitize_layer_weight(layer_weights, n_layers, il) > 0.0 {
+            slots[il] = eff_floor;
+            used_bytes = used_bytes.saturating_add(eff_floor.saturating_mul(slot_strides[il]));
+        }
+    }
+    let mut zipf_probs: Vec<Vec<f64>> = Vec::with_capacity(n_layers);
+    for &h in layer_entropies_nats {
+        let s = solve_zipf_exponent_for_entropy(h, n_expert);
+        let mut row = Vec::with_capacity(n_expert);
+        let mut z = 0.0f64;
+        for k in 1..=n_expert {
+            let w = (k as f64).powf(-s);
+            z += w;
+            row.push(w);
+        }
+        let inv_z = 1.0 / z.max(1e-30);
+        for v in &mut row {
+            *v *= inv_z;
+        }
+        zipf_probs.push(row);
+    }
+    loop {
+        let mut best_il: Option<usize> = None;
+        let mut best_gain = -1.0f64;
+        for il in 0..n_layers {
+            let w = sanitize_layer_weight(layer_weights, n_layers, il);
+            let s = slots[il];
+            let st = slot_strides[il];
+            if w == 0.0 || s >= n_expert || st == 0 || used_bytes + st > target_bytes {
+                continue;
+            }
+            let gain = w * (zipf_probs[il][s] + 1e-12 / ((s + 1) as f64)) / (st as f64);
+            let is_better = match best_il {
+                None => true,
+                Some(prev) => {
+                    gain > best_gain + 1e-24
+                        || ((gain - best_gain).abs() <= 1e-24 && st < slot_strides[prev])
+                }
+            };
+            if is_better {
+                best_gain = gain;
+                best_il = Some(il);
+            }
+        }
+        let Some(il) = best_il else {
+            break;
+        };
+        slots[il] += 1;
+        used_bytes += slot_strides[il];
+    }
+    slots
+}
+
+pub fn evaluate_static_profile_hit_rate(
+    counts: &[u64],
+    n_experts: usize,
+    per_layer_slots: &[usize],
+    active_layers: usize,
+) -> f64 {
+    if n_experts == 0 || active_layers == 0 || per_layer_slots.len() < active_layers {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    let mut counted = 0usize;
+    for (il, &k_raw) in per_layer_slots.iter().enumerate().take(active_layers) {
+        let Some(base) = il.checked_mul(n_experts) else {
+            break;
+        };
+        let Some(row) = counts.get(base..base.saturating_add(n_experts)) else {
+            break;
+        };
+        let tot: u64 = row.iter().copied().sum();
+        if tot == 0 {
+            continue;
+        }
+        let mut sorted = row.to_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        let k = k_raw.min(n_experts);
+        let hits: u64 = sorted[..k].iter().copied().sum();
+        sum += (hits as f64) / (tot as f64);
+        counted += 1;
+    }
+    if counted == 0 {
+        0.0
+    } else {
+        sum / (counted as f64)
+    }
+}

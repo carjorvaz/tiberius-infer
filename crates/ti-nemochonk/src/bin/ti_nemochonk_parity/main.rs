@@ -1,4 +1,5 @@
 mod calibrate;
+mod lptune;
 mod oracle;
 mod self_test;
 
@@ -56,6 +57,8 @@ struct CliArgs {
     dump_bf16_out: Option<String>,
     kernel_self_test: bool,
     cpu_self_test: bool,
+    lptune_probe: bool,
+    dual_reality_alpha: f32,
     check_determinism: bool,
     bench: bool,
     cpu_fallback: bool,
@@ -137,6 +140,8 @@ fn print_usage() {
     println!("  --dump-bf16-out <path>        Output path for headerless LE BF16 [N x vocab] logits");
     println!("  --kernel-self-test            Run live sm_75 CUDA kernel + E2E GPU-vs-CPU parity self-test");
     println!("  --cpu-self-test               Run offline CPU config, tokenizer, vcache & MTP self-test");
+    println!("  --lptune-probe                Run LPTune GDP state steering, compiled system prompt & dual-reality M=2 probe");
+    println!("  --dual-reality-alpha <f32>    Dual-reality Official<->Heretic alpha for --lptune-probe (default: 1.5)");
     println!("  --check-determinism           Verify bit-exact greedy repeatability & MTP invariance");
     println!("  --bench                       Run prefill + decode throughput probe with component timings");
     println!("  --cpu-fallback                Force CPU fallback runtime instead of CUDA GPU");
@@ -189,6 +194,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         dump_bf16_out: None,
         kernel_self_test: false,
         cpu_self_test: false,
+        lptune_probe: false,
+        dual_reality_alpha: 1.5,
         check_determinism: false,
         bench: false,
         cpu_fallback: false,
@@ -315,6 +322,19 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             "--cpu-self-test" => {
                 out.cpu_self_test = true;
                 i += 1;
+            }
+            "--lptune-probe" => {
+                out.lptune_probe = true;
+                i += 1;
+            }
+            "--dual-reality-alpha" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--dual-reality-alpha requires a float")?;
+                out.dual_reality_alpha = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --dual-reality-alpha {v:?}: {e}"))?;
+                i += 2;
             }
             "--check-determinism" => {
                 out.check_determinism = true;
@@ -2084,12 +2104,26 @@ fn main() -> ExitCode {
 
     if !args.kernel_self_test
         && !args.cpu_self_test
+        && !args.lptune_probe
         && !args.check_determinism
         && !args.bench
         && args.gguf.is_none()
     {
         print_usage();
         return ExitCode::from(2);
+    }
+
+    if args.lptune_probe {
+        if let Err(e) = lptune::run_lptune_and_dual_reality_probe(
+            args.gguf.as_deref().map(Path::new),
+            args.lora.as_deref().map(Path::new),
+            args.cpu_fallback,
+            args.dual_reality_alpha,
+        ) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
     }
 
     if args.cpu_self_test {

@@ -1,8 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::vcache::NemoChonkVcache;
 
 pub const DEFAULT_SPAN_PREFILL_TOKENS: usize = 4096;
+pub const MAX_SINGLE_PASS_SPAN_TOKENS: usize = 24_576;
+pub const SPAN_ACT_SLAB_ALIGN: usize = 256;
 pub const DEFAULT_SPAN_PREFILL_MIN_TOKENS: usize = 512;
 pub const DEFAULT_SPAN_GPU_TC_MIN_TOKS: usize = 8;
 pub const DEFAULT_SPAN_PCIE_TC_MIN_TOKS: usize = 16;
@@ -30,6 +32,13 @@ impl Default for SpanPrefillConfig {
 }
 
 impl SpanPrefillConfig {
+    pub fn single_pass_24k() -> Self {
+        Self {
+            span_tokens: MAX_SINGLE_PASS_SPAN_TOKENS,
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.span_tokens == 0 {
             return Err("SpanPrefillConfig::span_tokens must be > 0".to_string());
@@ -535,4 +544,335 @@ impl Drop for VcacheBorrowGuard<'_> {
             self.released = true;
         }
     }
+}
+
+#[inline]
+fn align_up_checked(val: usize, align: usize) -> Result<usize, String> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(format!("invalid alignment {align}"));
+    }
+    let mask = align - 1;
+    val.checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| format!("align_up overflow val={val} align={align}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpanActSlabLayout {
+    pub z_lat_off: usize,
+    pub z_lat_bytes: usize,
+    pub y_lat_off: usize,
+    pub y_lat_bytes: usize,
+    pub row_ids_off: usize,
+    pub row_ids_bytes: usize,
+    pub weights_off: usize,
+    pub weights_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl SpanActSlabLayout {
+    pub fn compute(span_len: usize, dl: usize, top_k: usize) -> Result<Self, String> {
+        let z_lat_bytes = span_len
+            .checked_mul(dl)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| format!("SpanActSlabLayout z_lat overflow span={span_len} dl={dl}"))?;
+        let y_lat_bytes = span_len
+            .checked_mul(dl)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| format!("SpanActSlabLayout y_lat overflow span={span_len} dl={dl}"))?;
+        let assign_cap = span_len
+            .checked_mul(top_k)
+            .ok_or_else(|| format!("SpanActSlabLayout assign overflow span={span_len} top_k={top_k}"))?;
+        let row_ids_bytes = assign_cap
+            .checked_mul(4)
+            .ok_or_else(|| format!("SpanActSlabLayout row_ids overflow assign={assign_cap}"))?;
+        let weights_bytes = row_ids_bytes;
+
+        let z_lat_off = 0usize;
+        let y_lat_off = align_up_checked(z_lat_bytes, SPAN_ACT_SLAB_ALIGN)?;
+        let row_ids_off = align_up_checked(
+            y_lat_off
+                .checked_add(y_lat_bytes)
+                .ok_or_else(|| "SpanActSlabLayout y_lat end overflow".to_string())?,
+            SPAN_ACT_SLAB_ALIGN,
+        )?;
+        let weights_off = align_up_checked(
+            row_ids_off
+                .checked_add(row_ids_bytes)
+                .ok_or_else(|| "SpanActSlabLayout row_ids end overflow".to_string())?,
+            SPAN_ACT_SLAB_ALIGN,
+        )?;
+        let total_bytes = align_up_checked(
+            weights_off
+                .checked_add(weights_bytes)
+                .ok_or_else(|| "SpanActSlabLayout weights end overflow".to_string())?,
+            SPAN_ACT_SLAB_ALIGN,
+        )?;
+        Ok(Self {
+            z_lat_off,
+            z_lat_bytes,
+            y_lat_off,
+            y_lat_bytes,
+            row_ids_off,
+            row_ids_bytes,
+            weights_off,
+            weights_bytes,
+            total_bytes,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpanActSlabBorrow {
+    pub pool_idx: usize,
+    pub slot_start: usize,
+    pub n_slots: usize,
+    pub slot_stride: usize,
+    pub base_byte_off: usize,
+    pub aligned_byte_off: usize,
+    pub backup_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanVramBorrowPlan {
+    pub pcie_slots: Vec<BorrowedVramSlot>,
+    pub slab: Option<SpanActSlabBorrow>,
+    pub slab_owners: Vec<BorrowedVramSlot>,
+}
+
+impl SpanVramBorrowPlan {
+    pub fn all_borrowed_slots(&self) -> Vec<BorrowedVramSlot> {
+        let mut out = Vec::with_capacity(self.pcie_slots.len().saturating_add(self.slab_owners.len()));
+        out.extend_from_slice(&self.pcie_slots);
+        out.extend_from_slice(&self.slab_owners);
+        out
+    }
+
+    pub fn lookup_slab_owner_rel_slot(&self, moe_idx: usize, eid: usize) -> Option<usize> {
+        let slab = self.slab?;
+        let owner = self
+            .slab_owners
+            .iter()
+            .find(|b| b.owner_moe_idx == moe_idx && b.owner_eid == eid)?;
+        if owner.pool_idx == slab.pool_idx
+            && owner.slot >= slab.slot_start
+            && owner.slot < slab.slot_start.saturating_add(slab.n_slots)
+        {
+            Some(owner.slot - slab.slot_start)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn select_span_vram_borrow_plan(
+    vcache: &NemoChonkVcache,
+    pool_capacities: &[(usize, usize)],
+    slab_total_bytes: usize,
+    want_pcie_slots: usize,
+    min_pcie_stride: usize,
+    max_pcie_stride: usize,
+) -> SpanVramBorrowPlan {
+    if want_pcie_slots == 0 || pool_capacities.is_empty() {
+        return SpanVramBorrowPlan {
+            pcie_slots: Vec::new(),
+            slab: None,
+            slab_owners: Vec::new(),
+        };
+    }
+
+    let n_moe = vcache.n_moe_layers();
+    let n_exp = vcache.n_expert();
+    let mut occupied: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
+    for il in 0..n_moe {
+        for eid in 0..n_exp {
+            if let Some((pool_idx, slot)) = vcache.lookup_vram_slot(il, eid) {
+                occupied.entry((pool_idx, slot)).or_insert((il, eid));
+            }
+        }
+    }
+
+    let mut qualifying_occupied_by_pool = vec![0usize; pool_capacities.len()];
+    for &(pool_idx, slot) in occupied.keys() {
+        if let Some(&(n_slots, stride)) = pool_capacities.get(pool_idx) {
+            if slot < n_slots && stride >= min_pcie_stride && stride <= max_pcie_stride {
+                qualifying_occupied_by_pool[pool_idx] =
+                    qualifying_occupied_by_pool[pool_idx].saturating_add(1);
+            }
+        }
+    }
+    let total_qualifying_occupied: usize = qualifying_occupied_by_pool.iter().sum();
+
+    let mut chosen_slab: Option<SpanActSlabBorrow> = None;
+    let mut chosen_pool_slots = 0usize;
+    if slab_total_bytes > 0 && total_qualifying_occupied > 0 {
+        for (pool_idx, &(n_slots, stride)) in pool_capacities.iter().enumerate() {
+            if n_slots == 0 || stride == 0 {
+                continue;
+            }
+            let Some(need_bytes) = slab_total_bytes.checked_add(SPAN_ACT_SLAB_ALIGN) else {
+                continue;
+            };
+            let slab_slots = need_bytes.div_ceil(stride);
+            if slab_slots == 0 || slab_slots > n_slots {
+                continue;
+            }
+            let slot_start = n_slots - slab_slots;
+            let Some(base_byte_off) = slot_start.checked_mul(stride) else {
+                continue;
+            };
+            let Some(backup_bytes) = slab_slots.checked_mul(stride) else {
+                continue;
+            };
+            let Ok(aligned_byte_off) = align_up_checked(base_byte_off, SPAN_ACT_SLAB_ALIGN) else {
+                continue;
+            };
+            let Some(slab_end) = aligned_byte_off.checked_add(slab_total_bytes) else {
+                continue;
+            };
+            let Some(backup_end) = base_byte_off.checked_add(backup_bytes) else {
+                continue;
+            };
+            if slab_end > backup_end {
+                continue;
+            }
+            let mut lost_qualifying = 0usize;
+            if stride >= min_pcie_stride && stride <= max_pcie_stride {
+                for s in slot_start..n_slots {
+                    if occupied.contains_key(&(pool_idx, s)) {
+                        lost_qualifying = lost_qualifying.saturating_add(1);
+                    }
+                }
+            }
+            let rem_qualifying = total_qualifying_occupied.saturating_sub(lost_qualifying);
+            let min_rem = want_pcie_slots.min(total_qualifying_occupied).max(1);
+            if rem_qualifying < min_rem {
+                continue;
+            }
+            if chosen_slab.is_none() || n_slots >= chosen_pool_slots {
+                chosen_pool_slots = n_slots;
+                chosen_slab = Some(SpanActSlabBorrow {
+                    pool_idx,
+                    slot_start,
+                    n_slots: slab_slots,
+                    slot_stride: stride,
+                    base_byte_off,
+                    aligned_byte_off,
+                    backup_bytes,
+                });
+            }
+        }
+    }
+
+    let mut slab_owners: Vec<BorrowedVramSlot> = Vec::new();
+    if let Some(sb) = chosen_slab {
+        for s in sb.slot_start..sb.slot_start.saturating_add(sb.n_slots) {
+            if let Some(&(owner_moe_idx, owner_eid)) = occupied.get(&(sb.pool_idx, s)) {
+                slab_owners.push(BorrowedVramSlot {
+                    pool_idx: sb.pool_idx,
+                    slot: s,
+                    owner_moe_idx,
+                    owner_eid,
+                });
+            }
+        }
+    }
+
+    let in_slab = |pool_idx: usize, slot: usize| -> bool {
+        chosen_slab.is_some_and(|sb| {
+            pool_idx == sb.pool_idx
+                && slot >= sb.slot_start
+                && slot < sb.slot_start.saturating_add(sb.n_slots)
+        })
+    };
+
+    let mut pcie_candidates: Vec<BorrowedVramSlot> = Vec::new();
+    for (&(pool_idx, slot), &(owner_moe_idx, owner_eid)) in &occupied {
+        if in_slab(pool_idx, slot) {
+            continue;
+        }
+        let Some(&(n_slots, stride)) = pool_capacities.get(pool_idx) else {
+            continue;
+        };
+        if slot < n_slots && stride >= min_pcie_stride && stride <= max_pcie_stride {
+            pcie_candidates.push(BorrowedVramSlot {
+                pool_idx,
+                slot,
+                owner_moe_idx,
+                owner_eid,
+            });
+        }
+    }
+    pcie_candidates.sort_by(|a, b| {
+        b.slot
+            .cmp(&a.slot)
+            .then_with(|| b.pool_idx.cmp(&a.pool_idx))
+            .then_with(|| b.owner_moe_idx.cmp(&a.owner_moe_idx))
+            .then_with(|| b.owner_eid.cmp(&a.owner_eid))
+    });
+    pcie_candidates.truncate(want_pcie_slots);
+
+    if pcie_candidates.is_empty() {
+        return SpanVramBorrowPlan {
+            pcie_slots: Vec::new(),
+            slab: None,
+            slab_owners: Vec::new(),
+        };
+    }
+
+    SpanVramBorrowPlan {
+        pcie_slots: pcie_candidates,
+        slab: chosen_slab,
+        slab_owners,
+    }
+}
+
+pub fn max_borrowable_span_tokens(
+    pool_capacities: &[(usize, usize)],
+    want_pcie_slots: usize,
+    dl: usize,
+    top_k: usize,
+    cap: usize,
+) -> usize {
+    if cap == 0 || dl == 0 || pool_capacities.is_empty() {
+        return 0;
+    }
+    let Some(per_tok_bytes) = dl
+        .checked_mul(6)
+        .and_then(|v| top_k.checked_mul(8).and_then(|t| v.checked_add(t)))
+    else {
+        return 0;
+    };
+    if per_tok_bytes == 0 {
+        return 0;
+    }
+    let align_pad = SPAN_ACT_SLAB_ALIGN.saturating_mul(5);
+    let mut best = 0usize;
+    for &(n_slots, stride) in pool_capacities {
+        if stride == 0 || n_slots <= want_pcie_slots {
+            continue;
+        }
+        let avail_slots = n_slots.saturating_sub(want_pcie_slots);
+        let Some(avail_bytes) = avail_slots.checked_mul(stride) else {
+            continue;
+        };
+        if avail_bytes <= align_pad {
+            continue;
+        }
+        let mut cand = ((avail_bytes - align_pad) / per_tok_bytes).min(cap);
+        while cand > 0 {
+            if let Ok(lay) = SpanActSlabLayout::compute(cand, dl, top_k) {
+                if let Some(need) = lay.total_bytes.checked_add(SPAN_ACT_SLAB_ALIGN) {
+                    if need <= avail_bytes {
+                        break;
+                    }
+                }
+            }
+            cand = cand.saturating_sub(1);
+        }
+        if cand > best {
+            best = cand;
+        }
+    }
+    best
 }

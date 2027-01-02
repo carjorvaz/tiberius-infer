@@ -679,7 +679,7 @@ fn test_moe_router_and_mxfp4_soa16(
     Ok(())
 }
 
-fn build_synthetic_e2e_model() -> Result<NemoChonkCpuModel, String> {
+pub(crate) fn build_synthetic_e2e_model() -> Result<NemoChonkCpuModel, String> {
     let mut rng = Lcg(0x2026_1218_cafe_babe);
     let d = 256usize;
     let vocab = 512usize;

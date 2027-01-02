@@ -27,26 +27,48 @@ use super::gpu_exec::{
 };
 use super::gpu_weights::{alloc_tracked, GpuFfnWeights, GpuMixerWeights, GpuModelWeights};
 use super::span_prefill::{
-    partition_span_misses_for_borrowed_owners, plan_span_layer_moe, select_span_borrow_candidates,
-    BorrowedVramSlot, SpanPrefillConfig, VcacheBorrowState, DEFAULT_SPAN_BORROW_SLOTS,
+    partition_span_misses_for_borrowed_owners, plan_span_layer_moe, select_span_vram_borrow_plan,
+    BorrowedVramSlot, SpanActSlabLayout, SpanPrefillConfig, SpanVramBorrowPlan, VcacheBorrowState,
+    DEFAULT_SPAN_BORROW_SLOTS, DEFAULT_SPAN_PREFILL_TOKENS,
 };
 
 const SPAN_CHUNK_EMB_MAX_CAP: usize = 512;
 
+enum SpanActBacking<'a> {
+    BorrowedPool {
+        buf: &'a CudaBuffer,
+        base_off: usize,
+    },
+    Dedicated(&'a CudaBuffer),
+}
+
+impl<'a> SpanActBacking<'a> {
+    #[inline]
+    fn buffer_and_base(&self) -> (&'a CudaBuffer, usize) {
+        match *self {
+            Self::BorrowedPool { buf, base_off } => (buf, base_off),
+            Self::Dedicated(buf) => (buf, 0),
+        }
+    }
+
+    #[inline]
+    fn ptr_at(&self, rel_off: usize) -> CUdeviceptr {
+        let (buf, base_off) = self.buffer_and_base();
+        buf.as_device_ptr() + base_off.saturating_add(rel_off) as u64
+    }
+}
+
 pub struct SpanPrefillGpuWorkspace {
-    pub d_span_z_lat: CudaBuffer,
-    pub d_span_y_lat: CudaBuffer,
-    pub d_span_row_ids: CudaBuffer,
-    pub d_span_weights: CudaBuffer,
-    pub d_span_w_f16: CudaBuffer,
-    pub w_f16_max_elems: usize,
+    pub d_fallback_slab: Option<CudaBuffer>,
     pub dma_stream: CudaStream,
     pub dma_done_up: [CudaEvent; DEFAULT_SPAN_BORROW_SLOTS],
     pub dma_done_dn: [CudaEvent; DEFAULT_SPAN_BORROW_SLOTS],
     pub comp_done_up: [CudaEvent; DEFAULT_SPAN_BORROW_SLOTS],
     pub comp_done_dn: [CudaEvent; DEFAULT_SPAN_BORROW_SLOTS],
+    pub slab_backup_done: CudaEvent,
     pub h_dma_stage: Vec<PinnedBuf<u8>>,
     pub h_borrow_backup: PinnedBuf<u8>,
+    pub h_slab_backup: PinnedBuf<u8>,
     pub borrow_slot_stride: usize,
     pub h_span_row_ids: PinnedBuf<i32>,
     pub h_span_weights: PinnedBuf<f32>,
@@ -66,7 +88,10 @@ pub struct SpanPrefillGpuWorkspace {
     pub chunk_emb_cap: usize,
     pub borrow_state: VcacheBorrowState,
     pub span_cap: usize,
+    pub host_cap: usize,
     pub stage_bytes: usize,
+    pub vram_cap: usize,
+    pub base_vram_used: usize,
 }
 
 impl SpanPrefillGpuWorkspace {
@@ -79,32 +104,14 @@ impl SpanPrefillGpuWorkspace {
         vram_cap: usize,
     ) -> Result<Self, String> {
         let cap = span_cap.max(1);
+        let init_host_cap = cap.min(DEFAULT_SPAN_PREFILL_TOKENS).max(1);
         let d = cfg.n_embd;
         let s_cnt = cfg.wide_stream_count;
         let dl = cfg.moe_latent_size.max(32);
         let top_k = cfg.n_expert_used.max(1).min(NC_MOE_TOPK_MAX);
-        let assign_cap = cap.saturating_mul(top_k);
+        let assign_cap = init_host_cap.saturating_mul(top_k);
         let chunk_emb_cap = cap.min(SPAN_CHUNK_EMB_MAX_CAP).max(1);
 
-        let mut next_vram = *vram_used;
-        let d_span_z_lat = alloc_tracked(
-            ctx,
-            cap.saturating_mul(dl).saturating_mul(4),
-            &mut next_vram,
-            vram_cap,
-        )?;
-        let d_span_y_lat = alloc_tracked(
-            ctx,
-            cap.saturating_mul(dl).saturating_mul(4),
-            &mut next_vram,
-            vram_cap,
-        )?;
-        let d_span_row_ids =
-            alloc_tracked(ctx, assign_cap.saturating_mul(4), &mut next_vram, vram_cap)?;
-        let d_span_weights =
-            alloc_tracked(ctx, assign_cap.saturating_mul(4), &mut next_vram, vram_cap)?;
-
-        let mut max_exp_ff = 0usize;
         let mut max_stage_b = weights
             .vram_experts
             .max_exp_up_bytes
@@ -112,7 +119,6 @@ impl SpanPrefillGpuWorkspace {
         for l in &weights.layers {
             if let GpuFfnWeights::LatentMoE(moe) = &l.ffn {
                 let fe = moe.expert_ff;
-                max_exp_ff = max_exp_ff.max(fe);
                 if fe > 0 && dl % 32 == 0 && fe % 32 == 0 {
                     let r4_b = r4_matrix_bytes(fe, dl).unwrap_or(0);
                     let col_b = col_major_mxfp4_bytes(dl, fe).unwrap_or(0);
@@ -134,13 +140,6 @@ impl SpanPrefillGpuWorkspace {
                 }
             }
         }
-        let w_f16_max_elems = max_exp_ff.saturating_mul(dl).max(256);
-        let d_span_w_f16 = alloc_tracked(
-            ctx,
-            w_f16_max_elems.saturating_mul(2),
-            &mut next_vram,
-            vram_cap,
-        )?;
         let stage_bytes = max_stage_b.max(64);
         let borrow_slot_stride = weights
             .vram_experts
@@ -175,6 +174,7 @@ impl SpanPrefillGpuWorkspace {
             ctx.new_event()?,
             ctx.new_event()?,
         ];
+        let slab_backup_done = ctx.new_event()?;
         let mut h_dma_stage = Vec::with_capacity(DEFAULT_SPAN_BORROW_SLOTS);
         for _ in 0..DEFAULT_SPAN_BORROW_SLOTS {
             h_dma_stage.push(PinnedBuf::alloc_zeroed(ctx, stage_bytes)?);
@@ -183,40 +183,38 @@ impl SpanPrefillGpuWorkspace {
             ctx,
             DEFAULT_SPAN_BORROW_SLOTS.saturating_mul(borrow_slot_stride),
         )?;
+        let h_slab_backup = PinnedBuf::alloc_zeroed(ctx, 0)?;
         let h_span_row_ids = PinnedBuf::alloc_zeroed(ctx, assign_cap)?;
         let h_span_weights = PinnedBuf::alloc_zeroed(ctx, assign_cap)?;
         let h_span_streams =
-            PinnedBuf::alloc_zeroed(ctx, cap.saturating_mul(s_cnt).saturating_mul(d))?;
-        let h_span_z_lat = PinnedBuf::alloc_zeroed(ctx, cap.saturating_mul(dl))?;
-        let h_span_cpu_y_lat = PinnedBuf::alloc_zeroed(ctx, cap.saturating_mul(dl))?;
+            PinnedBuf::alloc_zeroed(ctx, init_host_cap.saturating_mul(s_cnt).saturating_mul(d))?;
+        let h_span_z_lat = PinnedBuf::alloc_zeroed(ctx, init_host_cap.saturating_mul(dl))?;
+        let h_span_cpu_y_lat = PinnedBuf::alloc_zeroed(ctx, init_host_cap.saturating_mul(dl))?;
         let h_span_eids = PinnedBuf::alloc_zeroed(ctx, assign_cap)?;
         let h_span_topk_w = PinnedBuf::alloc_zeroed(ctx, assign_cap)?;
-        let h_span_pos = PinnedBuf::alloc_zeroed(ctx, cap)?;
-        let h_span_lora_scales = PinnedBuf::alloc_zeroed(ctx, cap)?;
-        let h_span_steer_scales = PinnedBuf::alloc_zeroed(ctx, cap)?;
-        let h_span_h_final = PinnedBuf::alloc_zeroed(ctx, cap.saturating_mul(d))?;
+        let h_span_pos = PinnedBuf::alloc_zeroed(ctx, init_host_cap)?;
+        let h_span_lora_scales = PinnedBuf::alloc_zeroed(ctx, init_host_cap)?;
+        let h_span_steer_scales = PinnedBuf::alloc_zeroed(ctx, init_host_cap)?;
+        let h_span_h_final = PinnedBuf::alloc_zeroed(ctx, init_host_cap.saturating_mul(d))?;
         let h_chunk_tok_offsets = PinnedBuf::alloc_zeroed(ctx, 1)?;
-        let h_chunk_tok_counts = PinnedBuf::alloc_zeroed(ctx, cap)?;
+        let h_chunk_tok_counts = PinnedBuf::alloc_zeroed(ctx, init_host_cap)?;
         let h_chunk_emb = [
             PinnedBuf::alloc_zeroed(ctx, chunk_emb_cap.saturating_mul(d))?,
             PinnedBuf::alloc_zeroed(ctx, chunk_emb_cap.saturating_mul(d))?,
         ];
         let emb_h2d_done = [ctx.new_event()?, ctx.new_event()?];
-        *vram_used = next_vram;
+        let base_vram_used = *vram_used;
         Ok(Self {
-            d_span_z_lat,
-            d_span_y_lat,
-            d_span_row_ids,
-            d_span_weights,
-            d_span_w_f16,
-            w_f16_max_elems,
+            d_fallback_slab: None,
             dma_stream,
             dma_done_up,
             dma_done_dn,
             comp_done_up,
             comp_done_dn,
+            slab_backup_done,
             h_dma_stage,
             h_borrow_backup,
+            h_slab_backup,
             borrow_slot_stride,
             h_span_row_ids,
             h_span_weights,
@@ -236,8 +234,67 @@ impl SpanPrefillGpuWorkspace {
             chunk_emb_cap,
             borrow_state: VcacheBorrowState::new(),
             span_cap: cap,
+            host_cap: init_host_cap,
             stage_bytes,
+            vram_cap,
+            base_vram_used,
         })
+    }
+
+    fn ensure_host_capacity(
+        &mut self,
+        ctx: &CudaContext,
+        cfg: &NemoChonkConfig,
+        need_span: usize,
+        need_slab_backup_bytes: usize,
+    ) -> Result<(), String> {
+        if need_span > self.span_cap {
+            return Err(format!(
+                "SpanPrefillGpuWorkspace need_span={need_span} exceeds span_cap={}",
+                self.span_cap
+            ));
+        }
+        if need_span > self.host_cap {
+            let d = cfg.n_embd;
+            let s_cnt = cfg.wide_stream_count;
+            let dl = cfg.moe_latent_size.max(32);
+            let top_k = cfg.n_expert_used.max(1).min(NC_MOE_TOPK_MAX);
+            let assign_cap = need_span.saturating_mul(top_k);
+            self.h_span_row_ids = PinnedBuf::alloc_zeroed(ctx, assign_cap)?;
+            self.h_span_weights = PinnedBuf::alloc_zeroed(ctx, assign_cap)?;
+            self.h_span_streams =
+                PinnedBuf::alloc_zeroed(ctx, need_span.saturating_mul(s_cnt).saturating_mul(d))?;
+            self.h_span_z_lat = PinnedBuf::alloc_zeroed(ctx, need_span.saturating_mul(dl))?;
+            self.h_span_cpu_y_lat = PinnedBuf::alloc_zeroed(ctx, need_span.saturating_mul(dl))?;
+            self.h_span_eids = PinnedBuf::alloc_zeroed(ctx, assign_cap)?;
+            self.h_span_topk_w = PinnedBuf::alloc_zeroed(ctx, assign_cap)?;
+            self.h_span_pos = PinnedBuf::alloc_zeroed(ctx, need_span)?;
+            self.h_span_lora_scales = PinnedBuf::alloc_zeroed(ctx, need_span)?;
+            self.h_span_steer_scales = PinnedBuf::alloc_zeroed(ctx, need_span)?;
+            self.h_span_h_final = PinnedBuf::alloc_zeroed(ctx, need_span.saturating_mul(d))?;
+            self.h_chunk_tok_counts = PinnedBuf::alloc_zeroed(ctx, need_span)?;
+            self.host_cap = need_span;
+        }
+        if need_slab_backup_bytes > self.h_slab_backup.len() {
+            self.h_slab_backup = PinnedBuf::alloc_zeroed(ctx, need_slab_backup_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_fallback_slab(
+        &mut self,
+        ctx: &CudaContext,
+        need_bytes: usize,
+    ) -> Result<(), String> {
+        let cur_bytes = self.d_fallback_slab.as_ref().map_or(0, CudaBuffer::bytes);
+        if cur_bytes >= need_bytes {
+            return Ok(());
+        }
+        self.d_fallback_slab = None;
+        let mut tracked = self.base_vram_used;
+        let buf = alloc_tracked(ctx, need_bytes, &mut tracked, self.vram_cap)?;
+        self.d_fallback_slab = Some(buf);
+        Ok(())
     }
 }
 
@@ -296,7 +353,7 @@ fn launch_span_expert_tc_chunked(
             d_w_up,
             d_w_down,
             d_span_z,
-            span_z_is_f16: false,
+            span_z_is_f16: true,
             d_row_ids: d_row_ids_base + (off.saturating_mul(4)) as u64,
             d_weights: d_weights_base + (off.saturating_mul(4)) as u64,
             d_span_y_lat,
@@ -365,7 +422,7 @@ fn launch_span_expert_tc_split_join(
             d_w_up,
             d_w_down,
             d_span_z,
-            span_z_is_f16: false,
+            span_z_is_f16: true,
             d_row_ids: d_row_ids_base,
             d_weights: d_weights_base,
             d_span_y_lat,
@@ -398,7 +455,7 @@ fn launch_span_expert_tc_split_join(
             d_w_up,
             d_w_down,
             d_span_z,
-            span_z_is_f16: false,
+            span_z_is_f16: true,
             d_row_ids: d_row_ids_base + (off.saturating_mul(4)) as u64,
             d_weights: d_weights_base + (off.saturating_mul(4)) as u64,
             d_span_y_lat,
@@ -444,12 +501,14 @@ fn stage_pcie_expert_into_buf(
     raw_up_b: usize,
     raw_dn_b: usize,
     up_slot_bytes: usize,
-    borrowed_slots: &[BorrowedVramSlot],
+    borrow_plan: &SpanVramBorrowPlan,
     h_borrow_backup: &[u8],
     borrow_slot_stride: usize,
+    h_slab_backup: &[u8],
     stage_buf: &mut [u8],
 ) -> Result<StagedPcieExpert, String> {
-    if let Some(bi) = borrowed_slots
+    if let Some(bi) = borrow_plan
+        .pcie_slots
         .iter()
         .position(|b| b.owner_moe_idx == moe_idx && b.owner_eid == eid)
     {
@@ -469,6 +528,36 @@ fn stage_pcie_expert_into_buf(
         stage_buf[..raw_up_b].copy_from_slice(&h_borrow_backup[bak_off..bak_off + raw_up_b]);
         stage_buf[up_slot_bytes..end]
             .copy_from_slice(&h_borrow_backup[bak_off + raw_up_b..bak_end]);
+        return Ok(StagedPcieExpert {
+            up_layout: vram_up_layout,
+            dn_layout: vram_dn_layout,
+            up_len: raw_up_b,
+            dn_len: raw_dn_b,
+            za_exps: 0,
+            za_bytes: 0,
+            dax_exps: 0,
+        });
+    }
+    if let (Some(sb), Some(rel_slot)) = (
+        borrow_plan.slab,
+        borrow_plan.lookup_slab_owner_rel_slot(moe_idx, eid),
+    ) {
+        let bak_off = rel_slot.saturating_mul(sb.slot_stride);
+        let bak_end = bak_off.saturating_add(raw_up_b).saturating_add(raw_dn_b);
+        let end = up_slot_bytes.saturating_add(raw_dn_b);
+        if raw_up_b > up_slot_bytes
+            || end > stage_buf.len()
+            || bak_end > h_slab_backup.len()
+            || raw_up_b.saturating_add(raw_dn_b) > sb.slot_stride
+        {
+            return Err(format!(
+                "span slab backup stage overflow rel={rel_slot} up={raw_up_b} dn={raw_dn_b} up_slot={up_slot_bytes} stride={} cap={}",
+                sb.slot_stride,
+                stage_buf.len()
+            ));
+        }
+        stage_buf[..raw_up_b].copy_from_slice(&h_slab_backup[bak_off..bak_off + raw_up_b]);
+        stage_buf[up_slot_bytes..end].copy_from_slice(&h_slab_backup[bak_off + raw_up_b..bak_end]);
         return Ok(StagedPcieExpert {
             up_layout: vram_up_layout,
             dn_layout: vram_dn_layout,
@@ -948,7 +1037,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
     for layer in &weights.layers {
         if let GpuFfnWeights::LatentMoE(moe) = &layer.ffn {
             if span_tc_subbatch_cap(sc, dl, moe.expert_ff) == 0
-                || ws.w_f16_max_elems < moe.expert_ff.saturating_mul(dl)
+                || sc.w_f16_max_elems < moe.expert_ff.saturating_mul(dl)
             {
                 return Err(format!(
                     "forward_span_prefill_gpu scratch insufficient for MoE blk.{} fe={} dl={dl}",
@@ -963,6 +1052,46 @@ pub fn forward_span_prefill_gpu_with_adapters(
             max_need_slot_bytes = max_need_slot_bytes.max(need_b);
             moe_block_indices.push(layer.layer_idx);
         }
+    }
+
+    let slab_lay = SpanActSlabLayout::compute(span_len, dl, top_k)?;
+    let want_borrow = span_cfg.borrow_slots.min(DEFAULT_SPAN_BORROW_SLOTS);
+    let borrow_plan: SpanVramBorrowPlan = if want_borrow > 0
+        && !moe_block_indices.is_empty()
+        && (arena.is_some() || dax.is_some())
+        && max_need_slot_bytes <= ws.stage_bytes
+    {
+        let mut pool_caps = Vec::with_capacity(weights.vram_experts.pool_bufs.len());
+        for (p_idx, buf) in weights.vram_experts.pool_bufs.iter().enumerate() {
+            let stride = weights
+                .vram_experts
+                .pool_strides
+                .get(p_idx)
+                .copied()
+                .unwrap_or(0);
+            let n_slots = if stride > 0 { buf.bytes() / stride } else { 0 };
+            pool_caps.push((n_slots, stride));
+        }
+        select_span_vram_borrow_plan(
+            vcache,
+            &pool_caps,
+            slab_lay.total_bytes,
+            want_borrow,
+            max_need_slot_bytes,
+            ws.borrow_slot_stride,
+        )
+    } else {
+        SpanVramBorrowPlan {
+            pcie_slots: Vec::new(),
+            slab: None,
+            slab_owners: Vec::new(),
+        }
+    };
+
+    let need_slab_backup_bytes = borrow_plan.slab.map_or(0, |sb| sb.backup_bytes);
+    ws.ensure_host_capacity(ctx, cfg, span_len, need_slab_backup_bytes)?;
+    if borrow_plan.slab.is_none() {
+        ws.ensure_fallback_slab(ctx, slab_lay.total_bytes)?;
     }
 
     let n_trunk_moe = moe_block_indices.len().max(1);
@@ -1000,26 +1129,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
         }
     }
 
-    let want_borrow = span_cfg.borrow_slots.min(DEFAULT_SPAN_BORROW_SLOTS);
-    let valid_span_candidates: Vec<BorrowedVramSlot> =
-        if want_borrow > 0 && !moe_block_indices.is_empty() && (arena.is_some() || dax.is_some()) {
-            select_span_borrow_candidates(vcache, want_borrow)
-                .into_iter()
-                .filter(|c| {
-                    weights
-                        .vram_experts
-                        .slot_device_ptr_and_stride(c.pool_idx, c.slot)
-                        .is_some_and(|(_, stride)| {
-                            stride <= ws.borrow_slot_stride
-                                && stride >= max_need_slot_bytes
-                                && max_need_slot_bytes <= ws.stage_bytes
-                        })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+    let all_borrowed_slots = borrow_plan.all_borrowed_slots();
     let mut timings = GpuStepTimings::default();
     let mut h_finals = vec![0.0f32; span_len.saturating_mul(d)];
     let mut logits_out = vec![0.0f32; logit_rows.len().saturating_mul(vocab)];
@@ -1027,19 +1137,16 @@ pub fn forward_span_prefill_gpu_with_adapters(
 
     let (span_run_res, restore_res) = {
         let SpanPrefillGpuWorkspace {
-            d_span_z_lat,
-            d_span_y_lat,
-            d_span_row_ids,
-            d_span_weights,
-            d_span_w_f16,
-            w_f16_max_elems,
+            d_fallback_slab,
             dma_stream,
             dma_done_up,
             dma_done_dn,
             comp_done_up,
             comp_done_dn,
+            slab_backup_done,
             h_dma_stage,
             h_borrow_backup,
+            h_slab_backup,
             borrow_slot_stride,
             h_span_row_ids,
             h_span_weights,
@@ -1060,23 +1167,57 @@ pub fn forward_span_prefill_gpu_with_adapters(
             ..
         } = ws;
 
-        let span_borrow_guard = if !valid_span_candidates.is_empty() {
-            Some(borrow_state.acquire(&valid_span_candidates)?)
+        let act_backing = if let Some(sb) = borrow_plan.slab {
+            let pool_buf = weights
+                .vram_experts
+                .pool_bufs
+                .get(sb.pool_idx)
+                .ok_or_else(|| format!("span slab invalid pool_idx {}", sb.pool_idx))?;
+            SpanActBacking::BorrowedPool {
+                buf: pool_buf,
+                base_off: sb.aligned_byte_off,
+            }
+        } else {
+            let fb = d_fallback_slab
+                .as_ref()
+                .ok_or_else(|| "span fallback slab buffer missing".to_string())?;
+            SpanActBacking::Dedicated(fb)
+        };
+        let (act_buf, act_base_off) = act_backing.buffer_and_base();
+        let d_span_z_ptr = act_backing.ptr_at(slab_lay.z_lat_off);
+        let d_span_y_ptr = act_backing.ptr_at(slab_lay.y_lat_off);
+        let d_rids_base = act_backing.ptr_at(slab_lay.row_ids_off);
+        let d_wts_base = act_backing.ptr_at(slab_lay.weights_off);
+        let act_y_buf_off = act_base_off.saturating_add(slab_lay.y_lat_off);
+        let act_rids_buf_off = act_base_off.saturating_add(slab_lay.row_ids_off);
+        let act_wts_buf_off = act_base_off.saturating_add(slab_lay.weights_off);
+
+        let span_borrow_guard = if !all_borrowed_slots.is_empty() {
+            Some(borrow_state.acquire(&all_borrowed_slots)?)
         } else {
             None
         };
-        let borrowed_slots: Vec<BorrowedVramSlot> = span_borrow_guard
-            .as_ref()
-            .map_or_else(Vec::new, |g| g.slots().to_vec());
-        let mut backup_ready = false;
+        let mut slab_backup_ready = false;
+        let mut slab_stream_waited = borrow_plan.slab.is_none();
+        let mut slab_written = false;
+        let mut pcie_backup_ready = false;
         let mut any_pcie_used = false;
-        let mut backup_synced = borrowed_slots.is_empty();
+        let mut backup_synced = borrow_plan.slab.is_none() && borrow_plan.pcie_slots.is_empty();
 
         let span_run_res: Result<(), String> = (|| {
-            if !borrowed_slots.is_empty() {
+            if borrow_plan.slab.is_some() || !borrow_plan.pcie_slots.is_empty() {
                 comp_done_dn[0].record(stream)?;
                 dma_stream.wait_event(&comp_done_dn[0])?;
-                for (bi, &bslot) in borrowed_slots.iter().enumerate() {
+                if let Some(sb) = borrow_plan.slab {
+                    weights.vram_experts.pool_bufs[sb.pool_idx].download_at_async(
+                        sb.base_byte_off,
+                        &mut h_slab_backup[..sb.backup_bytes],
+                        dma_stream,
+                    )?;
+                    slab_backup_done.record(dma_stream)?;
+                    slab_backup_ready = true;
+                }
+                for (bi, &bslot) in borrow_plan.pcie_slots.iter().enumerate() {
                     let Some((_, stride)) = weights
                         .vram_experts
                         .slot_device_ptr_and_stride(bslot.pool_idx, bslot.slot)
@@ -1094,7 +1235,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
                         dma_stream,
                     )?;
                 }
-                backup_ready = true;
+                pcie_backup_ready = !borrow_plan.pcie_slots.is_empty();
             }
 
             let mut prev_had_cpu_miss = false;
@@ -1196,7 +1337,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
                             sc,
                             stream,
                         )?;
-                        let d_y_chunk = d_span_y_lat.as_device_ptr()
+                        let d_y_chunk = d_span_y_ptr
                             + (c_start.saturating_mul(dl) * 4) as u64;
                         if prev_had_cpu_miss {
                             let y_off = c_start * dl;
@@ -1376,10 +1517,15 @@ pub fn forward_span_prefill_gpu_with_adapters(
                                     stream,
                                 )?;
                             }
-                            d_span_z_lat.copy_from_dev_async(
-                                c_start.saturating_mul(dl).saturating_mul(4),
+                            if slab_backup_ready && !slab_stream_waited {
+                                stream.wait_event(slab_backup_done)?;
+                                slab_stream_waited = true;
+                                slab_written = true;
+                            }
+                            ptx.f32_to_f16(
                                 sc.d_z_lat.as_device_ptr(),
-                                cm.saturating_mul(dl).saturating_mul(4),
+                                d_span_z_ptr + (c_start.saturating_mul(dl).saturating_mul(2)) as u64,
+                                cm.saturating_mul(dl) as u64,
                                 stream,
                             )?;
                             sc.d_moe_ids.download_at_async(
@@ -1462,10 +1608,15 @@ pub fn forward_span_prefill_gpu_with_adapters(
                                 sc,
                                 stream,
                             )?;
-                            d_span_z_lat.copy_from_dev_async(
-                                c_start.saturating_mul(dl).saturating_mul(4),
+                            if slab_backup_ready && !slab_stream_waited {
+                                stream.wait_event(slab_backup_done)?;
+                                slab_stream_waited = true;
+                                slab_written = true;
+                            }
+                            ptx.f32_to_f16(
                                 sc.d_z_lat.as_device_ptr(),
-                                cm.saturating_mul(dl).saturating_mul(4),
+                                d_span_z_ptr + (c_start.saturating_mul(dl).saturating_mul(2)) as u64,
+                                cm.saturating_mul(dl) as u64,
                                 stream,
                             )?;
                             sc.d_moe_ids.download_at_async(
@@ -1605,7 +1756,14 @@ pub fn forward_span_prefill_gpu_with_adapters(
                     span_cfg,
                     |eid| {
                         vcache.lookup_vram_slot(moe_idx, eid).is_some_and(|(p, s)| {
-                            !borrowed_slots.iter().any(|b| b.pool_idx == p && b.slot == s)
+                            !all_borrowed_slots
+                                .iter()
+                                .any(|b| b.pool_idx == p && b.slot == s)
+                                && borrow_plan.slab.is_none_or(|sb| {
+                                    p != sb.pool_idx
+                                        || s < sb.slot_start
+                                        || s >= sb.slot_start.saturating_add(sb.n_slots)
+                                })
                         }) && weights.vram_experts.lookup_ptrs(vcache, moe_idx, eid).is_some()
                     },
                 )?;
@@ -1618,7 +1776,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
                 let need_slot_bytes = up_slot_bytes.saturating_add(raw_dn_b.max(col_dn_b));
 
                 let (gpu_miss_eids, cpu_miss_eids): (Vec<usize>, Vec<usize>) =
-                    if borrowed_slots.is_empty() || (arena.is_none() && dax.is_none()) {
+                    if borrow_plan.pcie_slots.is_empty() || (arena.is_none() && dax.is_none()) {
                         let mut all_cpu = Vec::with_capacity(
                             plan.miss_pcie_tc_eids.len() + plan.miss_cpu_eids.len(),
                         );
@@ -1629,7 +1787,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
                         let (forced_backup_gpu, non_backup_pcie, non_backup_cpu) =
                             partition_span_misses_for_borrowed_owners(
                                 moe_idx,
-                                &borrowed_slots,
+                                &all_borrowed_slots,
                                 &plan.miss_pcie_tc_eids,
                                 &plan.miss_cpu_eids,
                             );
@@ -1701,21 +1859,26 @@ pub fn forward_span_prefill_gpu_with_adapters(
                     });
                 }
 
-                d_span_y_lat.memset_zero_async(
-                    0,
+                if slab_backup_ready && !slab_stream_waited {
+                    stream.wait_event(slab_backup_done)?;
+                    slab_stream_waited = true;
+                    slab_written = true;
+                }
+                act_buf.memset_zero_async(
+                    act_y_buf_off,
                     span_len.saturating_mul(dl).saturating_mul(4),
                     stream,
                 )?;
                 if pack_off > 0 {
-                    d_span_row_ids.upload_at_async(0, &h_span_row_ids[..pack_off], stream)?;
-                    d_span_weights.upload_at_async(0, &h_span_weights[..pack_off], stream)?;
+                    act_buf.upload_at_async(act_rids_buf_off, &h_span_row_ids[..pack_off], stream)?;
+                    act_buf.upload_at_async(act_wts_buf_off, &h_span_weights[..pack_off], stream)?;
                 }
 
                 let has_cpu_work = !cpu_groups.is_empty();
                 if has_cpu_work {
                     h_span_cpu_y_lat[..span_len * dl].fill(0.0);
                 }
-                if !pcie_ranges.is_empty() && !borrowed_slots.is_empty() {
+                if !pcie_ranges.is_empty() && !borrow_plan.pcie_slots.is_empty() {
                     if !backup_synced {
                         dma_stream.synchronize()?;
                         backup_synced = true;
@@ -1725,12 +1888,8 @@ pub fn forward_span_prefill_gpu_with_adapters(
 
                 let t_moe = Instant::now();
                 let (gpu_res, cpu_res, cpu_us) = {
-                    let d_span_z_ptr = d_span_z_lat.as_device_ptr();
-                    let d_span_y_ptr = d_span_y_lat.as_device_ptr();
-                    let d_span_w_f16_ptr = d_span_w_f16.as_device_ptr();
-                    let w_f16_max_elems_v = *w_f16_max_elems;
-                    let d_rids_base = d_span_row_ids.as_device_ptr();
-                    let d_wts_base = d_span_weights.as_device_ptr();
+                    let d_span_w_f16_ptr = sc.d_w_f16.as_device_ptr();
+                    let w_f16_max_elems_v = sc.w_f16_max_elems;
                     let h_span_z_ref = &h_span_z_lat[..span_len * dl];
                     let h_span_cpu_y_mut = &mut h_span_cpu_y_lat[..span_len * dl];
                     let dma_stream_ref: &CudaStream = dma_stream;
@@ -1742,8 +1901,10 @@ pub fn forward_span_prefill_gpu_with_adapters(
                     let cpu_groups_ref = &cpu_groups;
                     let relu2_clamp = cfg.relu2_tanh_clamp;
                     let vcache_ref: &NemoChonkVcache = vcache;
-                    let borrowed_ref = &borrowed_slots;
+                    let borrow_plan_ref = &borrow_plan;
+                    let pcie_slots_ref = &borrow_plan.pcie_slots;
                     let h_borrow_backup_ref = &h_borrow_backup[..];
+                    let h_slab_backup_ref = &h_slab_backup[..];
                     let borrow_stride_v = *borrow_slot_stride;
 
                     std::thread::scope(|scope| {
@@ -1775,7 +1936,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
                             let mut pcie_zone_a_bytes = 0u64;
                             let mut pcie_dax_exps = 0u64;
 
-                            let n_b = borrowed_ref.len();
+                            let n_b = pcie_slots_ref.len();
                             let pre_n = if n_b > 0 {
                                 pcie_ranges.len().min(n_b)
                             } else {
@@ -1798,9 +1959,10 @@ pub fn forward_span_prefill_gpu_with_adapters(
                                     raw_up_b,
                                     raw_dn_b,
                                     up_slot_bytes,
-                                    borrowed_ref,
+                                    borrow_plan_ref,
                                     h_borrow_backup_ref,
                                     borrow_stride_v,
+                                    h_slab_backup_ref,
                                     &mut h_dma_stage_mut[b][..],
                                 )?;
                                 pcie_zone_a_exps =
@@ -1810,7 +1972,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
                                 pcie_dax_exps = pcie_dax_exps.saturating_add(staged.dax_exps);
                                 let (up_dptr, dn_dptr) = enqueue_pcie_expert_split_dma(
                                     weights,
-                                    borrowed_ref[b],
+                                    pcie_slots_ref[b],
                                     up_slot_bytes,
                                     staged,
                                     &h_dma_stage_mut[b][..],
@@ -1903,9 +2065,10 @@ pub fn forward_span_prefill_gpu_with_adapters(
                                             raw_up_b,
                                             raw_dn_b,
                                             up_slot_bytes,
-                                            borrowed_ref,
+                                            borrow_plan_ref,
                                             h_borrow_backup_ref,
                                             borrow_stride_v,
+                                            h_slab_backup_ref,
                                             &mut h_dma_stage_mut[b][..],
                                         )?;
                                         pcie_zone_a_exps = pcie_zone_a_exps
@@ -1916,7 +2079,7 @@ pub fn forward_span_prefill_gpu_with_adapters(
                                             pcie_dax_exps.saturating_add(next_staged.dax_exps);
                                         let (n_up, n_dn) = enqueue_pcie_expert_split_dma(
                                             weights,
-                                            borrowed_ref[b],
+                                            pcie_slots_ref[b],
                                             up_slot_bytes,
                                             next_staged,
                                             &h_dma_stage_mut[b][..],
@@ -2011,11 +2174,29 @@ pub fn forward_span_prefill_gpu_with_adapters(
         let restore_res = if let Some(guard) = span_borrow_guard {
             let _ = stream.synchronize();
             let _ = dma_stream.synchronize();
-            if backup_ready && any_pcie_used {
+            let slab_restore_res = if slab_backup_ready && slab_written {
+                if let Some(sb) = borrow_plan.slab {
+                    weights.vram_experts.pool_bufs[sb.pool_idx].upload_at_async(
+                        sb.base_byte_off,
+                        &h_slab_backup[..sb.backup_bytes],
+                        dma_stream,
+                    )
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            };
+            let need_pcie_restore = pcie_backup_ready && any_pcie_used;
+            let pcie_restore_res = if need_pcie_restore {
+                let pcie_cnt = borrow_plan.pcie_slots.len();
                 let mut bi = 0usize;
-                let res = guard.restore_with(|bslot| {
+                guard.restore_with(|bslot| {
                     let idx = bi;
                     bi += 1;
+                    if idx >= pcie_cnt {
+                        return Ok(());
+                    }
                     let Some((_, stride)) = weights
                         .vram_experts
                         .slot_device_ptr_and_stride(bslot.pool_idx, bslot.slot)
@@ -2032,16 +2213,21 @@ pub fn forward_span_prefill_gpu_with_adapters(
                         &h_borrow_backup[bak_off..bak_off + stride],
                         dma_stream,
                     )
-                });
-                let sync_res = dma_stream.synchronize();
-                match (res, sync_res) {
-                    (Err(e), _) => Err(e),
-                    (Ok(_), Err(e)) => Err(e),
-                    (Ok(n), Ok(())) => Ok(n),
-                }
+                })
             } else {
                 drop(guard);
                 Ok(0)
+            };
+            let sync_res = if (slab_backup_ready && slab_written) || need_pcie_restore {
+                dma_stream.synchronize()
+            } else {
+                Ok(())
+            };
+            match (slab_restore_res, pcie_restore_res, sync_res) {
+                (Err(e), _, _) => Err(e),
+                (Ok(()), Err(e), _) => Err(e),
+                (Ok(()), Ok(_), Err(e)) => Err(e),
+                (Ok(()), Ok(n), Ok(())) => Ok(n),
             }
         } else {
             Ok(0)

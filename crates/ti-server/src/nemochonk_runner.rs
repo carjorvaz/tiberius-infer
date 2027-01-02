@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ti_kv::SeqKvState;
+use ti_moe::dual_reality::{
+    parse_dual_reality_config_from_env, DualRealityConfig, DualRealityTelemetry,
+};
 use ti_moe::roofline::{
     DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, OPTANE_DAX_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,
 };
@@ -41,7 +44,11 @@ impl NemoChonkModelRunner {
     }
 
     pub fn open(gguf_path: &Path, cfg: NemoChonkRuntimeConfig) -> Result<Self, String> {
-        let rt = NemoChonkRuntime::open(gguf_path, cfg)?;
+        let mut rt = NemoChonkRuntime::open(gguf_path, cfg)?;
+        let dr_cfg = parse_dual_reality_config_from_env()?;
+        if dr_cfg.is_active() {
+            rt.set_dual_reality_config(dr_cfg)?;
+        }
         Ok(Self::new(rt))
     }
 
@@ -49,8 +56,21 @@ impl NemoChonkModelRunner {
         gguf_path: &Path,
         cfg: NemoChonkRuntimeConfig,
     ) -> Result<Self, String> {
-        let rt = NemoChonkRuntime::open_cpu_fallback(gguf_path, cfg)?;
+        let mut rt = NemoChonkRuntime::open_cpu_fallback(gguf_path, cfg)?;
+        let dr_cfg = parse_dual_reality_config_from_env()?;
+        if dr_cfg.is_active() {
+            rt.set_dual_reality_config(dr_cfg)?;
+        }
         Ok(Self::new(rt))
+    }
+
+    pub fn set_dual_reality_config(&mut self, cfg: DualRealityConfig) -> Result<(), String> {
+        self.rt.set_dual_reality_config(cfg)
+    }
+
+    #[inline]
+    pub fn dual_reality_telemetry(&self) -> DualRealityTelemetry {
+        self.rt.dual_reality_telemetry()
     }
 
     #[inline]
