@@ -114,7 +114,7 @@ fn print_help() {
            --kv-fp16                   Use Fp16 KV cache (Hy4/Qwen4)\n\
            --kv-quant <int8|q8_0|f16>  Qwen4/QFN QSA KV quantization (>= 8-bit required)\n\
            --kv-rot / --no-kv-rot      Lossless FWHT-256 Qwen4/QFN KV rotation before >=8-bit quant (default: off)\n\
-           --kv-grow / --no-kv-grow    Elastic VMM Qwen4/QFN KV growth from 16K so spare VRAM feeds vcache (default: on)\n\
+           --kv-grow / --no-kv-grow    Elastic VMM Qwen4/QFN & NemoChonk KV growth so spare VRAM feeds vcache (default: on)\n\
            --hc-q8 / --no-hc-q8        Quantize Qwen4/QFN BF16 hyper-connection weights to Q8_0 (default: on)\n\
            --trunk-q8 / --no-trunk-q8  Quantize NemoChonk BF16 dense trunk & lm_head to Q8_0 at load (default: off)\n\
            --trunk-q4k                 Quantize NemoChonk dense trunk to Q4_K (keeps head/latent/eh_proj in Q8_0)\n\
@@ -2123,6 +2123,9 @@ fn run() -> Result<(), (i32, String)> {
             }
             if let Some(kq) = nemochonk_kv_quant_override {
                 rt_cfg.kv_quant = kq;
+            }
+            if let Some(kg) = kv_grow_override {
+                rt_cfg.kv_grow = kg;
             }
             if let Some(k) = mtp_draft_len {
                 rt_cfg.mtp_draft_depth = k.min(NEMOCHONK_MTP_MAX_DEPTH);

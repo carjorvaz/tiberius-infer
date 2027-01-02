@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::{
     CublasHandle, CudaBuffer, CudaContext, CudaEvent, CudaFunction, CudaMappedPinnedBuffer,
-    CudaModule, CudaPinnedBuffer, CudaStream, DeviceOrthoProjLayer, OrthoProjPtx,
+    CudaModule, CudaPinnedBuffer, CudaStream, CudaTexObject, DeviceOrthoProjLayer, OrthoProjPtx,
 };
 use ti_format::gguf::{GgmlType, GgufModel};
 use ti_format::lora::{validate_lora_scale, LoraAdapter};
@@ -727,6 +727,7 @@ pub struct Dsv41Runtime {
     pub extra_kv: Vec<Dsv41KvCache>,
 
     d_iq1s_grid: CudaBuffer,
+    tex_iq2xxs_grid: CudaTexObject,
     d_iq2xxs_grid: CudaBuffer,
     d_iq2xs_grid: CudaBuffer,
     d_iq2s_grid: CudaBuffer,

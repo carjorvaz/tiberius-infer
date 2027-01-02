@@ -387,16 +387,10 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_soa16_gate_up_swiglu_q8
     uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4, uint64_t u5,
     const uint8_t* __restrict__ X_q8_1,
     uint8_t* __restrict__ mid_q8_1,
-    const uint64_t* __restrict__ iq2xxs_grid,
+    cudaTextureObject_t iq2xxs_grid_tex,
     int n_hits, int ff_exp, int K, float clamp
 ) {
-    __shared__ uint2 s_grid[256];
     __shared__ float s_gu[128];
-    {
-        const uint64_t ge = __ldg(iq2xxs_grid + threadIdx.x);
-        s_grid[threadIdx.x] = make_uint2((uint32_t)ge, (uint32_t)(ge >> 32));
-    }
-    __syncthreads();
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -427,7 +421,7 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_soa16_gate_up_swiglu_q8
             const float dy = __ldg(&yb->ds.x);
             const int2* qp = reinterpret_cast<const int2*>(yb->qs);
             iq2xxs_soa16_v2_dp32_4rows(
-                w_tile + (size_t)b * 1056, lane, g, s_grid,
+                w_tile + (size_t)b * 1056, lane, g, iq2xxs_grid_tex,
                 __ldg(qp + 0), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3), dy, a0, a1, a2, a3
             );
         }
@@ -472,16 +466,9 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_soa16_down_p4(
     float w0, float w1, float w2, float w3, float w4, float w5,
     const uint8_t* __restrict__ mid_q8_1,
     float* __restrict__ tmp_down,
-    const uint64_t* __restrict__ iq2xxs_grid,
+    cudaTextureObject_t iq2xxs_grid_tex,
     int n_hits, int N, int K
 ) {
-    __shared__ uint2 s_grid[256];
-    {
-        const uint64_t ge = __ldg(iq2xxs_grid + threadIdx.x);
-        s_grid[threadIdx.x] = make_uint2((uint32_t)ge, (uint32_t)(ge >> 32));
-    }
-    __syncthreads();
-
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 3;
@@ -511,7 +498,7 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_soa16_down_p4(
             const float dy = __ldg(&yb->ds.x);
             const int2* qp = reinterpret_cast<const int2*>(yb->qs);
             iq2xxs_soa16_v2_dp32_4rows(
-                w_tile + (size_t)b * 1056, lane, g, s_grid,
+                w_tile + (size_t)b * 1056, lane, g, iq2xxs_grid_tex,
                 __ldg(qp + 0), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3), dy, a0, a1, a2, a3
             );
         }
@@ -733,13 +720,17 @@ __device__ __forceinline__ void iq1m_soa16_v2_grouped_row(
 __device__ __forceinline__ void iq2xxs_soa16_v2_grouped_row(
     int R,
     const uint4 qs4, const uint32_t a1, const float dw,
-    const uint2* __restrict__ s_grid,
+    cudaTextureObject_t tex_grid,
     const block_q8_1_dsv* __restrict__ x_base, int nb32, int b_ib,
     int m_cnt, int t0, int t1, int t2, int t3,
     float acc[4]
 ) {
     const int qs_sh = R * 8;
-    const int ls = (int)(((a1 >> 28) << 1) | 1u);
+    const float dw_ls = dw * (float)(((a1 >> 28) << 1) | 1u);
+    const uint2 g0 = tex1Dfetch<uint2>(tex_grid, (int)((qs4.x >> qs_sh) & 0xffu));
+    const uint2 g1 = tex1Dfetch<uint2>(tex_grid, (int)((qs4.y >> qs_sh) & 0xffu));
+    const uint2 g2 = tex1Dfetch<uint2>(tex_grid, (int)((qs4.z >> qs_sh) & 0xffu));
+    const uint2 g3 = tex1Dfetch<uint2>(tex_grid, (int)((qs4.w >> qs_sh) & 0xffu));
 
     #pragma unroll
     for (int m = 0; m < 4; ++m) {
@@ -748,11 +739,11 @@ __device__ __forceinline__ void iq2xxs_soa16_v2_grouped_row(
             const block_q8_1_dsv* yb = x_base + (size_t)tid_m * nb32 + b_ib;
             const float dy = __ldg(&yb->ds.x);
             const int2* qp = reinterpret_cast<const int2*>(yb->qs);
-            int dp = dp8_iq2_s7(s_grid[(qs4.x >> qs_sh) & 0xffu], a1 & 127u, __ldg(qp + 0), 0);
-            dp = dp8_iq2_s7(s_grid[(qs4.y >> qs_sh) & 0xffu], (a1 >> 7) & 127u, __ldg(qp + 1), dp);
-            dp = dp8_iq2_s7(s_grid[(qs4.z >> qs_sh) & 0xffu], (a1 >> 14) & 127u, __ldg(qp + 2), dp);
-            dp = dp8_iq2_s7(s_grid[(qs4.w >> qs_sh) & 0xffu], (a1 >> 21) & 127u, __ldg(qp + 3), dp);
-            acc[m] = fmaf(dw * dy, (float)(ls * dp), acc[m]);
+            int dp = dp8_iq2_s7(g0, a1 & 127u, __ldg(qp + 0), 0);
+            dp = dp8_iq2_s7(g1, (a1 >> 7) & 127u, __ldg(qp + 1), dp);
+            dp = dp8_iq2_s7(g2, (a1 >> 14) & 127u, __ldg(qp + 2), dp);
+            dp = dp8_iq2_s7(g3, (a1 >> 21) & 127u, __ldg(qp + 3), dp);
+            acc[m] = fmaf(dw_ls * dy, (float)dp, acc[m]);
         }
     }
 }
@@ -992,16 +983,10 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xxs_soa16_gate_up_sw
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ X_q8_1,
     uint8_t* __restrict__ mid_q8_1,
-    const uint64_t* __restrict__ iq2xxs_grid,
+    cudaTextureObject_t iq2xxs_grid_tex,
     int n_descs, int ff_exp, int K, float clamp
 ) {
-    __shared__ uint2 s_grid[256];
     __shared__ float s_gu[512];
-    {
-        const uint64_t ge = __ldg(iq2xxs_grid + threadIdx.x);
-        s_grid[threadIdx.x] = make_uint2((uint32_t)ge, (uint32_t)(ge >> 32));
-    }
-    __syncthreads();
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1031,18 +1016,19 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xxs_soa16_gate_up_sw
         float acc2[4] = {0.f, 0.f, 0.f, 0.f};
         float acc3[4] = {0.f, 0.f, 0.f, 0.f};
 
+        #pragma unroll 1
         for (int b = 0; b < nb; ++b) {
             const uint8_t* bp = w_tile + (size_t)b * 1056;
             const uint4 qs4 = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
             const uint4 a4  = __ldg(reinterpret_cast<const uint4*>(bp + 512) + lane);
             const uint2 d4  = __ldg(reinterpret_cast<const uint2*>(bp + 1024) + g);
-            const float2 dw01 = __half22float2(*reinterpret_cast<const __half2*>(&d4.x));
-            const float2 dw23 = __half22float2(*reinterpret_cast<const __half2*>(&d4.y));
             const int b_ib = b * 8 + ib;
-            iq2xxs_soa16_v2_grouped_row(0, qs4, a4.x, dw01.x, s_grid, x_base, nb32_x, b_ib, m_cnt, dp->tok_ids[0], dp->tok_ids[1], dp->tok_ids[2], dp->tok_ids[3], acc0);
-            iq2xxs_soa16_v2_grouped_row(1, qs4, a4.y, dw01.y, s_grid, x_base, nb32_x, b_ib, m_cnt, dp->tok_ids[0], dp->tok_ids[1], dp->tok_ids[2], dp->tok_ids[3], acc1);
-            iq2xxs_soa16_v2_grouped_row(2, qs4, a4.z, dw23.x, s_grid, x_base, nb32_x, b_ib, m_cnt, dp->tok_ids[0], dp->tok_ids[1], dp->tok_ids[2], dp->tok_ids[3], acc2);
-            iq2xxs_soa16_v2_grouped_row(3, qs4, a4.w, dw23.y, s_grid, x_base, nb32_x, b_ib, m_cnt, dp->tok_ids[0], dp->tok_ids[1], dp->tok_ids[2], dp->tok_ids[3], acc3);
+            const float2 dw01 = __half22float2(*reinterpret_cast<const __half2*>(&d4.x));
+            iq2xxs_soa16_v2_grouped_row(0, qs4, a4.x, dw01.x, iq2xxs_grid_tex, x_base, nb32_x, b_ib, m_cnt, dp->tok_ids[0], dp->tok_ids[1], dp->tok_ids[2], dp->tok_ids[3], acc0);
+            iq2xxs_soa16_v2_grouped_row(1, qs4, a4.y, dw01.y, iq2xxs_grid_tex, x_base, nb32_x, b_ib, m_cnt, dp->tok_ids[0], dp->tok_ids[1], dp->tok_ids[2], dp->tok_ids[3], acc1);
+            const float2 dw23 = __half22float2(*reinterpret_cast<const __half2*>(&d4.y));
+            iq2xxs_soa16_v2_grouped_row(2, qs4, a4.z, dw23.x, iq2xxs_grid_tex, x_base, nb32_x, b_ib, m_cnt, dp->tok_ids[0], dp->tok_ids[1], dp->tok_ids[2], dp->tok_ids[3], acc2);
+            iq2xxs_soa16_v2_grouped_row(3, qs4, a4.w, dw23.y, iq2xxs_grid_tex, x_base, nb32_x, b_ib, m_cnt, dp->tok_ids[0], dp->tok_ids[1], dp->tok_ids[2], dp->tok_ids[3], acc3);
         }
 
         #pragma unroll
@@ -1090,16 +1076,9 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_iq2_xxs_soa16_down_scatt
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
     float* __restrict__ dst_cur,
-    const uint64_t* __restrict__ iq2xxs_grid,
+    cudaTextureObject_t iq2xxs_grid_tex,
     int n_descs, int N, int K
 ) {
-    __shared__ uint2 s_grid[256];
-    {
-        const uint64_t ge = __ldg(iq2xxs_grid + threadIdx.x);
-        s_grid[threadIdx.x] = make_uint2((uint32_t)ge, (uint32_t)(ge >> 32));
-    }
-    __syncthreads();
-
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 3;
@@ -1137,10 +1116,10 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_iq2_xxs_soa16_down_scatt
             const float2 dw01 = __half22float2(*reinterpret_cast<const __half2*>(&d4.x));
             const float2 dw23 = __half22float2(*reinterpret_cast<const __half2*>(&d4.y));
             const int b_ib = b * 8 + ib;
-            iq2xxs_soa16_v2_grouped_row(0, qs4, a4.x, dw01.x, s_grid, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc0);
-            iq2xxs_soa16_v2_grouped_row(1, qs4, a4.y, dw01.y, s_grid, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc1);
-            iq2xxs_soa16_v2_grouped_row(2, qs4, a4.z, dw23.x, s_grid, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc2);
-            iq2xxs_soa16_v2_grouped_row(3, qs4, a4.w, dw23.y, s_grid, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc3);
+            iq2xxs_soa16_v2_grouped_row(0, qs4, a4.x, dw01.x, iq2xxs_grid_tex, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc0);
+            iq2xxs_soa16_v2_grouped_row(1, qs4, a4.y, dw01.y, iq2xxs_grid_tex, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc1);
+            iq2xxs_soa16_v2_grouped_row(2, qs4, a4.z, dw23.x, iq2xxs_grid_tex, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc2);
+            iq2xxs_soa16_v2_grouped_row(3, qs4, a4.w, dw23.y, iq2xxs_grid_tex, mid_base, nb32, b_ib, m_cnt, mb, mb+1, mb+2, mb+3, acc3);
         }
 
         const int r0 = row_base + g * 4;
@@ -1417,16 +1396,9 @@ __global__ void __launch_bounds__(256, 4) k_gemv_iq2_xxs_soa16_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
     float* __restrict__ Y,
-    const uint64_t* __restrict__ iq2xxs_grid,
+    cudaTextureObject_t iq2xxs_grid_tex,
     int M, int N, int K
 ) {
-    __shared__ uint2 s_grid[256];
-    {
-        const uint64_t ge = __ldg(iq2xxs_grid + threadIdx.x);
-        s_grid[threadIdx.x] = make_uint2((uint32_t)ge, (uint32_t)(ge >> 32));
-    }
-    __syncthreads();
-
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int tile = blockIdx.x * 8 + warp;
@@ -1454,10 +1426,10 @@ __global__ void __launch_bounds__(256, 4) k_gemv_iq2_xxs_soa16_q8_1(
             const float2 dw01 = __half22float2(*reinterpret_cast<const __half2*>(&d4.x));
             const float2 dw23 = __half22float2(*reinterpret_cast<const __half2*>(&d4.y));
             const int b_ib = b * 8 + ib;
-            iq2xxs_soa16_v2_grouped_row(0, qs4, a4.x, dw01.x, s_grid, x_base, nb32, b_ib, mc, m0, m0+1, m0+2, m0+3, acc0);
-            iq2xxs_soa16_v2_grouped_row(1, qs4, a4.y, dw01.y, s_grid, x_base, nb32, b_ib, mc, m0, m0+1, m0+2, m0+3, acc1);
-            iq2xxs_soa16_v2_grouped_row(2, qs4, a4.z, dw23.x, s_grid, x_base, nb32, b_ib, mc, m0, m0+1, m0+2, m0+3, acc2);
-            iq2xxs_soa16_v2_grouped_row(3, qs4, a4.w, dw23.y, s_grid, x_base, nb32, b_ib, mc, m0, m0+1, m0+2, m0+3, acc3);
+            iq2xxs_soa16_v2_grouped_row(0, qs4, a4.x, dw01.x, iq2xxs_grid_tex, x_base, nb32, b_ib, mc, m0, m0+1, m0+2, m0+3, acc0);
+            iq2xxs_soa16_v2_grouped_row(1, qs4, a4.y, dw01.y, iq2xxs_grid_tex, x_base, nb32, b_ib, mc, m0, m0+1, m0+2, m0+3, acc1);
+            iq2xxs_soa16_v2_grouped_row(2, qs4, a4.z, dw23.x, iq2xxs_grid_tex, x_base, nb32, b_ib, mc, m0, m0+1, m0+2, m0+3, acc2);
+            iq2xxs_soa16_v2_grouped_row(3, qs4, a4.w, dw23.y, iq2xxs_grid_tex, x_base, nb32, b_ib, mc, m0, m0+1, m0+2, m0+3, acc3);
         }
         const int r0 = row_base + g * 4;
         #pragma unroll
@@ -1624,16 +1596,9 @@ __global__ void __launch_bounds__(256, 4) k_dequant_iq1_m_soa16_f16(
 __global__ void __launch_bounds__(256, 4) k_dequant_iq2_xxs_soa16_f16(
     const uint8_t* __restrict__ W,
     __half* __restrict__ dst,
-    const uint64_t* __restrict__ iq2xxs_grid,
+    cudaTextureObject_t iq2xxs_grid_tex,
     int N, int K
 ) {
-    __shared__ uint2 s_grid[256];
-    {
-        const uint64_t ge = __ldg(iq2xxs_grid + threadIdx.x);
-        s_grid[threadIdx.x] = make_uint2((uint32_t)ge, (uint32_t)(ge >> 32));
-    }
-    __syncthreads();
-
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nb = K >> 8;
@@ -1660,10 +1625,10 @@ __global__ void __launch_bounds__(256, 4) k_dequant_iq2_xxs_soa16_f16(
         const float db = dw * (0.125f * (float)(((a1 >> 28) << 1) | 1u));
         const int qs_sh = r * 8;
         __half* out = dst + (size_t)(n0 + r) * (size_t)K + k_off;
-        store_dequant8_f16_iq2(out +  0, s_grid[(qs4.x >> qs_sh) & 0xffu], a1 & 127u,         db);
-        store_dequant8_f16_iq2(out +  8, s_grid[(qs4.y >> qs_sh) & 0xffu], (a1 >> 7) & 127u,  db);
-        store_dequant8_f16_iq2(out + 16, s_grid[(qs4.z >> qs_sh) & 0xffu], (a1 >> 14) & 127u, db);
-        store_dequant8_f16_iq2(out + 24, s_grid[(qs4.w >> qs_sh) & 0xffu], (a1 >> 21) & 127u, db);
+        store_dequant8_f16_iq2(out +  0, tex1Dfetch<uint2>(iq2xxs_grid_tex, (int)((qs4.x >> qs_sh) & 0xffu)), a1 & 127u,         db);
+        store_dequant8_f16_iq2(out +  8, tex1Dfetch<uint2>(iq2xxs_grid_tex, (int)((qs4.y >> qs_sh) & 0xffu)), (a1 >> 7) & 127u,  db);
+        store_dequant8_f16_iq2(out + 16, tex1Dfetch<uint2>(iq2xxs_grid_tex, (int)((qs4.z >> qs_sh) & 0xffu)), (a1 >> 14) & 127u, db);
+        store_dequant8_f16_iq2(out + 24, tex1Dfetch<uint2>(iq2xxs_grid_tex, (int)((qs4.w >> qs_sh) & 0xffu)), (a1 >> 21) & 127u, db);
     }
 }
 

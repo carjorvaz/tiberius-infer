@@ -5,11 +5,14 @@ use std::time::Instant;
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
-use ti_cuda::{CudaBuffer, CudaContext, CudaPinnedBuffer, CudaStream};
+use ti_cuda::{CudaBuffer, CudaContext, CudaPinnedBuffer, CudaStream, CudaVmmChunk, CudaVmmRange};
 use ti_format::gguf::GgmlType;
 use ti_sched::{DraftCandidate, SamplingParams};
 
-use crate::config::{NemoChonkConfig, NemoChonkKvQuant, NEMOCHONK_DEFAULT_L2_EPS};
+use crate::config::{
+    elastic_kv_target_chunks, NemoChonkConfig, NemoChonkKvQuant, NC_KV_VMM_INIT_TOKENS,
+    NEMOCHONK_DEFAULT_L2_EPS,
+};
 use crate::cpu_moe::{
     AsyncCpuMoeGuard, AsyncCpuMoeRunner, BatchExpertRoute, CpuMoePrecision,
 };
@@ -308,6 +311,206 @@ pub enum GpuBatchMode<'a> {
     },
 }
 
+pub enum GpuKvBuffer {
+    Eager(CudaBuffer),
+    Vmm {
+        range: CudaVmmRange,
+        row_bytes: usize,
+        max_context: usize,
+    },
+}
+
+impl GpuKvBuffer {
+    #[inline]
+    pub fn as_device_ptr(&self) -> CUdeviceptr {
+        match self {
+            Self::Eager(b) => b.as_device_ptr(),
+            Self::Vmm { range, .. } => range.as_device_ptr(),
+        }
+    }
+
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        match self {
+            Self::Eager(b) => b.bytes(),
+            Self::Vmm { range, .. } => range.mapped_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn is_vmm(&self) -> bool {
+        matches!(self, Self::Vmm { .. })
+    }
+
+    #[inline]
+    pub fn granularity(&self) -> usize {
+        match self {
+            Self::Eager(_) => 0,
+            Self::Vmm { range, .. } => range.granularity(),
+        }
+    }
+
+    pub fn needed_vmm_chunks(&self, needed_tokens: usize) -> usize {
+        let Self::Vmm {
+            range,
+            row_bytes,
+            max_context,
+        } = self
+        else {
+            return 0;
+        };
+        let want = elastic_kv_target_chunks(
+            needed_tokens,
+            *max_context,
+            *row_bytes,
+            range.granularity(),
+            range.capacity_chunks(),
+        );
+        want.saturating_sub(range.mapped_chunks())
+    }
+
+    pub fn grow_vmm_to(
+        &mut self,
+        ctx: &CudaContext,
+        needed_tokens: usize,
+        donors: &mut Vec<CudaVmmChunk>,
+    ) -> Result<usize, String> {
+        let Self::Vmm {
+            range,
+            row_bytes,
+            max_context,
+        } = self
+        else {
+            return Ok(0);
+        };
+        let gran = range.granularity();
+        let want = elastic_kv_target_chunks(
+            needed_tokens,
+            *max_context,
+            *row_bytes,
+            gran,
+            range.capacity_chunks(),
+        );
+        let mut added = 0usize;
+        while range.mapped_chunks() < want {
+            let ch = match donors.pop() {
+                Some(c) => c,
+                None => ctx.create_vmm_chunk(gran)?,
+            };
+            if let Err((_c, e)) = range.map_chunk(ch) {
+                return Err(e);
+            }
+            added += 1;
+        }
+        Ok(added)
+    }
+
+    pub fn shrink_vmm_to(&mut self, keep_tokens: usize) -> Result<Vec<CudaVmmChunk>, String> {
+        let Self::Vmm {
+            range,
+            row_bytes,
+            max_context,
+        } = self
+        else {
+            return Ok(Vec::new());
+        };
+        let want = elastic_kv_target_chunks(
+            keep_tokens,
+            *max_context,
+            *row_bytes,
+            range.granularity(),
+            range.capacity_chunks(),
+        );
+        let mut freed = Vec::new();
+        while range.mapped_chunks() > want {
+            if let Some(ch) = range.unmap_pop()? {
+                freed.push(ch);
+            } else {
+                break;
+            }
+        }
+        Ok(freed)
+    }
+
+    pub fn upload_at_async<T>(
+        &self,
+        byte_offset: usize,
+        src: &[T],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match self {
+            Self::Eager(b) => b.upload_at_async(byte_offset, src, stream),
+            Self::Vmm { range, .. } => range.upload_at_async(byte_offset, src, stream),
+        }
+    }
+
+    pub fn download_at_async<T>(
+        &self,
+        byte_offset: usize,
+        dst: &mut [T],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match self {
+            Self::Eager(b) => b.download_at_async(byte_offset, dst, stream),
+            Self::Vmm { range, .. } => range.download_at_async(byte_offset, dst, stream),
+        }
+    }
+}
+
+fn alloc_kv_buffer(
+    ctx: &CudaContext,
+    max_context: usize,
+    row_bytes: usize,
+    vmm_gran: Option<usize>,
+    init_tokens: usize,
+    vram_used: &mut usize,
+    vram_cap: usize,
+) -> Result<GpuKvBuffer, String> {
+    let total_bytes = max_context.saturating_mul(row_bytes);
+    if let Some(gran) = vmm_gran.filter(|&g| g > 0 && total_bytes > 0) {
+        let mut range = ctx.reserve_vmm_range(total_bytes)?;
+        let want_chunks = elastic_kv_target_chunks(
+            init_tokens,
+            max_context,
+            row_bytes,
+            gran,
+            range.capacity_chunks(),
+        );
+        let add_bytes = want_chunks
+            .checked_mul(gran)
+            .ok_or_else(|| "VMM KV init bytes overflow".to_string())?;
+        let next = vram_used
+            .checked_add(add_bytes)
+            .ok_or_else(|| "VRAM usage counter overflow".to_string())?;
+        if next > vram_cap {
+            return Err(format!(
+                "NemoChonk VRAM budget exceeded: need {} MiB > cap {} MiB (VMM KV init)",
+                next >> 20,
+                vram_cap >> 20
+            ));
+        }
+        for _ in 0..want_chunks {
+            let ch = ctx.create_vmm_chunk(gran)?;
+            if let Err((_c, e)) = range.map_chunk(ch) {
+                return Err(e);
+            }
+        }
+        *vram_used = next;
+        Ok(GpuKvBuffer::Vmm {
+            range,
+            row_bytes,
+            max_context,
+        })
+    } else {
+        Ok(GpuKvBuffer::Eager(alloc_tracked(
+            ctx,
+            total_bytes,
+            vram_used,
+            vram_cap,
+        )?))
+    }
+}
+
 pub struct GpuSlotPool {
     pub gdp_conv_pools: Vec<CudaBuffer>,
     pub gdp_s_pools: Vec<CudaBuffer>,
@@ -316,16 +519,18 @@ pub struct GpuSlotPool {
     pub gdp_s_slot_bytes: usize,
     pub d_slot_conv_ptrs: Vec<CudaBuffer>,
     pub d_slot_s_ptrs: Vec<CudaBuffer>,
-    pub mqa_k_caches: Vec<Vec<CudaBuffer>>,
-    pub mqa_v_caches: Vec<Vec<CudaBuffer>>,
-    pub mqa_idx_k_caches: Vec<Vec<CudaBuffer>>,
+    pub mqa_k_caches: Vec<Vec<GpuKvBuffer>>,
+    pub mqa_v_caches: Vec<Vec<GpuKvBuffer>>,
+    pub mqa_idx_k_caches: Vec<Vec<GpuKvBuffer>>,
     pub mqa_layer_slot: Vec<Option<usize>>,
-    pub mtp_k_caches: Vec<Option<CudaBuffer>>,
-    pub mtp_v_caches: Vec<Option<CudaBuffer>>,
-    pub mtp_idx_k_caches: Vec<Option<CudaBuffer>>,
+    pub mtp_k_caches: Vec<Option<GpuKvBuffer>>,
+    pub mtp_v_caches: Vec<Option<GpuKvBuffer>>,
+    pub mtp_idx_k_caches: Vec<Option<GpuKvBuffer>>,
     pub max_slots: usize,
     pub max_context: usize,
     pub kv_quant: NemoChonkKvQuant,
+    pub vmm_kv_enabled: bool,
+    pub vmm_granularity: usize,
     pub seq_len: Vec<usize>,
     pub mtp_seq_len: Vec<usize>,
     pub last_h_final: Vec<Vec<f32>>,
@@ -353,10 +558,16 @@ impl GpuSlotPool {
         max_slots: usize,
         max_context: usize,
         kv_quant: NemoChonkKvQuant,
+        use_vmm_kv: bool,
         vram_used: &mut usize,
         vram_cap: usize,
     ) -> Result<Self, String> {
         let slots = max_slots.max(1);
+        let vmm_gran = if use_vmm_kv {
+            ctx.vmm_granularity()?
+        } else {
+            None
+        };
         let block_count = cfg.block_count();
         let conv_ch = cfg.gdp_conv_channels();
         let conv_slot_bytes = (cfg.ssm_conv_kernel.saturating_sub(1))
@@ -371,9 +582,6 @@ impl GpuSlotPool {
         let kv_row_b = kv_row_bytes(cfg.head_dim, kv_quant)?;
         let v_row_b = kv_row_bytes(cfg.value_head_dim, kv_quant)?;
         let idx_row_b = kv_row_bytes(cfg.indexer_head_dim, kv_quant)?;
-        let k_cache_b = max_context.saturating_mul(kv_row_b);
-        let v_cache_b = max_context.saturating_mul(v_row_b);
-        let idx_cache_b = max_context.saturating_mul(idx_row_b);
 
         let mut gdp_conv_pools = Vec::new();
         let mut gdp_s_pools = Vec::new();
@@ -438,22 +646,75 @@ impl GpuSlotPool {
             d_slot_conv_ptrs.push(d_cp);
             d_slot_s_ptrs.push(d_sp);
 
+            let init_toks = if slot == 0 {
+                max_context.min(NC_KV_VMM_INIT_TOKENS)
+            } else {
+                0
+            };
             let mut mk = Vec::with_capacity(n_mqa_trunk);
             let mut mv = Vec::with_capacity(n_mqa_trunk);
             let mut mi = Vec::with_capacity(n_mqa_trunk);
             for _ in 0..n_mqa_trunk {
-                mk.push(alloc_tracked(ctx, k_cache_b, vram_used, vram_cap)?);
-                mv.push(alloc_tracked(ctx, v_cache_b, vram_used, vram_cap)?);
-                mi.push(alloc_tracked(ctx, idx_cache_b, vram_used, vram_cap)?);
+                mk.push(alloc_kv_buffer(
+                    ctx,
+                    max_context,
+                    kv_row_b,
+                    vmm_gran,
+                    init_toks,
+                    vram_used,
+                    vram_cap,
+                )?);
+                mv.push(alloc_kv_buffer(
+                    ctx,
+                    max_context,
+                    v_row_b,
+                    vmm_gran,
+                    init_toks,
+                    vram_used,
+                    vram_cap,
+                )?);
+                mi.push(alloc_kv_buffer(
+                    ctx,
+                    max_context,
+                    idx_row_b,
+                    vmm_gran,
+                    init_toks,
+                    vram_used,
+                    vram_cap,
+                )?);
             }
             mqa_k_caches.push(mk);
             mqa_v_caches.push(mv);
             mqa_idx_k_caches.push(mi);
 
             if cfg.has_mtp() {
-                mtp_k_caches.push(Some(alloc_tracked(ctx, k_cache_b, vram_used, vram_cap)?));
-                mtp_v_caches.push(Some(alloc_tracked(ctx, v_cache_b, vram_used, vram_cap)?));
-                mtp_idx_k_caches.push(Some(alloc_tracked(ctx, idx_cache_b, vram_used, vram_cap)?));
+                mtp_k_caches.push(Some(alloc_kv_buffer(
+                    ctx,
+                    max_context,
+                    kv_row_b,
+                    vmm_gran,
+                    init_toks,
+                    vram_used,
+                    vram_cap,
+                )?));
+                mtp_v_caches.push(Some(alloc_kv_buffer(
+                    ctx,
+                    max_context,
+                    v_row_b,
+                    vmm_gran,
+                    init_toks,
+                    vram_used,
+                    vram_cap,
+                )?));
+                mtp_idx_k_caches.push(Some(alloc_kv_buffer(
+                    ctx,
+                    max_context,
+                    idx_row_b,
+                    vmm_gran,
+                    init_toks,
+                    vram_used,
+                    vram_cap,
+                )?));
             } else {
                 mtp_k_caches.push(None);
                 mtp_v_caches.push(None);
@@ -479,11 +740,126 @@ impl GpuSlotPool {
             max_slots: slots,
             max_context,
             kv_quant,
+            vmm_kv_enabled: vmm_gran.is_some(),
+            vmm_granularity: vmm_gran.unwrap_or(0),
             seq_len: vec![0; slots],
             mtp_seq_len: vec![0; slots],
             last_h_final: vec![vec![0.0f32; cfg.n_embd]; slots],
             in_use: vec![false; slots],
         })
+    }
+
+    pub fn mapped_kv_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for s in 0..self.max_slots {
+            for b in &self.mqa_k_caches[s] {
+                total = total.saturating_add(b.mapped_bytes());
+            }
+            for b in &self.mqa_v_caches[s] {
+                total = total.saturating_add(b.mapped_bytes());
+            }
+            for b in &self.mqa_idx_k_caches[s] {
+                total = total.saturating_add(b.mapped_bytes());
+            }
+            if let Some(b) = &self.mtp_k_caches[s] {
+                total = total.saturating_add(b.mapped_bytes());
+            }
+            if let Some(b) = &self.mtp_v_caches[s] {
+                total = total.saturating_add(b.mapped_bytes());
+            }
+            if let Some(b) = &self.mtp_idx_k_caches[s] {
+                total = total.saturating_add(b.mapped_bytes());
+            }
+        }
+        total
+    }
+
+    pub fn slot_needed_vmm_chunks(&self, slot: usize, needed_tokens: usize) -> usize {
+        if !self.vmm_kv_enabled || slot >= self.max_slots || needed_tokens == 0 {
+            return 0;
+        }
+        let mut need = 0usize;
+        for b in &self.mqa_k_caches[slot] {
+            need = need.saturating_add(b.needed_vmm_chunks(needed_tokens));
+        }
+        for b in &self.mqa_v_caches[slot] {
+            need = need.saturating_add(b.needed_vmm_chunks(needed_tokens));
+        }
+        for b in &self.mqa_idx_k_caches[slot] {
+            need = need.saturating_add(b.needed_vmm_chunks(needed_tokens));
+        }
+        if let Some(b) = &self.mtp_k_caches[slot] {
+            need = need.saturating_add(b.needed_vmm_chunks(needed_tokens));
+        }
+        if let Some(b) = &self.mtp_v_caches[slot] {
+            need = need.saturating_add(b.needed_vmm_chunks(needed_tokens));
+        }
+        if let Some(b) = &self.mtp_idx_k_caches[slot] {
+            need = need.saturating_add(b.needed_vmm_chunks(needed_tokens));
+        }
+        need
+    }
+
+    pub fn grow_slot_vmm_to(
+        &mut self,
+        ctx: &CudaContext,
+        slot: usize,
+        needed_tokens: usize,
+        donors: &mut Vec<CudaVmmChunk>,
+    ) -> Result<usize, String> {
+        if !self.vmm_kv_enabled || slot >= self.max_slots || needed_tokens == 0 {
+            return Ok(0);
+        }
+        let mut added = 0usize;
+        for b in &mut self.mqa_k_caches[slot] {
+            added += b.grow_vmm_to(ctx, needed_tokens, donors)?;
+        }
+        for b in &mut self.mqa_v_caches[slot] {
+            added += b.grow_vmm_to(ctx, needed_tokens, donors)?;
+        }
+        for b in &mut self.mqa_idx_k_caches[slot] {
+            added += b.grow_vmm_to(ctx, needed_tokens, donors)?;
+        }
+        if let Some(b) = &mut self.mtp_k_caches[slot] {
+            added += b.grow_vmm_to(ctx, needed_tokens, donors)?;
+        }
+        if let Some(b) = &mut self.mtp_v_caches[slot] {
+            added += b.grow_vmm_to(ctx, needed_tokens, donors)?;
+        }
+        if let Some(b) = &mut self.mtp_idx_k_caches[slot] {
+            added += b.grow_vmm_to(ctx, needed_tokens, donors)?;
+        }
+        Ok(added)
+    }
+
+    pub fn shrink_slot_vmm_to(
+        &mut self,
+        slot: usize,
+        keep_tokens: usize,
+    ) -> Result<Vec<CudaVmmChunk>, String> {
+        if !self.vmm_kv_enabled || slot >= self.max_slots {
+            return Ok(Vec::new());
+        }
+        let mut freed = Vec::new();
+        for b in &mut self.mqa_k_caches[slot] {
+            freed.extend(b.shrink_vmm_to(keep_tokens)?);
+        }
+        for b in &mut self.mqa_v_caches[slot] {
+            freed.extend(b.shrink_vmm_to(keep_tokens)?);
+        }
+        for b in &mut self.mqa_idx_k_caches[slot] {
+            freed.extend(b.shrink_vmm_to(keep_tokens)?);
+        }
+        if let Some(b) = &mut self.mtp_k_caches[slot] {
+            freed.extend(b.shrink_vmm_to(keep_tokens)?);
+        }
+        if let Some(b) = &mut self.mtp_v_caches[slot] {
+            freed.extend(b.shrink_vmm_to(keep_tokens)?);
+        }
+        if let Some(b) = &mut self.mtp_idx_k_caches[slot] {
+            freed.extend(b.shrink_vmm_to(keep_tokens)?);
+        }
+        Ok(freed)
     }
 
     #[inline]

@@ -108,6 +108,7 @@ struct CliArgs {
     router_steer: Option<String>,
     router_steer_strength: Option<f32>,
     hugetlb_1g: bool,
+    kv_grow: Option<bool>,
 }
 
 fn print_usage() {
@@ -174,6 +175,7 @@ fn print_usage() {
     println!("  --router-steer <path>         Optional SteerMoE GGUF v3 router bias path");
     println!("  --router-steer-strength <f32> SteerMoE strength in 0.0..=10.0 (default: 1.0 when set)");
     println!("  --hugetlb-1g                  Prefer 1 GiB HugeTLB pages for Zone-A arena");
+    println!("  --kv-grow / --no-kv-grow      Enable/disable elastic CUDA VMM KV growth (default: on)");
     println!("  --max-tokens <n>              Override max generated tokens for --check-determinism/--bench");
     println!("  --device <id>                 CUDA device ordinal (default: 0)");
     println!("  -h, --help                    Show this help");
@@ -245,6 +247,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         router_steer: None,
         router_steer_strength: None,
         hugetlb_1g: false,
+        kv_grow: None,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -442,6 +445,14 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "--no-cuda-graphs" => {
                 out.use_cuda_graphs = Some(false);
+                i += 1;
+            }
+            "--kv-grow" => {
+                out.kv_grow = Some(true);
+                i += 1;
+            }
+            "--no-kv-grow" => {
+                out.kv_grow = Some(false);
                 i += 1;
             }
             "--max-tokens" => {
@@ -959,6 +970,7 @@ struct WaveA9CliOpts<'a> {
     router_steer: Option<&'a str>,
     router_steer_strength: Option<f32>,
     hugetlb_1g: bool,
+    kv_grow: Option<bool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1061,6 +1073,9 @@ fn open_runtime(
     }
     if a9.hugetlb_1g {
         rt_cfg.hugetlb_1g = true;
+    }
+    if let Some(kg) = a9.kv_grow {
+        rt_cfg.kv_grow = kg;
     }
     let eff_steer_strength = a9.router_steer_strength.unwrap_or(rt_cfg.router_steer_strength);
     let mut rt = if cpu_fallback {
@@ -2198,6 +2213,7 @@ fn main() -> ExitCode {
                 router_steer: args.router_steer.as_deref(),
                 router_steer_strength: args.router_steer_strength,
                 hugetlb_1g: args.hugetlb_1g,
+                kv_grow: args.kv_grow,
             },
         ) {
             eprintln!("error: {e}");

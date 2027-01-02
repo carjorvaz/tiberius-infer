@@ -13,6 +13,7 @@ pub type CUgraph = *mut c_void;
 pub type CUgraphExec = *mut c_void;
 pub type CUgraphNode = *mut c_void;
 pub type CUmemGenericAllocationHandle = u64;
+pub type CUtexObject = u64;
 
 pub const CUDA_SUCCESS: CUresult = 0;
 pub const CUDA_ERROR_NOT_READY: CUresult = 600;
@@ -46,6 +47,76 @@ pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
 pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
 pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
 pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
+pub const CU_RESOURCE_TYPE_LINEAR: u32 = 2;
+pub const CU_AD_FORMAT_UNSIGNED_INT32: u32 = 3;
+pub const CU_TR_ADDRESS_MODE_CLAMP: u32 = 1;
+pub const CU_TR_FILTER_MODE_POINT: u32 = 0;
+pub const CU_TRSF_READ_AS_INTEGER: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CudaResourceDescLinear {
+    pub res_type: u32,
+    pub pad0: u32,
+    pub dev_ptr: CUdeviceptr,
+    pub format: u32,
+    pub num_channels: u32,
+    pub size_in_bytes: u64,
+    pub res_reserved: [u64; 13],
+    pub flags: u32,
+    pub pad1: u32,
+}
+
+impl CudaResourceDescLinear {
+    pub fn linear_u32(dev_ptr: CUdeviceptr, num_channels: u32, size_in_bytes: u64) -> Self {
+        Self {
+            res_type: CU_RESOURCE_TYPE_LINEAR,
+            pad0: 0,
+            dev_ptr,
+            format: CU_AD_FORMAT_UNSIGNED_INT32,
+            num_channels,
+            size_in_bytes,
+            res_reserved: [0u64; 13],
+            flags: 0,
+            pad1: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CudaTextureDesc {
+    pub address_mode: [u32; 3],
+    pub filter_mode: u32,
+    pub flags: u32,
+    pub max_anisotropy: u32,
+    pub mipmap_filter_mode: u32,
+    pub mipmap_level_bias: f32,
+    pub min_mipmap_level_clamp: f32,
+    pub max_mipmap_level_clamp: f32,
+    pub border_color: [f32; 4],
+    pub reserved: [i32; 12],
+}
+
+impl CudaTextureDesc {
+    pub fn point_read_as_integer() -> Self {
+        Self {
+            address_mode: [CU_TR_ADDRESS_MODE_CLAMP; 3],
+            filter_mode: CU_TR_FILTER_MODE_POINT,
+            flags: CU_TRSF_READ_AS_INTEGER,
+            max_anisotropy: 0,
+            mipmap_filter_mode: CU_TR_FILTER_MODE_POINT,
+            mipmap_level_bias: 0.0,
+            min_mipmap_level_clamp: 0.0,
+            max_mipmap_level_clamp: 0.0,
+            border_color: [0.0; 4],
+            reserved: [0; 12],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<CudaResourceDescLinear>() == 144);
+const _: () = assert!(core::mem::size_of::<CudaTextureDesc>() == 104);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -311,6 +382,15 @@ pub struct LibCuda {
     pub cu_mem_unmap: Option<unsafe extern "C" fn(CUdeviceptr, usize) -> CUresult>,
     pub cu_mem_set_access:
         Option<unsafe extern "C" fn(CUdeviceptr, usize, *const CUmemAccessDesc, usize) -> CUresult>,
+    pub cu_tex_object_create: Option<
+        unsafe extern "C" fn(
+            *mut CUtexObject,
+            *const CudaResourceDescLinear,
+            *const CudaTextureDesc,
+            *const c_void,
+        ) -> CUresult,
+    >,
+    pub cu_tex_object_destroy: Option<unsafe extern "C" fn(CUtexObject) -> CUresult>,
     pub cu_get_error_string: Option<unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult>,
 }
 
@@ -448,6 +528,8 @@ impl LibCuda {
                 let cu_mem_map = opt_sym!(c"cuMemMap");
                 let cu_mem_unmap = opt_sym!(c"cuMemUnmap");
                 let cu_mem_set_access = opt_sym!(c"cuMemSetAccess");
+                let cu_tex_object_create = opt_sym!(c"cuTexObjectCreate");
+                let cu_tex_object_destroy = opt_sym!(c"cuTexObjectDestroy");
                 let cu_stream_wait_value64 = opt_sym!(c"cuStreamWaitValue64_v2")
                     .or_else(|| opt_sym!(c"cuStreamWaitValue64"));
                 let cu_stream_write_value64 = opt_sym!(c"cuStreamWriteValue64_v2")
@@ -509,6 +591,8 @@ impl LibCuda {
                     cu_mem_map,
                     cu_mem_unmap,
                     cu_mem_set_access,
+                    cu_tex_object_create,
+                    cu_tex_object_destroy,
                     cu_get_error_string,
                 })
             })();

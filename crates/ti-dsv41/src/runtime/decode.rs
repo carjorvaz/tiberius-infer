@@ -851,7 +851,7 @@ impl Dsv41Runtime {
                     };
                 }
                 let (func, mut gr) = match ty {
-                    GgmlType::IQ2_XXS => (&self.kernels.gemv_iq2_xxs_soa16_q8_1, self.d_iq2xxs_grid.as_device_ptr()),
+                    GgmlType::IQ2_XXS => (&self.kernels.gemv_iq2_xxs_soa16_q8_1, self.tex_iq2xxs_grid.as_raw()),
                     GgmlType::IQ2_XS => (&self.kernels.gemv_iq2_xs_soa16_q8_1, self.d_iq2xs_grid.as_device_ptr()),
                     GgmlType::IQ2_S => (&self.kernels.gemv_iq2_s_soa16_q8_1, self.d_iq2s_grid.as_device_ptr()),
                     GgmlType::IQ3_XXS => (&self.kernels.gemv_iq3_xxs_soa16_q8_1, self.d_iq3xxs_grid.as_device_ptr()),
@@ -1064,7 +1064,7 @@ impl Dsv41Runtime {
                     }
                 } else {
                     let (func, mut gr) = match ty {
-                        GgmlType::IQ2_XXS => (&self.kernels.dequant_iq2_xxs_soa16_f16, self.d_iq2xxs_grid.as_device_ptr()),
+                        GgmlType::IQ2_XXS => (&self.kernels.dequant_iq2_xxs_soa16_f16, self.tex_iq2xxs_grid.as_raw()),
                         GgmlType::IQ2_XS => (&self.kernels.dequant_iq2_xs_soa16_f16, self.d_iq2xs_grid.as_device_ptr()),
                         GgmlType::IQ2_S => (&self.kernels.dequant_iq2_s_soa16_f16, self.d_iq2s_grid.as_device_ptr()),
                         GgmlType::IQ3_XXS => (&self.kernels.dequant_iq3_xxs_soa16_f16, self.d_iq3xxs_grid.as_device_ptr()),
@@ -1489,7 +1489,7 @@ impl Dsv41Runtime {
             }
             let (func, mut gr) = match ty {
                 GgmlType::IQ1_M => (&self.kernels.moe6_iq1_m_soa16_gate_up_swiglu_q8, self.d_iq1s_grid.as_device_ptr()),
-                GgmlType::IQ2_XXS => (&self.kernels.moe6_iq2_xxs_soa16_gate_up_swiglu_q8, self.d_iq2xxs_grid.as_device_ptr()),
+                GgmlType::IQ2_XXS => (&self.kernels.moe6_iq2_xxs_soa16_gate_up_swiglu_q8, self.tex_iq2xxs_grid.as_raw()),
                 GgmlType::IQ2_XS => (&self.kernels.moe6_iq2_xs_soa16_gate_up_swiglu_q8, self.d_iq2xs_grid.as_device_ptr()),
                 GgmlType::IQ2_S => (&self.kernels.moe6_iq2_s_soa16_gate_up_swiglu_q8, self.d_iq2s_grid.as_device_ptr()),
                 GgmlType::IQ3_XXS => (&self.kernels.moe6_iq3_xxs_soa16_gate_up_swiglu_q8, self.d_iq3xxs_grid.as_device_ptr()),
@@ -1621,7 +1621,7 @@ impl Dsv41Runtime {
         {
             let (func, mut gr) = match ty {
                 GgmlType::IQ1_M => (&self.kernels.moe6_iq1_m_soa16_down_p4, self.d_iq1s_grid.as_device_ptr()),
-                GgmlType::IQ2_XXS => (&self.kernels.moe6_iq2_xxs_soa16_down_p4, self.d_iq2xxs_grid.as_device_ptr()),
+                GgmlType::IQ2_XXS => (&self.kernels.moe6_iq2_xxs_soa16_down_p4, self.tex_iq2xxs_grid.as_raw()),
                 GgmlType::IQ2_XS => (&self.kernels.moe6_iq2_xs_soa16_down_p4, self.d_iq2xs_grid.as_device_ptr()),
                 GgmlType::IQ2_S => (&self.kernels.moe6_iq2_s_soa16_down_p4, self.d_iq2s_grid.as_device_ptr()),
                 GgmlType::IQ3_XXS => (&self.kernels.moe6_iq3_xxs_soa16_down_p4, self.d_iq3xxs_grid.as_device_ptr()),
@@ -1842,7 +1842,7 @@ impl Dsv41Runtime {
             let (gu_fn, mut gu_gr, gu_grid, gu_blk) = if is_soa {
                 let (f, g) = match gate_ty {
                     GgmlType::IQ1_M => (&self.kernels.moe_grouped_iq1_m_soa16_gate_up_swiglu_q8, self.d_iq1s_grid.as_device_ptr()),
-                    GgmlType::IQ2_XXS => (&self.kernels.moe_grouped_iq2_xxs_soa16_gate_up_swiglu_q8, self.d_iq2xxs_grid.as_device_ptr()),
+                    GgmlType::IQ2_XXS => (&self.kernels.moe_grouped_iq2_xxs_soa16_gate_up_swiglu_q8, self.tex_iq2xxs_grid.as_raw()),
                     GgmlType::IQ2_XS => (&self.kernels.moe_grouped_iq2_xs_soa16_gate_up_swiglu_q8, self.d_iq2xs_grid.as_device_ptr()),
                     GgmlType::IQ2_S => (&self.kernels.moe_grouped_iq2_s_soa16_gate_up_swiglu_q8, self.d_iq2s_grid.as_device_ptr()),
                     GgmlType::IQ3_XXS => (&self.kernels.moe_grouped_iq3_xxs_soa16_gate_up_swiglu_q8, self.d_iq3xxs_grid.as_device_ptr()),
@@ -1921,7 +1921,7 @@ impl Dsv41Runtime {
         let (dn_fn, mut dn_gr, dn_grid, dn_blk) = if is_soa {
             let (f, g) = match down_ty {
                 GgmlType::IQ1_M => (&self.kernels.moe_grouped_iq1_m_soa16_down_scatter_add, self.d_iq1s_grid.as_device_ptr()),
-                GgmlType::IQ2_XXS => (&self.kernels.moe_grouped_iq2_xxs_soa16_down_scatter_add, self.d_iq2xxs_grid.as_device_ptr()),
+                GgmlType::IQ2_XXS => (&self.kernels.moe_grouped_iq2_xxs_soa16_down_scatter_add, self.tex_iq2xxs_grid.as_raw()),
                 GgmlType::IQ2_XS => (&self.kernels.moe_grouped_iq2_xs_soa16_down_scatter_add, self.d_iq2xs_grid.as_device_ptr()),
                 GgmlType::IQ2_S => (&self.kernels.moe_grouped_iq2_s_soa16_down_scatter_add, self.d_iq2s_grid.as_device_ptr()),
                 GgmlType::IQ3_XXS => (&self.kernels.moe_grouped_iq3_xxs_soa16_down_scatter_add, self.d_iq3xxs_grid.as_device_ptr()),

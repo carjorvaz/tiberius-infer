@@ -293,6 +293,8 @@ impl Default for VcachePolicyConfig {
     }
 }
 
+pub const FREE_SLOT_OWNER: (u16, u16) = (u16::MAX, u16::MAX);
+
 #[derive(Clone, Debug)]
 pub struct PoolPolicyState {
     pub slot_stride: usize,
@@ -611,6 +613,68 @@ impl VcachePolicy {
         self.newly_resident.drain_all()
     }
 
+    pub fn shrink_pool_tail(
+        &mut self,
+        pidx: usize,
+        new_n_slots: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        if !self.enabled || pidx >= self.pools.len() {
+            return Ok(Vec::new());
+        }
+        let old_n_slots = self.pools[pidx].n_slots;
+        if new_n_slots >= old_n_slots {
+            return Ok(Vec::new());
+        }
+        for s in new_n_slots..old_n_slots {
+            if self.pools[pidx].promoting_slot[s] {
+                return Err(format!(
+                    "VcachePolicy::shrink_pool_tail pool {pidx} slot {s} is actively promoting"
+                ));
+            }
+        }
+        let mut evicted = Vec::with_capacity(old_n_slots - new_n_slots);
+        for s in new_n_slots..old_n_slots {
+            let owner = self.pools[pidx].slot_owner[s];
+            if owner == FREE_SLOT_OWNER {
+                continue;
+            }
+            let oil = owner.0 as usize;
+            let oeid = owner.1 as usize;
+            if oil < self.layers.len() && oeid < self.n_expert {
+                let lm = &mut self.layers[oil];
+                if lm.exp_to_slot[oeid] == s as i32 {
+                    lm.exp_to_slot[oeid] = -1;
+                    lm.resident_count = lm.resident_count.saturating_sub(1);
+                    if lm.min_slots > lm.resident_count {
+                        lm.min_slots = lm.resident_count;
+                    }
+                    self.resident_experts = self.resident_experts.saturating_sub(1);
+                    self.newly_resident.remove(oil, oeid);
+                    evicted.push((oil, oeid));
+                }
+            }
+        }
+        self.pools[pidx].slot_owner.truncate(new_n_slots);
+        self.pools[pidx].promoting_slot.truncate(new_n_slots);
+        self.pools[pidx].n_slots = new_n_slots;
+        Ok(evicted)
+    }
+
+    pub fn grow_pool_tail(&mut self, pidx: usize, new_n_slots: usize) -> usize {
+        if !self.enabled || pidx >= self.pools.len() {
+            return 0;
+        }
+        let old_n_slots = self.pools[pidx].n_slots;
+        if new_n_slots <= old_n_slots {
+            return 0;
+        }
+        let added = new_n_slots - old_n_slots;
+        self.pools[pidx].slot_owner.resize(new_n_slots, FREE_SLOT_OWNER);
+        self.pools[pidx].promoting_slot.resize(new_n_slots, false);
+        self.pools[pidx].n_slots = new_n_slots;
+        added
+    }
+
     pub fn complete_promotion(&mut self, cmd: PromoteCmd) {
         if !self.enabled || cmd.pool_idx >= self.pools.len() || cmd.new_il >= self.layers.len() {
             return;
@@ -760,11 +824,16 @@ impl VcachePolicy {
         let mut planned = Vec::with_capacity(max_sw);
 
         for &(miss_e, miss_score) in &misses[..max_sw] {
+            let mut free_slot: Option<usize> = None;
             let mut best_victim: Option<(usize, usize, usize, f32, u64)> = None;
             let pool_ref = &self.pools[pidx];
             for (s, &(owner_il_u16, owner_e_u16)) in pool_ref.slot_owner.iter().enumerate() {
                 if pool_ref.promoting_slot[s] {
                     continue;
+                }
+                if (owner_il_u16, owner_e_u16) == FREE_SLOT_OWNER {
+                    free_slot = Some(s);
+                    break;
                 }
                 let v_il = owner_il_u16 as usize;
                 let v_e = owner_e_u16 as usize;
@@ -801,6 +870,23 @@ impl VcachePolicy {
                 if is_colder {
                     best_victim = Some((s, v_il, v_e, sc, lt));
                 }
+            }
+
+            if let Some(s) = free_slot {
+                self.layers[il].resident_count += 1;
+                self.resident_experts += 1;
+                self.pools[pidx].promoting_slot[s] = true;
+                self.layers[il].promoting_exp[miss_e] = true;
+                self.swaps += 1;
+                planned.push(PromoteCmd {
+                    pool_idx: pidx,
+                    slot: s,
+                    new_il: il,
+                    new_eid: miss_e,
+                    victim_il: usize::MAX,
+                    victim_eid: usize::MAX,
+                });
+                continue;
             }
 
             let Some((min_slot, victim_il, old_e, min_score, _)) = best_victim else {
@@ -855,6 +941,7 @@ impl VcachePolicy {
 
         let n_layers = self.layers.len();
         let mut total_pool_slots = 0usize;
+        let mut total_free_slots = 0usize;
         let mut pool_prom_counts = vec![0usize; self.pools.len()];
 
         for (pidx, pool) in self.pools.iter().enumerate() {
@@ -875,6 +962,10 @@ impl VcachePolicy {
                     continue;
                 }
                 let (oil, oeid) = pool.slot_owner[s];
+                if (oil, oeid) == FREE_SLOT_OWNER {
+                    total_free_slots += 1;
+                    continue;
+                }
                 let il = oil as usize;
                 let eid = oeid as usize;
                 if il >= n_layers || eid >= self.n_expert {
@@ -972,9 +1063,11 @@ impl VcachePolicy {
             layer_prom_by_pool[lm.pool_idx] += prom_here;
         }
 
-        if total_pool_slots != self.resident_experts || total_layer_res != self.resident_experts {
+        if total_pool_slots != self.resident_experts + total_free_slots
+            || total_layer_res != self.resident_experts
+        {
             return Err(format!(
-                "slot conservation violated: pools={total_pool_slots} layers={total_layer_res} total={}",
+                "slot conservation violated: pools={total_pool_slots} free={total_free_slots} layers={total_layer_res} total={}",
                 self.resident_experts
             ));
         }

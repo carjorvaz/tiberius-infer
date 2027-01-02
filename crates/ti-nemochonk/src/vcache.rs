@@ -317,6 +317,29 @@ impl NemoChonkVcache {
     }
 
     #[inline]
+    pub fn can_evict_vram_without_copy(&self) -> bool {
+        self.zone_a_inclusive || self.allow_optane_dax
+    }
+
+    pub fn shrink_pool_tail(
+        &mut self,
+        pidx: usize,
+        new_n_slots: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        if !self.can_evict_vram_without_copy() {
+            return Err(
+                "NemoChonkVcache::shrink_pool_tail requires CPU/Optane backing for all experts"
+                    .to_string(),
+            );
+        }
+        self.policy.shrink_pool_tail(pidx, new_n_slots)
+    }
+
+    pub fn grow_pool_tail(&mut self, pidx: usize, new_n_slots: usize) -> usize {
+        self.policy.grow_pool_tail(pidx, new_n_slots)
+    }
+
+    #[inline]
     pub fn is_profile_prewarmed(&self) -> bool {
         self.profile_prewarmed
     }

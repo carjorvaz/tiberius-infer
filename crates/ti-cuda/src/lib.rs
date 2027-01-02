@@ -25,7 +25,7 @@ pub use cublaslt::{
     CublasLtMatmulHeuristicResult, LibCublasLt, CUBLASLT_MAX_ALIGNMENT_BYTES,
     DEFAULT_CUBLASLT_CACHE_CAPACITY,
 };
-pub use ffi::{CU_CTX_SCHED_AUTO, CU_CTX_SCHED_SPIN};
+pub use ffi::{CUtexObject, CU_CTX_SCHED_AUTO, CU_CTX_SCHED_SPIN};
 pub use graph_cache::{LruCacheCore, LruGraphCache, DEFAULT_GRAPH_CACHE_CAPACITY};
 pub use ortho_proj_ptx::{
     DeviceOrthoProjLayer, OrthoProjPtx, ORTHO_PROJ_MAX_RANK, ORTHO_PROJ_STATIC_SMEM_BYTES,
@@ -945,6 +945,155 @@ impl CudaVmmRange {
         self.ctx.lib.check(rc, "cuMemUnmap")?;
         Ok(Some(chunk))
     }
+
+    pub fn upload_at_async<T>(
+        &self,
+        byte_offset: usize,
+        src: &[T],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let nbytes = core::mem::size_of_val(src);
+        let mapped = self.mapped_bytes();
+        if byte_offset.checked_add(nbytes).is_none_or(|end| end > mapped) {
+            return Err(format!(
+                "CudaVmmRange::upload_at_async out of bounds: off={byte_offset} len={nbytes} mapped={mapped}"
+            ));
+        }
+        if nbytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: byte_offset + nbytes <= mapped_bytes() and src provides nbytes readable host bytes.
+        let rc = unsafe {
+            (self.ctx.lib.cu_memcpy_htod_async)(
+                self.base + byte_offset as u64,
+                src.as_ptr() as *const c_void,
+                nbytes,
+                stream.raw(),
+            )
+        };
+        self.ctx.lib.check(rc, "cuMemcpyHtoDAsync_v2")
+    }
+
+    // SAFETY: Caller must guarantee host_ptr..host_ptr+len remains valid and readable until stream completes.
+    pub unsafe fn upload_at_async_raw(
+        &self,
+        byte_offset: usize,
+        host_ptr: *const u8,
+        len: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let mapped = self.mapped_bytes();
+        if byte_offset.checked_add(len).is_none_or(|end| end > mapped) {
+            return Err(format!(
+                "CudaVmmRange::upload_at_async_raw out of bounds: off={byte_offset} len={len} mapped={mapped}"
+            ));
+        }
+        if len > 0 && host_ptr.is_null() {
+            return Err("CudaVmmRange::upload_at_async_raw null host pointer".to_string());
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: Device range is bounds-checked against mapped_bytes() and caller guarantees host_ptr validity.
+        let rc = unsafe {
+            (self.ctx.lib.cu_memcpy_htod_async)(
+                self.base + byte_offset as u64,
+                host_ptr as *const c_void,
+                len,
+                stream.raw(),
+            )
+        };
+        self.ctx.lib.check(rc, "cuMemcpyHtoDAsync_v2")
+    }
+
+    pub fn download_at_async<T>(
+        &self,
+        byte_offset: usize,
+        dst: &mut [T],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let nbytes = core::mem::size_of_val(dst);
+        let mapped = self.mapped_bytes();
+        if byte_offset.checked_add(nbytes).is_none_or(|end| end > mapped) {
+            return Err(format!(
+                "CudaVmmRange::download_at_async out of bounds: off={byte_offset} len={nbytes} mapped={mapped}"
+            ));
+        }
+        if nbytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: byte_offset + nbytes <= mapped_bytes() and dst provides nbytes writable host bytes.
+        let rc = unsafe {
+            (self.ctx.lib.cu_memcpy_dtoh_async)(
+                dst.as_mut_ptr() as *mut c_void,
+                self.base + byte_offset as u64,
+                nbytes,
+                stream.raw(),
+            )
+        };
+        self.ctx.lib.check(rc, "cuMemcpyDtoHAsync_v2")
+    }
+
+    pub fn memset_zero_async(
+        &self,
+        byte_offset: usize,
+        nbytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let mapped = self.mapped_bytes();
+        if byte_offset.checked_add(nbytes).is_none_or(|end| end > mapped) {
+            return Err(format!(
+                "CudaVmmRange::memset_zero_async out of bounds: off={byte_offset} len={nbytes} mapped={mapped}"
+            ));
+        }
+        if nbytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: byte_offset + nbytes <= mapped_bytes() for self.base.
+        let rc = unsafe {
+            (self.ctx.lib.cu_memset_d8_async)(
+                self.base + byte_offset as u64,
+                0,
+                nbytes,
+                stream.raw(),
+            )
+        };
+        self.ctx.lib.check(rc, "cuMemsetD8Async")
+    }
+}
+
+pub struct CudaTexObject {
+    ctx: Arc<CudaContextInner>,
+    tex: CUtexObject,
+}
+
+// SAFETY: CudaTexObject owns a unique CUtexObject handle destroyed once on Drop.
+unsafe impl Send for CudaTexObject {}
+// SAFETY: Immutable texture object handles are safe to read concurrently across streams and threads.
+unsafe impl Sync for CudaTexObject {}
+
+impl CudaTexObject {
+    #[inline]
+    pub fn as_raw(&self) -> CUtexObject {
+        self.tex
+    }
+}
+
+impl Drop for CudaTexObject {
+    fn drop(&mut self) {
+        if self.tex != 0 {
+            let tex = self.tex;
+            self.ctx.with_current(|| {
+                if let Some(destroy_fn) = self.ctx.lib.cu_tex_object_destroy {
+                    // SAFETY: tex was created by cuTexObjectCreate on self.ctx and is destroyed once on Drop.
+                    unsafe {
+                        let _ = destroy_fn(tex);
+                    }
+                }
+            });
+            self.tex = 0;
+        }
+    }
 }
 
 impl Drop for CudaVmmRange {
@@ -1775,6 +1924,38 @@ impl CudaContext {
             granularity: gran,
             total_chunks,
             mapped: Vec::with_capacity(total_chunks),
+        })
+    }
+
+    pub fn create_tex1d_u32x2(
+        &self,
+        buf: &CudaBuffer,
+        count: usize,
+    ) -> Result<CudaTexObject, String> {
+        self.set_current()?;
+        let create_fn = self
+            .inner
+            .lib
+            .cu_tex_object_create
+            .ok_or_else(|| "cuTexObjectCreate unavailable in libcuda".to_string())?;
+        let nbytes = count
+            .checked_mul(8)
+            .ok_or_else(|| "create_tex1d_u32x2 size overflow".to_string())?;
+        if nbytes == 0 || nbytes > buf.bytes() {
+            return Err(format!(
+                "create_tex1d_u32x2 out of bounds: count={count} ({nbytes} B) > buf={} B",
+                buf.bytes()
+            ));
+        }
+        let res = ffi::CudaResourceDescLinear::linear_u32(buf.as_device_ptr(), 2, nbytes as u64);
+        let td = ffi::CudaTextureDesc::point_read_as_integer();
+        let mut tex: CUtexObject = 0;
+        // SAFETY: buf.as_device_ptr()..+nbytes is valid device memory and res/td match CUDA Driver ABI.
+        let rc = unsafe { create_fn(&mut tex, &res, &td, core::ptr::null()) };
+        self.inner.lib.check(rc, "cuTexObjectCreate")?;
+        Ok(CudaTexObject {
+            ctx: Arc::clone(&self.inner),
+            tex,
         })
     }
 

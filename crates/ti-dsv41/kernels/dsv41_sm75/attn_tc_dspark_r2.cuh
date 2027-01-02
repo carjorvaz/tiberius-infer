@@ -1612,15 +1612,15 @@ __device__ __forceinline__ void iq1m_soa16_v2_dp32_4rows(
 __device__ __forceinline__ void iq2xxs_soa16_v2_dp32_row(
     int R,
     const uint4 qs4, const uint32_t a1,
-    const uint2* __restrict__ s_grid,
+    cudaTextureObject_t tex_grid,
     const int2 q8_0, const int2 q8_1, const int2 q8_2, const int2 q8_3,
     const float dw, const float dy, float& acc
 ) {
     const int qs_sh = R * 8;
-    int dp = dp8_iq2_s7(s_grid[(qs4.x >> qs_sh) & 0xffu], a1 & 127u, q8_0, 0);
-    dp = dp8_iq2_s7(s_grid[(qs4.y >> qs_sh) & 0xffu], (a1 >> 7) & 127u, q8_1, dp);
-    dp = dp8_iq2_s7(s_grid[(qs4.z >> qs_sh) & 0xffu], (a1 >> 14) & 127u, q8_2, dp);
-    dp = dp8_iq2_s7(s_grid[(qs4.w >> qs_sh) & 0xffu], (a1 >> 21) & 127u, q8_3, dp);
+    int dp = dp8_iq2_s7(tex1Dfetch<uint2>(tex_grid, (int)((qs4.x >> qs_sh) & 0xffu)), a1 & 127u, q8_0, 0);
+    dp = dp8_iq2_s7(tex1Dfetch<uint2>(tex_grid, (int)((qs4.y >> qs_sh) & 0xffu)), (a1 >> 7) & 127u, q8_1, dp);
+    dp = dp8_iq2_s7(tex1Dfetch<uint2>(tex_grid, (int)((qs4.z >> qs_sh) & 0xffu)), (a1 >> 14) & 127u, q8_2, dp);
+    dp = dp8_iq2_s7(tex1Dfetch<uint2>(tex_grid, (int)((qs4.w >> qs_sh) & 0xffu)), (a1 >> 21) & 127u, q8_3, dp);
     const int ls = (int)(((a1 >> 28) << 1) | 1u);
     acc = fmaf(dw * dy, (float)(ls * dp), acc);
 }
@@ -1628,7 +1628,7 @@ __device__ __forceinline__ void iq2xxs_soa16_v2_dp32_row(
 __device__ __forceinline__ void iq2xxs_soa16_v2_dp32_4rows(
     const uint8_t* __restrict__ blk_base,
     int lane, int g,
-    const uint2* __restrict__ s_grid,
+    cudaTextureObject_t tex_grid,
     const int2 q8_0, const int2 q8_1, const int2 q8_2, const int2 q8_3,
     const float dy,
     float& a0, float& a1, float& a2, float& a3
@@ -1638,10 +1638,10 @@ __device__ __forceinline__ void iq2xxs_soa16_v2_dp32_4rows(
     const uint2 d4  = __ldg(reinterpret_cast<const uint2*>(blk_base + 1024) + g);
     const float2 dw01 = __half22float2(*reinterpret_cast<const __half2*>(&d4.x));
     const float2 dw23 = __half22float2(*reinterpret_cast<const __half2*>(&d4.y));
-    iq2xxs_soa16_v2_dp32_row(0, qs4, a4.x, s_grid, q8_0, q8_1, q8_2, q8_3, dw01.x, dy, a0);
-    iq2xxs_soa16_v2_dp32_row(1, qs4, a4.y, s_grid, q8_0, q8_1, q8_2, q8_3, dw01.y, dy, a1);
-    iq2xxs_soa16_v2_dp32_row(2, qs4, a4.z, s_grid, q8_0, q8_1, q8_2, q8_3, dw23.x, dy, a2);
-    iq2xxs_soa16_v2_dp32_row(3, qs4, a4.w, s_grid, q8_0, q8_1, q8_2, q8_3, dw23.y, dy, a3);
+    iq2xxs_soa16_v2_dp32_row(0, qs4, a4.x, tex_grid, q8_0, q8_1, q8_2, q8_3, dw01.x, dy, a0);
+    iq2xxs_soa16_v2_dp32_row(1, qs4, a4.y, tex_grid, q8_0, q8_1, q8_2, q8_3, dw01.y, dy, a1);
+    iq2xxs_soa16_v2_dp32_row(2, qs4, a4.z, tex_grid, q8_0, q8_1, q8_2, q8_3, dw23.x, dy, a2);
+    iq2xxs_soa16_v2_dp32_row(3, qs4, a4.w, tex_grid, q8_0, q8_1, q8_2, q8_3, dw23.y, dy, a3);
 }
 
 __device__ __forceinline__ void iq2xs_soa16_v2_dp32_row(

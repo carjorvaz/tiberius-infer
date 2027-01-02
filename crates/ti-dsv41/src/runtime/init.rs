@@ -570,6 +570,7 @@ impl Dsv41Runtime {
         d_iq1s_grid.upload_async(&IQ1S_GRID, &stream)?;
         let d_iq2xxs_grid = ctx.alloc_bytes(IQ2XXS_GRID.len() * 8)?;
         d_iq2xxs_grid.upload_async(&IQ2XXS_GRID, &stream)?;
+        let tex_iq2xxs_grid = ctx.create_tex1d_u32x2(&d_iq2xxs_grid, IQ2XXS_GRID.len())?;
         let d_iq2xs_grid = ctx.alloc_bytes(IQ2XS_GRID.len() * 8)?;
         d_iq2xs_grid.upload_async(&IQ2XS_GRID, &stream)?;
         let d_iq2s_grid = ctx.alloc_bytes(IQ2S_GRID.len() * 8)?;
@@ -1525,6 +1526,7 @@ impl Dsv41Runtime {
             kv,
             extra_kv,
             d_iq1s_grid,
+            tex_iq2xxs_grid,
             d_iq2xxs_grid,
             d_iq2xs_grid,
             d_iq2s_grid,

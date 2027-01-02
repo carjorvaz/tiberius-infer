@@ -9028,7 +9028,7 @@ impl NemoChonkPtx {
         // SAFETY: Parameter layout matches k_nc_moe_topk_mxfp4_col_sparse_down ABI and fe % 32 == 0.
         unsafe {
             self.moe_topk_mxfp4_col_sparse_down
-                .launch((grid_x, 1, 1), (64, 1, 1), 0, stream, &mut params)
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
         }
     }
 

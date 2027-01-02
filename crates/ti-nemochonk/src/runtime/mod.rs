@@ -42,9 +42,10 @@ use ti_sched::{
 };
 
 use crate::config::{
-    greedy_argmax_readout_eligible, parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget,
-    NemoChonkBudgetInput, NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkEngramConfig,
-    NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkTensorMap,
+    elastic_kv_init_vram_bytes, elastic_kv_should_enable, greedy_argmax_readout_eligible,
+    parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget, NemoChonkBudgetInput,
+    NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkEngramConfig, NemoChonkKvQuant,
+    NemoChonkRuntimeConfig, NemoChonkTensorMap, NC_KV_VMM_INIT_TOKENS,
     NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_MTP_MAX_DEPTH,
 };
 use crate::cpu_moe::{CpuMoePrecision, NemochonkExpertProfiler};
@@ -78,7 +79,8 @@ use gpu_weights::{
 use hybrid_graph::NcWholeStepResources;
 use span_gpu::{forward_span_prefill_gpu_with_adapters, SpanPrefillGpuWorkspace};
 use span_prefill::{
-    max_borrowable_span_tokens, SpanActSlabLayout, SpanPrefillConfig, MAX_SINGLE_PASS_SPAN_TOKENS,
+    max_borrowable_span_tokens_with_w_f16, SpanActSlabLayout, SpanPrefillConfig,
+    MAX_SINGLE_PASS_SPAN_TOKENS,
 };
 
 const MAX_PREFIX_CHECKPOINTS: usize = 24;
@@ -931,12 +933,130 @@ pub fn resolve_vcache_min_floor_slots(
     }
 }
 
+fn ensure_gpu_slot_kv_capacity(
+    g: &mut GpuRuntimeInner,
+    slot: usize,
+    needed_tokens: usize,
+    vram_cap_bytes: usize,
+    telemetry: &mut NemoChonkTelemetry,
+) -> Result<(), String> {
+    let need = g.slot_pool.slot_needed_vmm_chunks(slot, needed_tokens);
+    if need == 0 {
+        return Ok(());
+    }
+    let gran = g.slot_pool.vmm_granularity;
+    if gran == 0 {
+        return Ok(());
+    }
+    let free_vram = vram_cap_bytes.saturating_sub(g.vram_total_bytes);
+    let fresh_chunks = (free_vram / gran).min(need);
+    let shortfall = need - fresh_chunks;
+    let mut donors = if shortfall > 0 {
+        g.weights
+            .vram_experts
+            .shrink_vmm_for_kv(&mut g.vcache, shortfall, &g.stream)?
+    } else {
+        Vec::new()
+    };
+    if donors.len() < shortfall {
+        let donated_cnt = donors.len();
+        if donated_cnt > 0 {
+            let _ = g
+                .weights
+                .vram_experts
+                .regrow_vmm_from_kv(&mut g.vcache, donors);
+            telemetry.vram_expert_count = g.weights.vram_experts.resident_experts;
+        }
+        return Err(format!(
+            "elastic VMM KV grow for slot {slot} to {needed_tokens} tokens needs {need} chunks ({} MiB), only {} available (fresh={fresh_chunks}, vcache={donated_cnt})",
+            (need.saturating_mul(gran)) >> 20,
+            fresh_chunks.saturating_add(donated_cnt),
+        ));
+    }
+    let mut fresh_added = 0usize;
+    for _ in 0..fresh_chunks {
+        match g.ctx.create_vmm_chunk(gran) {
+            Ok(ch) => {
+                donors.push(ch);
+                fresh_added += 1;
+            }
+            Err(e) => {
+                let _ = g
+                    .weights
+                    .vram_experts
+                    .regrow_vmm_from_kv(&mut g.vcache, donors);
+                telemetry.vram_expert_count = g.weights.vram_experts.resident_experts;
+                return Err(e);
+            }
+        }
+    }
+    let mapped_res = g
+        .slot_pool
+        .grow_slot_vmm_to(&g.ctx, slot, needed_tokens, &mut donors);
+    let leftover = donors.len();
+    let mut dropped_chunks = 0usize;
+    if leftover > 0 {
+        let regrown = g
+            .weights
+            .vram_experts
+            .regrow_vmm_from_kv(&mut g.vcache, donors)?;
+        dropped_chunks = leftover.saturating_sub(regrown);
+    }
+    if fresh_added >= dropped_chunks {
+        g.vram_total_bytes = g
+            .vram_total_bytes
+            .saturating_add((fresh_added - dropped_chunks).saturating_mul(gran));
+    } else {
+        g.vram_total_bytes = g
+            .vram_total_bytes
+            .saturating_sub((dropped_chunks - fresh_added).saturating_mul(gran));
+    }
+    telemetry.vram_used_bytes = g.vram_total_bytes;
+    telemetry.vram_expert_count = g.weights.vram_experts.resident_experts;
+    mapped_res.map(|_| ())
+}
+
+fn shrink_gpu_slot_kv_on_release(
+    g: &mut GpuRuntimeInner,
+    slot: usize,
+    max_context: usize,
+    telemetry: &mut NemoChonkTelemetry,
+) -> Result<(), String> {
+    if !g.slot_pool.vmm_kv_enabled {
+        return Ok(());
+    }
+    let keep_tokens = if slot == 0 {
+        max_context.min(NC_KV_VMM_INIT_TOKENS)
+    } else {
+        0
+    };
+    let freed = g.slot_pool.shrink_slot_vmm_to(slot, keep_tokens)?;
+    if !freed.is_empty() {
+        let total_freed = freed.len();
+        let gran = g.slot_pool.vmm_granularity;
+        let regrown = g
+            .weights
+            .vram_experts
+            .regrow_vmm_from_kv(&mut g.vcache, freed)?;
+        let dropped = total_freed.saturating_sub(regrown);
+        if dropped > 0 {
+            g.vram_total_bytes = g
+                .vram_total_bytes
+                .saturating_sub(dropped.saturating_mul(gran));
+        }
+        telemetry.vram_used_bytes = g.vram_total_bytes;
+        telemetry.vram_expert_count = g.weights.vram_experts.resident_experts;
+    }
+    Ok(())
+}
+
 fn build_vcache_for_cfg(
     cfg: &NemoChonkConfig,
     rt_cfg: &NemoChonkRuntimeConfig,
     dense_vram_bytes: usize,
     token_embd_bytes: usize,
     total_routed_bytes: usize,
+    vmm_gran_for_kv: Option<usize>,
 ) -> Result<(NemoChonkVcache, usize, usize, DaxThrottleConfig), String> {
     let mtp_weight_raw = std::env::var("TI_NEMOCHONK_MTP_VRAM_WEIGHT").ok();
     let mtp_vram_weight =
@@ -965,9 +1085,41 @@ fn build_vcache_for_cfg(
     };
     let spec_snap_bytes = gdp_bytes_per_slot.saturating_mul(spec_snap_count);
     let scratch_est = GpuScratch::estimate_vram_bytes(cfg, rt_cfg.max_context);
+    let (plan_max_ctx, plan_max_slots, vmm_extra_pad) = if let Some(gran) = vmm_gran_for_kv {
+        let init_ctx = rt_cfg.max_context.min(NC_KV_VMM_INIT_TOKENS).max(1);
+        let init_kv_bytes =
+            elastic_kv_init_vram_bytes(cfg, rt_cfg.kv_quant, rt_cfg.max_context, gran);
+        let plan_kv_raw =
+            init_ctx.saturating_mul(cfg.kv_and_indexer_bytes_per_tok(rt_cfg.kv_quant));
+        let kv_round_pad = init_kv_bytes.saturating_sub(plan_kv_raw);
+        let gdp_snapshots = if cfg.has_mtp() && rt_cfg.mtp_draft_depth > 0 {
+            2usize
+        } else {
+            1usize
+        };
+        let extra_gdp = rt_cfg
+            .max_slots
+            .saturating_sub(1)
+            .saturating_mul(gdp_snapshots)
+            .saturating_mul(gdp_bytes_per_slot);
+        let mut uniq_strides = slot_strides.clone();
+        uniq_strides.sort_unstable();
+        uniq_strides.dedup();
+        let pool_round_pad = uniq_strides.len().saturating_mul(gran);
+        (
+            init_ctx,
+            1usize,
+            kv_round_pad
+                .saturating_add(extra_gdp)
+                .saturating_add(pool_round_pad),
+        )
+    } else {
+        (rt_cfg.max_context, rt_cfg.max_slots, 0usize)
+    };
     let scratch_vram_bytes = scratch_est
         .saturating_add(64usize * 1024 * 1024)
-        .saturating_add(spec_snap_bytes);
+        .saturating_add(spec_snap_bytes)
+        .saturating_add(vmm_extra_pad);
 
     let budget = plan_nemochonk_memory_budget(
         cfg,
@@ -976,8 +1128,8 @@ fn build_vcache_for_cfg(
             token_embd_host_bytes: token_embd_bytes,
             total_routed_bytes,
             mean_expert_bytes,
-            max_context: rt_cfg.max_context,
-            max_slots: rt_cfg.max_slots,
+            max_context: plan_max_ctx,
+            max_slots: plan_max_slots,
             kv_quant: rt_cfg.kv_quant,
             mtp_draft_depth: rt_cfg.mtp_draft_depth,
             vram_cap_bytes: rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024),
@@ -1396,13 +1548,27 @@ impl NemoChonkRuntime {
             .saturating_add(lora_est_bytes)
             .saturating_add(engram_est_bytes)
             .saturating_add(steer_est_bytes);
+        let allow_optane_dax = cfg.variant() == crate::config::NemoChonkVariant::Flash422B;
+        let arena_exclusive = rt_cfg.resolve_arena_exclusive(allow_optane_dax);
+        let can_evict_vram = !arena_exclusive || allow_optane_dax;
+        let vmm_gran = ctx.vmm_granularity()?;
+        let use_vmm_kv = elastic_kv_should_enable(
+            rt_cfg.kv_grow,
+            rt_cfg.max_slots,
+            rt_cfg.max_context,
+            vmm_gran,
+            can_evict_vram,
+        );
+        let vmm_gran_for_kv = if use_vmm_kv { vmm_gran } else { None };
         let (vcache, decode_swaps, prefill_swaps, dax_cfg) = build_vcache_for_cfg(
             &cfg,
             &rt_cfg,
             dense_vram_bytes,
             tmap.token_embd_bytes,
             tmap.total_routed_bytes,
+            vmm_gran_for_kv,
         )?;
+        let use_vmm_kv = use_vmm_kv && vcache.can_evict_vram_without_copy();
 
         let vram_cap_bytes = rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         let strict_node0 = rt_cfg.zone_b_spill_max_mib == 0;
@@ -1422,6 +1588,7 @@ impl NemoChonkRuntime {
             dax_cfg,
             rt_cfg.hugetlb_1g,
             rt_cfg.sparse_wdown,
+            use_vmm_kv,
             pool.as_ref(),
         )?;
         if let Some(ref adapter) = lora_adapter {
@@ -1443,6 +1610,7 @@ impl NemoChonkRuntime {
             pool,
             host_engram,
             rt_cfg,
+            use_vmm_kv,
             decode_swaps,
             prefill_swaps,
             t_start.elapsed().as_millis() as u64,
@@ -1521,6 +1689,7 @@ impl NemoChonkRuntime {
             pool,
             None,
             rt_cfg,
+            false,
             decode_swaps,
             prefill_swaps,
             t_start.elapsed().as_millis() as u64,
@@ -1540,6 +1709,7 @@ impl NemoChonkRuntime {
         pool: Option<PinnedWorkerPool>,
         mut host_engram: Option<Box<HostEngramState>>,
         rt_cfg: NemoChonkRuntimeConfig,
+        use_vmm_kv: bool,
         decode_swaps_per_step: usize,
         prefill_swaps_per_chunk: usize,
         startup_ms: u64,
@@ -1556,6 +1726,7 @@ impl NemoChonkRuntime {
             rt_cfg.max_slots,
             rt_cfg.max_context,
             rt_cfg.kv_quant,
+            use_vmm_kv,
             &mut vram_used,
             vram_cap_bytes,
         )?;
@@ -1682,6 +1853,14 @@ impl NemoChonkRuntime {
             zone_a_used_bytes / (1024 * 1024),
             zone_a_expert_count,
             vcache.arena_exclusive(),
+        );
+        eprintln!(
+            "[nemochonk] kv_vmm: enabled={} gran_kib={} mapped_kv_mib={} vcache_vmm_pools={} vram_experts={}",
+            slot_pool.vmm_kv_enabled,
+            slot_pool.vmm_granularity / 1024,
+            slot_pool.mapped_kv_bytes() / (1024 * 1024),
+            weights.vram_experts.pool_bufs.iter().filter(|p| p.is_vmm()).count(),
+            vram_expert_count,
         );
         let mtp_moe_idx = cfg.n_trunk_moe_layers();
         if cfg.has_mtp() && mtp_moe_idx < vcache.n_moe_layers() {
@@ -2512,10 +2691,12 @@ impl NemoChonkRuntime {
         }
         let prec = self.cpu_precision();
         let pool_ref = self.pool.as_ref();
+        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         let RuntimeBackend::Gpu(g) = &mut self.backend else {
             return Err("NemoChonkRuntime::extract_layer_residuals_f32 requires CUDA GPU backend".to_string());
         };
         let n = tok_u32.len();
+        ensure_gpu_slot_kv_capacity(g, slot, n, vram_cap_bytes, &mut self.telemetry)?;
         let mut off = 0usize;
         let mut out = Vec::new();
         while off < n {
@@ -2626,11 +2807,19 @@ impl NemoChonkRuntime {
                 let mut carry_h: Vec<f32> = Vec::new();
                 while off < max_len {
                     let chunk_len = (max_len - off).min(PREFILL_CHUNK_MAX);
+                    let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
                     let out = {
                         let pool_ref = self.pool.as_ref();
                         let RuntimeBackend::Gpu(g) = &mut self.backend else {
                             return Err("calibrate_routing_sequence GPU mismatch".to_string());
                         };
+                        ensure_gpu_slot_kv_capacity(
+                            g,
+                            slot,
+                            off.saturating_add(chunk_len),
+                            vram_cap_bytes,
+                            &mut self.telemetry,
+                        )?;
                         forward_batch_gpu(
                             &g.ptx,
                             g.cublas.as_ref(),
@@ -2678,6 +2867,14 @@ impl NemoChonkRuntime {
                                             "calibrate_routing_sequence GPU mismatch".to_string(),
                                         );
                                     };
+                                    let need_mtp = g.slot_pool.mtp_seq_len[slot].saturating_add(1);
+                                    ensure_gpu_slot_kv_capacity(
+                                        g,
+                                        slot,
+                                        need_mtp,
+                                        vram_cap_bytes,
+                                        &mut self.telemetry,
+                                    )?;
                                     calibrate_mtp_routing_step_gpu(
                                         &g.ptx,
                                         g.cublas.as_ref(),
@@ -3006,7 +3203,13 @@ impl NemoChonkRuntime {
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
                 g.slot_pool.reset_slot(slot, &g.stream)?;
-                g.stream.synchronize()
+                g.stream.synchronize()?;
+                shrink_gpu_slot_kv_on_release(
+                    g,
+                    slot,
+                    self.rt_cfg.max_context,
+                    &mut self.telemetry,
+                )
             }
             RuntimeBackend::Cpu(c) => {
                 c.slots[slot].reset();
@@ -3130,10 +3333,19 @@ impl NemoChonkRuntime {
         let prec = self.cpu_precision();
         let max_swaps = self.max_swaps_per_step();
         let pool_ref = self.pool.as_ref();
+        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         let tok_i32 = token_id as i32;
         let single_tail = [tok_i32];
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
+                let need_toks = g.slot_pool.seq_len[slot].saturating_add(1);
+                ensure_gpu_slot_kv_capacity(
+                    g,
+                    slot,
+                    need_toks,
+                    vram_cap_bytes,
+                    &mut self.telemetry,
+                )?;
                 let engram_active = if engram_alpha != 0.0 {
                     if let (Some(he), Some(graft)) =
                         (self.host_engram.as_mut(), g.weights.engram_graft.as_ref())
@@ -3279,10 +3491,12 @@ impl NemoChonkRuntime {
         self.reset_slot(slot)?;
         let prec = self.cpu_precision();
         let pool_ref = self.pool.as_ref();
+        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         let last_row = [tokens.len() - 1];
         let RuntimeBackend::Gpu(g) = &mut self.backend else {
             return Err("prefill_batch_with_checkpoints requires GPU backend".to_string());
         };
+        ensure_gpu_slot_kv_capacity(g, slot, tokens.len(), vram_cap_bytes, &mut self.telemetry)?;
         forward_batch_gpu(
             &g.ptx,
             g.cublas.as_ref(),
@@ -3319,8 +3533,17 @@ impl NemoChonkRuntime {
         }
         let prec = self.cpu_precision();
         let pool_ref = self.pool.as_ref();
+        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
+                let need_mtp = g.slot_pool.mtp_seq_len[slot].saturating_add(1);
+                ensure_gpu_slot_kv_capacity(
+                    g,
+                    slot,
+                    need_mtp,
+                    vram_cap_bytes,
+                    &mut self.telemetry,
+                )?;
                 let (h_out, logits, timings) = forward_mtp_step_gpu(
                     &g.ptx,
                     g.cublas.as_ref(),
@@ -3366,9 +3589,12 @@ impl NemoChonkRuntime {
         if tokens.is_empty() || !self.cfg.has_mtp() {
             return Ok(());
         }
+        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         let RuntimeBackend::Gpu(g) = &mut self.backend else {
             return Ok(());
         };
+        let need_mtp = g.slot_pool.mtp_seq_len[slot].saturating_add(tokens.len());
+        ensure_gpu_slot_kv_capacity(g, slot, need_mtp, vram_cap_bytes, &mut self.telemetry)?;
         let d = self.cfg.n_embd;
         let max_b = g.scratch.mtp_max_batch;
         let mut off = 0usize;
@@ -3885,6 +4111,18 @@ impl NemoChonkRuntime {
                 };
                 g.prefix_tick = g.prefix_tick.saturating_add(1);
                 g.prefix_cache[idx].last_used_tick = g.prefix_tick;
+                let need_toks = g.prefix_cache[idx]
+                    .tokens
+                    .len()
+                    .max(g.prefix_cache[idx].mtp_seq_len);
+                let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
+                ensure_gpu_slot_kv_capacity(
+                    g,
+                    slot,
+                    need_toks,
+                    vram_cap_bytes,
+                    &mut self.telemetry,
+                )?;
                 let cp = &g.prefix_cache[idx];
                 let sp = &mut g.slot_pool;
                 let conv_off = slot.saturating_mul(sp.gdp_conv_slot_bytes);
@@ -4218,6 +4456,16 @@ impl NemoChonkRuntime {
         self.reset_slot(slot)?;
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
+                if prompt.has_mqa_kv() {
+                    let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
+                    ensure_gpu_slot_kv_capacity(
+                        g,
+                        slot,
+                        n_tok,
+                        vram_cap_bytes,
+                        &mut self.telemetry,
+                    )?;
+                }
                 let sp = &mut g.slot_pool;
                 let conv_off = slot.saturating_mul(sp.gdp_conv_slot_bytes);
                 let s_off = slot.saturating_mul(sp.gdp_s_slot_bytes);
@@ -4447,9 +4695,26 @@ impl NemoChonkRuntime {
                 let vocab = self.cfg.vocab_size;
                 let out = {
                     let pool_ref = self.pool.as_ref();
+                    let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
                     let RuntimeBackend::Gpu(g) = &mut self.backend else {
                         return Err("dual_reality M2 GPU backend mismatch".to_string());
                     };
+                    let need_o = usize::try_from(pos_o).unwrap_or(0).saturating_add(1);
+                    let need_h = usize::try_from(pos_h).unwrap_or(0).saturating_add(1);
+                    ensure_gpu_slot_kv_capacity(
+                        g,
+                        official_slot,
+                        need_o,
+                        vram_cap_bytes,
+                        &mut self.telemetry,
+                    )?;
+                    ensure_gpu_slot_kv_capacity(
+                        g,
+                        shadow_slot,
+                        need_h,
+                        vram_cap_bytes,
+                        &mut self.telemetry,
+                    )?;
                     forward_batch_gpu_with_adapters_ext(
                         &g.ptx,
                         g.cublas.as_ref(),
@@ -4679,6 +4944,14 @@ impl NemoChonkRuntime {
         if slot < self.rt_cfg.max_slots {
             if let RuntimeBackend::Gpu(g) = &mut self.backend {
                 g.slot_pool.in_use[slot] = false;
+                if g.slot_pool.vmm_kv_enabled && g.stream.synchronize().is_ok() {
+                    let _ = shrink_gpu_slot_kv_on_release(
+                        g,
+                        slot,
+                        self.rt_cfg.max_context,
+                        &mut self.telemetry,
+                    );
+                }
             }
             self.slot_tokens[slot].clear();
             self.slot_adapter_keys[slot] = 0;
@@ -4724,9 +4997,18 @@ impl NemoChonkRuntime {
             let prec = self.cpu_precision();
             let (cands, timings) = {
                 let pool_ref = self.pool.as_ref();
+                let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
                 let RuntimeBackend::Gpu(g) = &mut self.backend else {
                     return Err("draft_tokens_with_history GPU backend mismatch".to_string());
                 };
+                let need_mtp = g.slot_pool.mtp_seq_len[slot].saturating_add(depth);
+                ensure_gpu_slot_kv_capacity(
+                    g,
+                    slot,
+                    need_mtp,
+                    vram_cap_bytes,
+                    &mut self.telemetry,
+                )?;
                 draft_mtp_stochastic_gpu(
                     &g.ptx,
                     g.cublas.as_ref(),
@@ -4931,6 +5213,18 @@ impl NemoChonkRuntime {
                 RuntimeBackend::Cpu(_) => false,
             };
 
+        if let RuntimeBackend::Gpu(g) = &mut self.backend {
+            let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
+            let need_toks = start_pos.saturating_add(n);
+            ensure_gpu_slot_kv_capacity(
+                g,
+                slot,
+                need_toks,
+                vram_cap_bytes,
+                &mut self.telemetry,
+            )?;
+        }
+
         let mut off = 0usize;
         while off < n {
             let rem = n - off;
@@ -4943,7 +5237,24 @@ impl NemoChonkRuntime {
                         let free_vram = vram_cap_bytes.saturating_sub(g.vram_total_bytes);
                         let dl = self.cfg.moe_latent_size;
                         let top_k = self.cfg.n_expert_used;
-                        if let Ok(layout) = SpanActSlabLayout::compute(c, dl, top_k) {
+                        let max_exp_w_f16_elems = self
+                            .cfg
+                            .expert_feed_forward_length
+                            .iter()
+                            .take(self.cfg.n_layer)
+                            .copied()
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_mul(dl);
+                        let need_slab_w_f16_elems = if max_exp_w_f16_elems > g.scratch.w_f16_max_elems
+                        {
+                            max_exp_w_f16_elems
+                        } else {
+                            0
+                        };
+                        if let Ok(layout) =
+                            SpanActSlabLayout::compute_with_w_f16(c, dl, top_k, need_slab_w_f16_elems)
+                        {
                             let mut pool_caps =
                                 Vec::with_capacity(g.weights.vram_experts.pool_bufs.len());
                             for (p_idx, buf) in g.weights.vram_experts.pool_bufs.iter().enumerate() {
@@ -4957,11 +5268,12 @@ impl NemoChonkRuntime {
                                 let n_slots = if stride > 0 { buf.bytes() / stride } else { 0 };
                                 pool_caps.push((n_slots, stride));
                             }
-                            let borrow_cap = max_borrowable_span_tokens(
+                            let borrow_cap = max_borrowable_span_tokens_with_w_f16(
                                 &pool_caps,
                                 span_cfg.borrow_slots,
                                 dl,
                                 top_k,
+                                need_slab_w_f16_elems,
                                 c,
                             );
                             if borrow_cap < c
@@ -5323,9 +5635,20 @@ impl NemoChonkRuntime {
 
         let (out, finalized_rows) = {
             let pool_ref = self.pool.as_ref();
+            let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
             let RuntimeBackend::Gpu(g) = &mut self.backend else {
                 return Err("run_gpu_multi_slot_decode_run called on CPU backend".to_string());
             };
+            for (t, &s) in slots.iter().enumerate() {
+                let need_toks = usize::try_from(positions[t]).unwrap_or(0).saturating_add(1);
+                ensure_gpu_slot_kv_capacity(
+                    g,
+                    s,
+                    need_toks,
+                    vram_cap_bytes,
+                    &mut self.telemetry,
+                )?;
+            }
             let any_engram = row_engram_alphas.iter().any(|&a| a != 0.0);
             let engram_active = if any_engram {
                 if let (Some(he), Some(graft)) =
@@ -5597,9 +5920,17 @@ impl NemoChonkRuntime {
                     let prec = self.cpu_precision();
                     let (out, finalized_rows) = {
                         let pool_ref = self.pool.as_ref();
+                        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
                         let RuntimeBackend::Gpu(g) = &mut self.backend else {
                             return Err("SpecVerify backend mismatch".to_string());
                         };
+                        ensure_gpu_slot_kv_capacity(
+                            g,
+                            first_slot,
+                            start_pos.saturating_add(n),
+                            vram_cap_bytes,
+                            &mut self.telemetry,
+                        )?;
                         let any_engram = row_engram_alphas.iter().any(|&a| a != 0.0);
                         let engram_active = if any_engram {
                             if let (Some(he), Some(graft)) =
@@ -6219,9 +6550,18 @@ impl NemoChonkRuntime {
                 let prec = self.cpu_precision();
                 let (drafts, timings) = {
                     let pool_ref = self.pool.as_ref();
+                    let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
                     let RuntimeBackend::Gpu(g) = &mut self.backend else {
                         return Err("generate_greedy_mtp GPU backend mismatch".to_string());
                     };
+                    let need_mtp = g.slot_pool.mtp_seq_len[slot].saturating_add(k);
+                    ensure_gpu_slot_kv_capacity(
+                        g,
+                        slot,
+                        need_mtp,
+                        vram_cap_bytes,
+                        &mut self.telemetry,
+                    )?;
                     draft_mtp_greedy_gpu(
                         &g.ptx,
                         g.cublas.as_ref(),
@@ -6323,9 +6663,17 @@ impl NemoChonkRuntime {
                 let prec = self.cpu_precision();
                 let out = {
                     let pool_ref = self.pool.as_ref();
+                    let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
                     let RuntimeBackend::Gpu(g) = &mut self.backend else {
                         return Err("SpecVerify backend mismatch".to_string());
                     };
+                    ensure_gpu_slot_kv_capacity(
+                        g,
+                        slot,
+                        base_seq_len.saturating_add(verify_u32.len()),
+                        vram_cap_bytes,
+                        &mut self.telemetry,
+                    )?;
                     let engram_active = if slot_engram != 0.0 {
                         if let (Some(he), Some(graft)) =
                             (self.host_engram.as_mut(), g.weights.engram_graft.as_ref())

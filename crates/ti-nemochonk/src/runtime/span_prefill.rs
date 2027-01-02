@@ -567,11 +567,22 @@ pub struct SpanActSlabLayout {
     pub row_ids_bytes: usize,
     pub weights_off: usize,
     pub weights_bytes: usize,
+    pub w_f16_off: usize,
+    pub w_f16_bytes: usize,
     pub total_bytes: usize,
 }
 
 impl SpanActSlabLayout {
     pub fn compute(span_len: usize, dl: usize, top_k: usize) -> Result<Self, String> {
+        Self::compute_with_w_f16(span_len, dl, top_k, 0)
+    }
+
+    pub fn compute_with_w_f16(
+        span_len: usize,
+        dl: usize,
+        top_k: usize,
+        w_f16_elems: usize,
+    ) -> Result<Self, String> {
         let z_lat_bytes = span_len
             .checked_mul(dl)
             .and_then(|v| v.checked_mul(2))
@@ -587,6 +598,9 @@ impl SpanActSlabLayout {
             .checked_mul(4)
             .ok_or_else(|| format!("SpanActSlabLayout row_ids overflow assign={assign_cap}"))?;
         let weights_bytes = row_ids_bytes;
+        let w_f16_bytes = w_f16_elems
+            .checked_mul(2)
+            .ok_or_else(|| format!("SpanActSlabLayout w_f16 overflow elems={w_f16_elems}"))?;
 
         let z_lat_off = 0usize;
         let y_lat_off = align_up_checked(z_lat_bytes, SPAN_ACT_SLAB_ALIGN)?;
@@ -602,10 +616,16 @@ impl SpanActSlabLayout {
                 .ok_or_else(|| "SpanActSlabLayout row_ids end overflow".to_string())?,
             SPAN_ACT_SLAB_ALIGN,
         )?;
-        let total_bytes = align_up_checked(
+        let w_f16_off = align_up_checked(
             weights_off
                 .checked_add(weights_bytes)
                 .ok_or_else(|| "SpanActSlabLayout weights end overflow".to_string())?,
+            SPAN_ACT_SLAB_ALIGN,
+        )?;
+        let total_bytes = align_up_checked(
+            w_f16_off
+                .checked_add(w_f16_bytes)
+                .ok_or_else(|| "SpanActSlabLayout w_f16 end overflow".to_string())?,
             SPAN_ACT_SLAB_ALIGN,
         )?;
         Ok(Self {
@@ -617,6 +637,8 @@ impl SpanActSlabLayout {
             row_ids_bytes,
             weights_off,
             weights_bytes,
+            w_f16_off,
+            w_f16_bytes,
             total_bytes,
         })
     }
@@ -834,6 +856,17 @@ pub fn max_borrowable_span_tokens(
     top_k: usize,
     cap: usize,
 ) -> usize {
+    max_borrowable_span_tokens_with_w_f16(pool_capacities, want_pcie_slots, dl, top_k, 0, cap)
+}
+
+pub fn max_borrowable_span_tokens_with_w_f16(
+    pool_capacities: &[(usize, usize)],
+    want_pcie_slots: usize,
+    dl: usize,
+    top_k: usize,
+    w_f16_elems: usize,
+    cap: usize,
+) -> usize {
     if cap == 0 || dl == 0 || pool_capacities.is_empty() {
         return 0;
     }
@@ -846,7 +879,12 @@ pub fn max_borrowable_span_tokens(
     if per_tok_bytes == 0 {
         return 0;
     }
-    let align_pad = SPAN_ACT_SLAB_ALIGN.saturating_mul(5);
+    let Some(w_f16_bytes) = w_f16_elems.checked_mul(2) else {
+        return 0;
+    };
+    let fixed_pad = SPAN_ACT_SLAB_ALIGN
+        .saturating_mul(6)
+        .saturating_add(w_f16_bytes);
     let mut best = 0usize;
     for &(n_slots, stride) in pool_capacities {
         if stride == 0 || n_slots <= want_pcie_slots {
@@ -856,12 +894,12 @@ pub fn max_borrowable_span_tokens(
         let Some(avail_bytes) = avail_slots.checked_mul(stride) else {
             continue;
         };
-        if avail_bytes <= align_pad {
+        if avail_bytes <= fixed_pad {
             continue;
         }
-        let mut cand = ((avail_bytes - align_pad) / per_tok_bytes).min(cap);
+        let mut cand = ((avail_bytes - fixed_pad) / per_tok_bytes).min(cap);
         while cand > 0 {
-            if let Ok(lay) = SpanActSlabLayout::compute(cand, dl, top_k) {
+            if let Ok(lay) = SpanActSlabLayout::compute_with_w_f16(cand, dl, top_k, w_f16_elems) {
                 if let Some(need) = lay.total_bytes.checked_add(SPAN_ACT_SLAB_ALIGN) {
                     if need <= avail_bytes {
                         break;

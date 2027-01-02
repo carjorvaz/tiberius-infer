@@ -566,18 +566,6 @@ impl Qwen4Runtime {
             },
         };
         let output_weight = upload_dev_weight(&ctx, &gguf, &tmap.output, opt_q8_soa, &stream_compute)?;
-        let draft_head_1bit = if rt_cfg.draft_head_1bit {
-            let out_raw = tensor_slice(&gguf, &tmap.output.name)?;
-            let meta = DraftHead1BitMeta::from_gguf_weight(
-                tmap.output.ty,
-                out_raw,
-                cfg.vocab_size,
-                cfg.n_embd,
-            )?;
-            Some(DraftHead1BitDev::upload(&ctx, &meta, &stream_compute)?)
-        } else {
-            None
-        };
 
         let mut layers = Vec::with_capacity(tmap.layers.len());
         for lspec in &tmap.layers {
@@ -682,6 +670,21 @@ impl Qwen4Runtime {
             .as_ref()
             .map(|d| d.cfg.taps.clone())
             .unwrap_or_else(|| DFLASH2_TAP_LAYERS.to_vec());
+        let draft_head_1bit = if crate::config::should_alloc_draft_head_1bit(
+            rt_cfg.draft_head_1bit,
+            dflash2.is_some(),
+        ) {
+            let out_raw = tensor_slice(&gguf, &tmap.output.name)?;
+            let meta = DraftHead1BitMeta::from_gguf_weight(
+                tmap.output.ty,
+                out_raw,
+                cfg.vocab_size,
+                cfg.n_embd,
+            )?;
+            Some(DraftHead1BitDev::upload(&ctx, &meta, &stream_compute)?)
+        } else {
+            None
+        };
         let dflash2_vram_bytes = dflash2.as_ref().map_or(0, Dflash2GpuState::vram_bytes);
         let spec_shadow = if (cfg.has_mtp() && rt_cfg.mtp_draft_len > 0) || dflash2.is_some() {
             Some(MtpSpecShadow::alloc(&ctx, &cfg)?)

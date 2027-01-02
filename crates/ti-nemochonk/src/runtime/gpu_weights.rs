@@ -6,8 +6,8 @@ use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::{
-    CudaBuffer, CudaContext, CudaEvent, CudaPinnedBuffer, CudaStream, DeviceOrthoProjLayer,
-    OrthoProjPtx,
+    CudaBuffer, CudaContext, CudaEvent, CudaPinnedBuffer, CudaStream, CudaVmmChunk, CudaVmmRange,
+    DeviceOrthoProjLayer, OrthoProjPtx,
 };
 use ti_engram::graft::{
     NemoSandAdapterWeights, DS41_ENGRAM_Q8_0_BLOCK_BYTES, DS41_ENGRAM_Q8_0_BLOCK_SIZE,
@@ -1252,8 +1252,91 @@ pub struct GpuMtpWeights {
     pub moe: GpuLatentMoeWeights,
 }
 
+pub enum GpuPoolSlab {
+    Eager(CudaBuffer),
+    Vmm(CudaVmmRange),
+}
+
+impl GpuPoolSlab {
+    #[inline]
+    pub fn as_device_ptr(&self) -> CUdeviceptr {
+        match self {
+            Self::Eager(b) => b.as_device_ptr(),
+            Self::Vmm(r) => r.as_device_ptr(),
+        }
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Eager(b) => b.bytes(),
+            Self::Vmm(r) => r.mapped_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn is_vmm(&self) -> bool {
+        matches!(self, Self::Vmm(_))
+    }
+
+    #[inline]
+    pub fn vmm_mapped_chunks(&self) -> usize {
+        match self {
+            Self::Eager(_) => 0,
+            Self::Vmm(r) => r.mapped_chunks(),
+        }
+    }
+
+    #[inline]
+    pub fn vmm_capacity_chunks(&self) -> usize {
+        match self {
+            Self::Eager(_) => 0,
+            Self::Vmm(r) => r.capacity_chunks(),
+        }
+    }
+
+    #[inline]
+    pub fn upload_at_async<T>(
+        &self,
+        byte_offset: usize,
+        src: &[T],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match self {
+            Self::Eager(b) => b.upload_at_async(byte_offset, src, stream),
+            Self::Vmm(r) => r.upload_at_async(byte_offset, src, stream),
+        }
+    }
+
+    #[inline]
+    pub fn download_at_async<T>(
+        &self,
+        byte_offset: usize,
+        dst: &mut [T],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match self {
+            Self::Eager(b) => b.download_at_async(byte_offset, dst, stream),
+            Self::Vmm(r) => r.download_at_async(byte_offset, dst, stream),
+        }
+    }
+
+    #[inline]
+    pub fn memset_zero_async(
+        &self,
+        byte_offset: usize,
+        nbytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match self {
+            Self::Eager(b) => b.memset_zero_async(byte_offset, nbytes, stream),
+            Self::Vmm(r) => r.memset_zero_async(byte_offset, nbytes, stream),
+        }
+    }
+}
+
 pub struct GpuVramExpertPool {
-    pub pool_bufs: Vec<CudaBuffer>,
+    pub pool_bufs: Vec<GpuPoolSlab>,
     pub pool_strides: Vec<usize>,
     pub moe_up_bytes: Vec<usize>,
     pub moe_down_bytes: Vec<usize>,
@@ -1707,6 +1790,151 @@ impl GpuVramExpertPool {
             dn_buf
         };
         Ok(Some((raw_up, raw_dn)))
+    }
+
+    pub fn available_vmm_shrink_chunks(&self) -> usize {
+        self.pool_bufs
+            .iter()
+            .map(GpuPoolSlab::vmm_mapped_chunks)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    pub fn shrink_vmm_for_kv(
+        &mut self,
+        vcache: &mut NemoChonkVcache,
+        want_chunks: usize,
+        stream: &CudaStream,
+    ) -> Result<Vec<CudaVmmChunk>, String> {
+        if want_chunks == 0 || !vcache.can_evict_vram_without_copy() {
+            return Ok(Vec::new());
+        }
+        let n_pools = self.pool_bufs.len();
+        let mut take_per_pool = vec![0usize; n_pools];
+        let mut planned = 0usize;
+        for _ in 0..want_chunks {
+            let mut best_pidx: Option<usize> = None;
+            let mut best_rem = 0usize;
+            for pidx in 0..n_pools {
+                let rem = self.pool_bufs[pidx]
+                    .vmm_mapped_chunks()
+                    .saturating_sub(take_per_pool[pidx]);
+                if rem > best_rem {
+                    best_rem = rem;
+                    best_pidx = Some(pidx);
+                }
+            }
+            let Some(pidx) = best_pidx else {
+                break;
+            };
+            take_per_pool[pidx] += 1;
+            planned += 1;
+        }
+        if planned == 0 {
+            return Ok(Vec::new());
+        }
+        let mut evicted_layers: Vec<usize> = Vec::new();
+        for (pidx, &take) in take_per_pool.iter().enumerate() {
+            if take == 0 {
+                continue;
+            }
+            let stride = self.pool_strides.get(pidx).copied().unwrap_or(0);
+            let (gran, mapped) = match &self.pool_bufs[pidx] {
+                GpuPoolSlab::Vmm(r) => (r.granularity(), r.mapped_chunks()),
+                GpuPoolSlab::Eager(_) => continue,
+            };
+            let new_mapped_bytes = mapped.saturating_sub(take).saturating_mul(gran);
+            let new_n_slots = if stride > 0 {
+                new_mapped_bytes / stride
+            } else {
+                0
+            };
+            let evicted = vcache.shrink_pool_tail(pidx, new_n_slots)?;
+            if let Some(tbl) = self.d_vram_table.as_ref() {
+                let n_moe = self.vram_table_n_moe;
+                let n_exp = self.vram_table_n_expert;
+                let zero = [0u64];
+                for &(il, eid) in &evicted {
+                    if il < n_moe && eid < n_exp {
+                        let off = (il * n_exp + eid) * 8;
+                        tbl.upload_at_async(off, &zero, stream)?;
+                    }
+                }
+            }
+            for &(il, _) in &evicted {
+                if !evicted_layers.contains(&il) {
+                    evicted_layers.push(il);
+                }
+            }
+        }
+        if let Some(buf) = self.d_resident_masks.as_ref() {
+            for &il in &evicted_layers {
+                if il < self.resident_masks_n_moe {
+                    let words = vcache.resident_bitset_u32_words(il);
+                    buf.upload_at_async(il.saturating_mul(64), &words, stream)?;
+                }
+            }
+        }
+        stream.synchronize()?;
+        let mut donated = Vec::with_capacity(planned);
+        for (pidx, &take) in take_per_pool.iter().enumerate() {
+            if take == 0 {
+                continue;
+            }
+            if let GpuPoolSlab::Vmm(r) = &mut self.pool_bufs[pidx] {
+                for _ in 0..take {
+                    if let Some(chunk) = r.unmap_pop()? {
+                        donated.push(chunk);
+                    }
+                }
+            }
+        }
+        self.resident_experts = vcache.policy().resident_experts;
+        Ok(donated)
+    }
+
+    pub fn regrow_vmm_from_kv(
+        &mut self,
+        vcache: &mut NemoChonkVcache,
+        chunks: Vec<CudaVmmChunk>,
+    ) -> Result<usize, String> {
+        let mut regrown = 0usize;
+        for chunk in chunks {
+            let cbytes = chunk.bytes();
+            let mut best_pidx: Option<usize> = None;
+            let mut best_deficit = 0usize;
+            for (pidx, slab) in self.pool_bufs.iter().enumerate() {
+                if let GpuPoolSlab::Vmm(r) = slab {
+                    if r.granularity() == cbytes {
+                        let def = r.capacity_chunks().saturating_sub(r.mapped_chunks());
+                        if def > best_deficit {
+                            best_deficit = def;
+                            best_pidx = Some(pidx);
+                        }
+                    }
+                }
+            }
+            let Some(pidx) = best_pidx else {
+                drop(chunk);
+                continue;
+            };
+            let stride = self.pool_strides.get(pidx).copied().unwrap_or(0);
+            if let GpuPoolSlab::Vmm(r) = &mut self.pool_bufs[pidx] {
+                match r.map_chunk(chunk) {
+                    Ok(()) => {
+                        let new_n_slots = if stride > 0 {
+                            r.mapped_bytes() / stride
+                        } else {
+                            0
+                        };
+                        let _ = vcache.grow_pool_tail(pidx, new_n_slots);
+                        regrown += 1;
+                    }
+                    Err((_c, e)) => return Err(e),
+                }
+            }
+        }
+        self.resident_experts = vcache.policy().resident_experts;
+        Ok(regrown)
     }
 }
 
@@ -2482,6 +2710,38 @@ impl PinnedUploadStaging {
         Ok(())
     }
 
+    fn upload_bytes_slab(
+        &mut self,
+        dst: &GpuPoolSlab,
+        dst_offset: usize,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let chunk_cap = self.slot_bytes();
+        if chunk_cap == 0 {
+            return dst.upload_at_async(dst_offset, src, stream);
+        }
+        let mut off = 0usize;
+        while off < src.len() {
+            let take = (src.len() - off).min(chunk_cap);
+            let Some(idx) = self.acquire_slot_idx()? else {
+                return dst.upload_at_async(dst_offset + off, &src[off..], stream);
+            };
+            if let Some(slots) = &mut self.slots {
+                let slot = &mut slots[idx];
+                slot.buf.as_mut_slice()[..take].copy_from_slice(&src[off..off + take]);
+                dst.upload_at_async(dst_offset + off, &slot.buf.as_slice()[..take], stream)?;
+                slot.ev.record(stream)?;
+                slot.armed = true;
+            }
+            off += take;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, stream: &CudaStream) -> Result<(), String> {
         stream.synchronize()?;
         if let Some(slots) = &mut self.slots {
@@ -2698,7 +2958,7 @@ pub fn mxfp4_soa16_supported(fe: usize, dl: usize) -> bool {
 fn build_vram_expert_table(
     ctx: &CudaContext,
     stream: &CudaStream,
-    pool_bufs: &[CudaBuffer],
+    pool_bufs: &[GpuPoolSlab],
     pool_strides: &[usize],
     vcache: &NemoChonkVcache,
     n_moe: usize,
@@ -2744,6 +3004,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
     dax_cfg: DaxThrottleConfig,
     hugetlb_1g: bool,
     sparse_wdown: bool,
+    use_vmm_vcache: bool,
     pool: Option<&PinnedWorkerPool>,
 ) -> Result<
     (
@@ -2888,10 +3149,39 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
 
     let mut pool_bufs = Vec::with_capacity(vcache.policy().pools().len());
     let mut pool_strides = Vec::with_capacity(vcache.policy().pools().len());
+    let vmm_gran = if use_vmm_vcache {
+        ctx.vmm_granularity()?.unwrap_or(0)
+    } else {
+        0
+    };
     for pool in vcache.policy().pools() {
         let pbytes = pool.n_slots.saturating_mul(pool.slot_stride);
-        let buf = alloc_tracked(ctx, pbytes, &mut vram_used, vram_cap_bytes)?;
-        pool_bufs.push(buf);
+        let slab = if use_vmm_vcache && vmm_gran > 0 && pbytes > 0 {
+            let n_chunks = pbytes.div_ceil(vmm_gran);
+            let alloc_b = n_chunks
+                .checked_mul(vmm_gran)
+                .ok_or_else(|| "VMM vcache pool size overflow".to_string())?;
+            let next = vram_used
+                .checked_add(alloc_b)
+                .ok_or_else(|| "VRAM accounting overflow".to_string())?;
+            if next > vram_cap_bytes {
+                return Err(format!(
+                    "VRAM budget exceeded allocating VMM vcache pool: {} MiB > cap {} MiB",
+                    next >> 20,
+                    vram_cap_bytes >> 20
+                ));
+            }
+            let mut range = ctx.reserve_vmm_range(alloc_b)?;
+            for _ in 0..n_chunks {
+                let chunk = ctx.create_vmm_chunk(vmm_gran)?;
+                range.map_chunk(chunk).map_err(|(_, e)| e)?;
+            }
+            vram_used = next;
+            GpuPoolSlab::Vmm(range)
+        } else {
+            GpuPoolSlab::Eager(alloc_tracked(ctx, pbytes, &mut vram_used, vram_cap_bytes)?)
+        };
+        pool_bufs.push(slab);
         pool_strides.push(pool.slot_stride);
     }
 
@@ -3110,7 +3400,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                         stg.upload_bytes(su, 0, &up_scratch, stream)?;
                         ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_up, fe, dl, stream)?;
                     } else {
-                        stg.upload_bytes(&pool_bufs[pidx], slot_off, &up_scratch, stream)?;
+                        stg.upload_bytes_slab(&pool_bufs[pidx], slot_off, &up_scratch, stream)?;
                     }
                     if use_down_col {
                         let sd = stage_dn.as_ref().ok_or_else(|| {
@@ -3125,7 +3415,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                         stg.upload_bytes(sd, 0, &dn_scratch, stream)?;
                         ptx.repack_mxfp4_soa16(sd.as_device_ptr(), dst_dn, dl, fe, stream)?;
                     } else {
-                        stg.upload_bytes(&pool_bufs[pidx], slot_off + up_b, &dn_scratch, stream)?;
+                        stg.upload_bytes_slab(&pool_bufs[pidx], slot_off + up_b, &dn_scratch, stream)?;
                     }
                     if !stg.is_pinned() {
                         stream.synchronize()?;
@@ -3614,7 +3904,7 @@ pub fn upload_gpu_from_cpu_model(
     for pool in vcache.policy().pools() {
         let pbytes = pool.n_slots.saturating_mul(pool.slot_stride);
         let buf = alloc_tracked(ctx, pbytes, &mut vram_used, vram_cap_bytes)?;
-        pool_bufs.push(buf);
+        pool_bufs.push(GpuPoolSlab::Eager(buf));
         pool_strides.push(pool.slot_stride);
     }
 
@@ -3699,11 +3989,11 @@ pub fn upload_gpu_from_cpu_model(
                     staging.upload_bytes(su, 0, &raw_up, stream)?;
                     ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_base, fe, dl, stream)?;
                 } else {
-                    staging.upload_bytes(&pool_bufs[pidx], slot_off, &raw_up, stream)?;
+                    staging.upload_bytes_slab(&pool_bufs[pidx], slot_off, &raw_up, stream)?;
                 }
                 if use_down_col {
                     if let Some(dn_col_slice) = arena_dn_col {
-                        staging.upload_bytes(&pool_bufs[pidx], slot_off + up_b, dn_col_slice, stream)?;
+                        staging.upload_bytes_slab(&pool_bufs[pidx], slot_off + up_b, dn_col_slice, stream)?;
                     } else {
                         let sd = stage_dn.as_ref().ok_or_else(|| {
                             "upload_gpu_from_cpu_model missing stage_dn for ColMajor".to_string()
@@ -3730,7 +4020,7 @@ pub fn upload_gpu_from_cpu_model(
                         stream,
                     )?;
                 } else {
-                    staging.upload_bytes(&pool_bufs[pidx], slot_off + up_b, &raw_dn, stream)?;
+                    staging.upload_bytes_slab(&pool_bufs[pidx], slot_off + up_b, &raw_dn, stream)?;
                 }
                 if !staging.is_pinned() {
                     stream.synchronize()?;

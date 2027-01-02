@@ -11,18 +11,19 @@ use ti_moe::vcache_policy::{
     VcacheMode, VcachePolicy, VcachePolicyConfig, DEFAULT_MIN_SLOTS_PER_LAYER,
 };
 use ti_nemochonk::config::{
+    elastic_kv_init_vram_bytes, elastic_kv_should_enable, elastic_kv_target_chunks,
     is_never_quantized_trunk_tensor, is_sensitive_head_or_latent_tensor,
     parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget, q4_k_quantized_bytes,
     q8_0_quantized_bytes, target_trunk_tensor_dtype, ExpertGatingFunc,
     NemoChonkBlockControlTensors, NemoChonkBudgetInput, NemoChonkCachePriorMode, NemoChonkConfig,
     NemoChonkFfnTensors, NemoChonkKvQuant, NemoChonkLayerTensors, NemoChonkMixerTensors,
-    NemoChonkTensorMap, NemoChonkTensorSpec, NemoChonkTierTopology, NemoChonkTrunkQuant,
-    NemoChonkWideResFfnTensors, RouterBiasSpace, NEMOCHONK_CUDA_SLAB_BYTES,
-    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_DEFAULT_LN_EPS, NEMOCHONK_DEFAULT_RMS_EPS,
-    NEMOCHONK_DEFAULT_ROPE_FREQ_BASE, NEMOCHONK_DEFAULT_ROUTED_SCALE, NEMOCHONK_FLASH_DECAY_MIN,
-    NEMOCHONK_FLASH_OPTANE_MAX_MB_S, NEMOCHONK_MTP_MAX_DEPTH, NEMOCHONK_RELU2_TANH_CLAMP,
-    NEMOCHONK_ROUTER_NORM_EPS, NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB,
-    NEMOCHONK_ZONE_A_CAP_MIB,
+    NemoChonkRuntimeConfig, NemoChonkTensorMap, NemoChonkTensorSpec, NemoChonkTierTopology,
+    NemoChonkTrunkQuant, NemoChonkWideResFfnTensors, RouterBiasSpace, NC_KV_VMM_INIT_TOKENS,
+    NEMOCHONK_CUDA_SLAB_BYTES, NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_DEFAULT_LN_EPS,
+    NEMOCHONK_DEFAULT_RMS_EPS, NEMOCHONK_DEFAULT_ROPE_FREQ_BASE, NEMOCHONK_DEFAULT_ROUTED_SCALE,
+    NEMOCHONK_FLASH_DECAY_MIN, NEMOCHONK_FLASH_OPTANE_MAX_MB_S, NEMOCHONK_MTP_MAX_DEPTH,
+    NEMOCHONK_RELU2_TANH_CLAMP, NEMOCHONK_ROUTER_NORM_EPS, NEMOCHONK_SYS_RAM_HARD_CAP_MIB,
+    NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
 };
 use ti_nemochonk::cpu_moe::{
     plan_miss_coexec, plan_miss_coexec_with_config, route_nemochonk_topk,
@@ -50,10 +51,10 @@ use ti_nemochonk::runtime::gpu_exec::{
     PREFILL_CHUNK_MAX,
 };
 use ti_nemochonk::runtime::span_prefill::{
-    max_borrowable_span_tokens, partition_span_misses_for_borrowed_owners,
-    select_span_borrow_candidates, select_span_vram_borrow_plan, SpanActSlabLayout,
-    SpanPrefillConfig, VcacheBorrowState, DEFAULT_SPAN_BORROW_SLOTS, MAX_SINGLE_PASS_SPAN_TOKENS,
-    SPAN_ACT_SLAB_ALIGN,
+    max_borrowable_span_tokens, max_borrowable_span_tokens_with_w_f16,
+    partition_span_misses_for_borrowed_owners, select_span_borrow_candidates,
+    select_span_vram_borrow_plan, SpanActSlabLayout, SpanPrefillConfig, VcacheBorrowState,
+    DEFAULT_SPAN_BORROW_SLOTS, MAX_SINGLE_PASS_SPAN_TOKENS, SPAN_ACT_SLAB_ALIGN,
 };
 use ti_nemochonk::runtime::{
     build_nemochonk_layer_weights, parse_mtp_vram_weight_env, resolve_vcache_min_floor_slots,
@@ -5170,6 +5171,370 @@ fn run_bmc_wave_a6_mtp_weighted_vcache() -> Result<BmcStats, SimFailure> {
     Ok(stats)
 }
 
+fn run_bmc_wave2_elastic_kv_and_qwen4_guard() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_wave2_elastic_kv_and_qwen4_guard";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    for draft_head_1bit in [false, true] {
+        for has_dflash2 in [false, true] {
+            step += 1;
+            stats.transitions_checked += 1;
+            let got = ti_qwen4::config::should_alloc_draft_head_1bit(draft_head_1bit, has_dflash2);
+            let exp = draft_head_1bit && has_dflash2;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                got == exp,
+                "should_alloc_draft_head_1bit allocates strictly when both draft_head_1bit and DFlash-2 are active",
+                || format!("flag={draft_head_1bit} dflash2={has_dflash2} got={got} exp={exp}"),
+            )?;
+            stats.checks_passed += 1;
+        }
+    }
+
+    let gran = 2usize * 1024 * 1024;
+    for kv_grow in [false, true] {
+        for can_evict in [false, true] {
+            for vmm_gran in [None, Some(0usize), Some(gran)] {
+                for (max_slots, max_ctx) in [(1usize, 4096usize), (1, 16384), (2, 4096), (2, 262144)] {
+                    step += 1;
+                    stats.transitions_checked += 1;
+                    let got = elastic_kv_should_enable(kv_grow, max_slots, max_ctx, vmm_gran, can_evict);
+                    let exp = kv_grow
+                        && can_evict
+                        && vmm_gran == Some(gran)
+                        && (max_slots > 1 || max_ctx > NC_KV_VMM_INIT_TOKENS);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        got == exp,
+                        "elastic_kv_should_enable gates on kv_grow, CPU/Optane backing, VMM granularity, and >4K or multi-slot context",
+                        || format!("kv_grow={kv_grow} evict={can_evict} gran={vmm_gran:?} slots={max_slots} ctx={max_ctx} got={got} exp={exp}"),
+                    )?;
+                    stats.checks_passed += 1;
+                }
+            }
+        }
+    }
+
+    let max_ctx = 262_144usize;
+    let row_b = 512usize;
+    let cap_chunks = max_ctx.saturating_mul(row_b).div_ceil(gran);
+    let mut prev_chunks = 0usize;
+    for &toks in &[0usize, 1, 128, 4096, 4097, 8192, 16384, 24576, 65536, 131072, 262144, 300000] {
+        step += 1;
+        stats.transitions_checked += 1;
+        let ch = elastic_kv_target_chunks(toks, max_ctx, row_b, gran, cap_chunks);
+        let eff_toks = toks.min(max_ctx);
+        let covers = ch.saturating_mul(gran) >= eff_toks.saturating_mul(row_b);
+        let zero_ok = toks > 0 || ch == 0;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            ch >= prev_chunks && ch <= cap_chunks && covers && zero_ok,
+            "elastic_kv_target_chunks is monotonic, bounded by capacity_chunks, 0 at 0, and covers requested bytes",
+            || format!("toks={toks} ch={ch} prev={prev_chunks} cap={cap_chunks}"),
+        )?;
+        prev_chunks = ch;
+        stats.checks_passed += 1;
+    }
+
+    let mut nano_kv_cfg = make_mini_bmc_model()
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "make_mini_bmc_model", e))?
+        .cfg;
+    nano_kv_cfg.n_layer = 32;
+    nano_kv_cfg.n_layer_nextn = 1;
+    nano_kv_cfg.context_length = max_ctx;
+    nano_kv_cfg.head_dim = 256;
+    nano_kv_cfg.value_head_dim = 256;
+    nano_kv_cfg.indexer_head_dim = 128;
+    let mut n_kv_per_layer = vec![0usize; 33];
+    for &il in &[4usize, 9, 14, 19, 24, 29, 32] {
+        n_kv_per_layer[il] = 1;
+    }
+    nano_kv_cfg.n_head_kv_per_layer = n_kv_per_layer;
+    for (kv_q, min_savings_mib) in [(NemoChonkKvQuant::F16, 4300usize), (NemoChonkKvQuant::Q8_0, 2200usize)] {
+        step += 1;
+        stats.transitions_checked += 1;
+        let eager_bytes = 2usize
+            .saturating_mul(max_ctx)
+            .saturating_mul(nano_kv_cfg.kv_and_indexer_bytes_per_tok(kv_q));
+        let init_bytes = elastic_kv_init_vram_bytes(&nano_kv_cfg, kv_q, max_ctx, gran);
+        let savings_mib = eager_bytes.saturating_sub(init_bytes) >> 20;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            init_bytes > 0 && init_bytes % gran == 0 && savings_mib >= min_savings_mib,
+            "Nano-95B 2x256K elastic VMM KV init stays 2 MiB aligned and frees >= 2.2-4.3 GiB for vcache",
+            || format!("kv={kv_q:?} eager_mib={} init_mib={} savings_mib={savings_mib}", eager_bytes >> 20, init_bytes >> 20),
+        )?;
+        stats.checks_passed += 1;
+    }
+
+    for (raw, exp) in [("0", Some(false)), ("false", Some(false)), ("1", Some(true)), ("true", Some(true)), ("bogus", None)] {
+        step += 1;
+        stats.transitions_checked += 1;
+        let parsed = NemoChonkRuntimeConfig::parse_from(|k| {
+            if k == "TI_NEMOCHONK_KV_GROW" {
+                Some(raw.to_string())
+            } else {
+                None
+            }
+        });
+        let ok = match exp {
+            Some(v) => parsed.as_ref().is_ok_and(|c| c.kv_grow == v),
+            None => parsed.is_err(),
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            ok,
+            "TI_NEMOCHONK_KV_GROW parses booleans and fails explicitly on invalid values",
+            || format!("raw={raw:?} parsed={parsed:?}"),
+        )?;
+        stats.checks_passed += 1;
+    }
+
+    let vcfg = VcachePolicyConfig {
+        mode: VcacheMode::Global,
+        min_floor_slots: 1,
+        max_swaps_per_layer: 2,
+        admit_min_score: 0.0,
+        ema_decay_override: Some(0.8),
+        deterministic: false,
+    };
+    let mut excl_vc = NemoChonkVcache::new_with_global_zone_a_weighted(
+        &[1024, 1024],
+        6,
+        4096,
+        12,
+        false,
+        true,
+        None,
+        None,
+        vcfg.clone(),
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::disabled(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "excl_vc", e))?;
+    step += 1;
+    stats.transitions_checked += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        !excl_vc.can_evict_vram_without_copy() && excl_vc.shrink_pool_tail(0, 2).is_err(),
+        "arena_exclusive without Optane DAX rejects shrink_pool_tail fail-closed",
+        || "exclusive vcache unexpectedly permitted tail shrink".to_string(),
+    )?;
+    stats.checks_passed += 1;
+
+    for allow_dax in [false, true] {
+        let mut vc = NemoChonkVcache::new_with_global_zone_a_weighted(
+            &[1024, 1024, 2048],
+            6,
+            10240,
+            if allow_dax { 6 } else { 18 },
+            allow_dax,
+            false,
+            None,
+            None,
+            vcfg.clone(),
+            DaxThrottleConfig::default(),
+            DaxCachePriorConfig::disabled(),
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "elastic_vc", e))?;
+        step += 1;
+        stats.states_explored += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            vc.can_evict_vram_without_copy(),
+            "zone_a_inclusive or Optane-backed vcache permits lossless VRAM tail eviction",
+            || format!("allow_dax={allow_dax}"),
+        )?;
+        stats.checks_passed += 1;
+
+        let init_slots_p0 = vc.policy().pools()[0].n_slots;
+        let shrink_to = init_slots_p0 / 2;
+        let evicted = vc
+            .shrink_pool_tail(0, shrink_to)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "shrink_pool_tail", e))?;
+        vc.verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "vc_inv_after_shrink", e))?;
+        let (v1, z1, o1) = vc.count_tiers();
+        step += 1;
+        stats.transitions_checked += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            vc.policy().pools()[0].n_slots == shrink_to
+                && evicted.len() == init_slots_p0 - shrink_to
+                && evicted.iter().all(|&(il, eid)| vc.lookup_vram_slot(il, eid).is_none())
+                && v1 + z1 + o1 == 18,
+            "shrink_pool_tail evicts exact tail experts and preserves tier conservation & invariants",
+            || format!("allow_dax={allow_dax} init={init_slots_p0} shrink={shrink_to} ev={} tiers=({v1},{z1},{o1})", evicted.len()),
+        )?;
+        stats.checks_passed += 1;
+
+        let added_slots = vc.grow_pool_tail(0, init_slots_p0);
+        vc.verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "vc_inv_after_grow", e))?;
+        step += 1;
+        stats.transitions_checked += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            added_slots == init_slots_p0 - shrink_to && vc.policy().pools()[0].n_slots == init_slots_p0,
+            "grow_pool_tail restores exact free tail slots without corrupting resident experts",
+            || format!("added={added_slots} exp={}", init_slots_p0 - shrink_to),
+        )?;
+        stats.checks_passed += 1;
+
+        let mut saw_free_slot_promote = false;
+        let mut saw_promoting_shrink_err = false;
+        for round in 0..8usize {
+            let il = round % 2;
+            let miss_eids: Vec<usize> = (0..6)
+                .filter(|&e| vc.lookup_vram_slot(il, e).is_none())
+                .take(3)
+                .collect();
+            if miss_eids.is_empty() {
+                continue;
+            }
+            let (cmds, _) = vc.record_step(il, &miss_eids, 0, 25, 62, true, 2, 0.9, 1.05);
+            for &cmd in &cmds {
+                if cmd.pool_idx == 0 && cmd.victim_il == usize::MAX {
+                    saw_free_slot_promote = true;
+                    if vc.shrink_pool_tail(0, cmd.slot).is_err() {
+                        saw_promoting_shrink_err = true;
+                    }
+                }
+            }
+            for cmd in cmds {
+                vc.complete_promotion(cmd);
+            }
+            vc.verify_invariants()
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "vc_inv_after_refill", e))?;
+        }
+        let (v2, z2, o2) = vc.count_tiers();
+        step += 1;
+        stats.transitions_checked += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            saw_free_slot_promote
+                && saw_promoting_shrink_err
+                && v2 > v1
+                && v2 + z2 + o2 == 18,
+            "regrown tail slots promote via free-slot path (victim_il == usize::MAX), block shrink while in-flight, and refill VRAM cleanly",
+            || format!("allow_dax={allow_dax} free_prom={saw_free_slot_promote} prom_err={saw_promoting_shrink_err} v1={v1} v2={v2} tiers=({v2},{z2},{o2})"),
+        )?;
+        stats.checks_passed += 1;
+        stats.states_explored += 1;
+    }
+
+    let nano_fe = 4096usize;
+    let nano_dl = 768usize;
+    let nano_topk = 10usize;
+    let nano_w_elems = nano_fe * nano_dl;
+    let nano_stride = 3_342_336usize;
+    let nano_lay = SpanActSlabLayout::compute_with_w_f16(
+        MAX_SINGLE_PASS_SPAN_TOKENS,
+        nano_dl,
+        nano_topk,
+        nano_w_elems,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "nano_span_slab_w_f16", e))?;
+    let nano_pool_caps = [(3923usize, nano_stride)];
+    let nano_borrow_cap = max_borrowable_span_tokens_with_w_f16(
+        &nano_pool_caps,
+        DEFAULT_SPAN_BORROW_SLOTS,
+        nano_dl,
+        nano_topk,
+        nano_w_elems,
+        MAX_SINGLE_PASS_SPAN_TOKENS,
+    );
+    let nano_small_vc = NemoChonkVcache::new_with_global_zone_a_weighted(
+        &[nano_stride, nano_stride],
+        64,
+        64 * nano_stride,
+        128,
+        false,
+        false,
+        None,
+        None,
+        vcfg,
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::disabled(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "nano_small_vc", e))?;
+    let nano_plan = select_span_vram_borrow_plan(
+        &nano_small_vc,
+        &[(64usize, nano_stride)],
+        nano_lay.total_bytes,
+        DEFAULT_SPAN_BORROW_SLOTS,
+        nano_stride,
+        nano_stride,
+    );
+    step += 1;
+    stats.transitions_checked += 1;
+    let slab_ok = nano_plan.slab.is_some_and(|sb| {
+        sb.aligned_byte_off % SPAN_ACT_SLAB_ALIGN == 0
+            && sb.aligned_byte_off + nano_lay.total_bytes <= sb.base_byte_off + sb.backup_bytes
+            && nano_plan.pcie_slots.len() == DEFAULT_SPAN_BORROW_SLOTS
+            && nano_plan
+                .pcie_slots
+                .iter()
+                .all(|p| p.slot < sb.slot_start || p.slot >= sb.slot_start + sb.n_slots)
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        nano_w_elems > ti_nemochonk::ptx::NEMOCHONK_L2_W_TILE_MAX_ELEMS
+            && nano_lay.w_f16_bytes == nano_w_elems * 2
+            && nano_lay.w_f16_off >= nano_lay.weights_off + nano_lay.weights_bytes
+            && nano_lay.w_f16_off % SPAN_ACT_SLAB_ALIGN == 0
+            && nano_lay.total_bytes >= nano_lay.w_f16_off + nano_lay.w_f16_bytes
+            && nano_borrow_cap == MAX_SINGLE_PASS_SPAN_TOKENS
+            && slab_ok,
+        "Nano-95B fe=4096 dl=768 packs 6 MiB d_span_w_f16 inside borrowed contiguous vcache slab (0 B permanent VRAM) cleanly at 24K",
+        || {
+            format!(
+                "w_elems={nano_w_elems} total_mib={} borrow_cap={nano_borrow_cap} slab={:?}",
+                nano_lay.total_bytes >> 20,
+                nano_plan.slab
+            )
+        },
+    )?;
+    stats.checks_passed += 1;
+    stats.states_explored += 1;
+
+    Ok(stats)
+}
+
 pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
     let s1 = run_bmc_mtp3_rollback()?;
     let s2 = run_bmc_router_and_relu2_edges()?;
@@ -5184,6 +5549,7 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
     let s11 = run_bmc_trunk_q4k_memory_budget()?;
     let s12 = run_bmc_shortlist_and_rejection_unbiasedness()?;
     let s13 = run_bmc_wave_a6_mtp_weighted_vcache()?;
+    let s14 = run_bmc_wave2_elastic_kv_and_qwen4_guard()?;
     Ok(BmcStats {
         states_explored: s1.states_explored
             + s2.states_explored
@@ -5197,7 +5563,8 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s10.states_explored
             + s11.states_explored
             + s12.states_explored
-            + s13.states_explored,
+            + s13.states_explored
+            + s14.states_explored,
         transitions_checked: s1.transitions_checked
             + s2.transitions_checked
             + s3.transitions_checked
@@ -5210,7 +5577,8 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s10.transitions_checked
             + s11.transitions_checked
             + s12.transitions_checked
-            + s13.transitions_checked,
+            + s13.transitions_checked
+            + s14.transitions_checked,
         checks_passed: s1.checks_passed
             + s2.checks_passed
             + s3.checks_passed
@@ -5223,7 +5591,8 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s10.checks_passed
             + s11.checks_passed
             + s12.checks_passed
-            + s13.checks_passed,
+            + s13.checks_passed
+            + s14.checks_passed,
     })
 }
 

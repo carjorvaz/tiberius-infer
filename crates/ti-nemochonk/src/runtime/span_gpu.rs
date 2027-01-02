@@ -25,7 +25,9 @@ use super::gpu_exec::{
     GpuBatchMode, GpuBatchOutput, GpuScratch, GpuSlotPool, GpuStepTimings, PinnedBuf,
     VcacheLayerPromoteMode,
 };
-use super::gpu_weights::{alloc_tracked, GpuFfnWeights, GpuMixerWeights, GpuModelWeights};
+use super::gpu_weights::{
+    alloc_tracked, GpuFfnWeights, GpuMixerWeights, GpuModelWeights, GpuPoolSlab,
+};
 use super::span_prefill::{
     partition_span_misses_for_borrowed_owners, plan_span_layer_moe, select_span_vram_borrow_plan,
     BorrowedVramSlot, SpanActSlabLayout, SpanPrefillConfig, SpanVramBorrowPlan, VcacheBorrowState,
@@ -36,7 +38,7 @@ const SPAN_CHUNK_EMB_MAX_CAP: usize = 512;
 
 enum SpanActBacking<'a> {
     BorrowedPool {
-        buf: &'a CudaBuffer,
+        buf: &'a GpuPoolSlab,
         base_off: usize,
     },
     Dedicated(&'a CudaBuffer),
@@ -44,17 +46,43 @@ enum SpanActBacking<'a> {
 
 impl<'a> SpanActBacking<'a> {
     #[inline]
-    fn buffer_and_base(&self) -> (&'a CudaBuffer, usize) {
+    fn ptr_at(&self, rel_off: usize) -> CUdeviceptr {
         match *self {
-            Self::BorrowedPool { buf, base_off } => (buf, base_off),
-            Self::Dedicated(buf) => (buf, 0),
+            Self::BorrowedPool { buf, base_off } => {
+                buf.as_device_ptr() + base_off.saturating_add(rel_off) as u64
+            }
+            Self::Dedicated(buf) => buf.as_device_ptr() + rel_off as u64,
         }
     }
 
     #[inline]
-    fn ptr_at(&self, rel_off: usize) -> CUdeviceptr {
-        let (buf, base_off) = self.buffer_and_base();
-        buf.as_device_ptr() + base_off.saturating_add(rel_off) as u64
+    fn memset_zero_async(
+        &self,
+        rel_off: usize,
+        nbytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match *self {
+            Self::BorrowedPool { buf, base_off } => {
+                buf.memset_zero_async(base_off.saturating_add(rel_off), nbytes, stream)
+            }
+            Self::Dedicated(buf) => buf.memset_zero_async(rel_off, nbytes, stream),
+        }
+    }
+
+    #[inline]
+    fn upload_at_async<T>(
+        &self,
+        rel_off: usize,
+        src: &[T],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match *self {
+            Self::BorrowedPool { buf, base_off } => {
+                buf.upload_at_async(base_off.saturating_add(rel_off), src, stream)
+            }
+            Self::Dedicated(buf) => buf.upload_at_async(rel_off, src, stream),
+        }
     }
 }
 
@@ -1034,16 +1062,16 @@ pub fn forward_span_prefill_gpu_with_adapters(
 
     let mut moe_block_indices = Vec::new();
     let mut max_need_slot_bytes = 0usize;
+    let mut max_exp_w_f16_elems = 0usize;
     for layer in &weights.layers {
         if let GpuFfnWeights::LatentMoE(moe) = &layer.ffn {
-            if span_tc_subbatch_cap(sc, dl, moe.expert_ff) == 0
-                || sc.w_f16_max_elems < moe.expert_ff.saturating_mul(dl)
-            {
+            if span_tc_subbatch_cap(sc, dl, moe.expert_ff) == 0 {
                 return Err(format!(
                     "forward_span_prefill_gpu scratch insufficient for MoE blk.{} fe={} dl={dl}",
                     layer.layer_idx, moe.expert_ff
                 ));
             }
+            max_exp_w_f16_elems = max_exp_w_f16_elems.max(moe.expert_ff.saturating_mul(dl));
             let raw_up_b = weights.vram_experts.moe_up_bytes[moe.moe_idx];
             let raw_dn_b = weights.vram_experts.moe_down_bytes[moe.moe_idx];
             let r4_up_b = r4_matrix_bytes(moe.expert_ff, dl).unwrap_or(usize::MAX);
@@ -1054,7 +1082,12 @@ pub fn forward_span_prefill_gpu_with_adapters(
         }
     }
 
-    let slab_lay = SpanActSlabLayout::compute(span_len, dl, top_k)?;
+    let need_slab_w_f16_elems = if max_exp_w_f16_elems > sc.w_f16_max_elems {
+        max_exp_w_f16_elems
+    } else {
+        0
+    };
+    let slab_lay = SpanActSlabLayout::compute_with_w_f16(span_len, dl, top_k, need_slab_w_f16_elems)?;
     let want_borrow = span_cfg.borrow_slots.min(DEFAULT_SPAN_BORROW_SLOTS);
     let borrow_plan: SpanVramBorrowPlan = if want_borrow > 0
         && !moe_block_indices.is_empty()
@@ -1183,14 +1216,15 @@ pub fn forward_span_prefill_gpu_with_adapters(
                 .ok_or_else(|| "span fallback slab buffer missing".to_string())?;
             SpanActBacking::Dedicated(fb)
         };
-        let (act_buf, act_base_off) = act_backing.buffer_and_base();
         let d_span_z_ptr = act_backing.ptr_at(slab_lay.z_lat_off);
         let d_span_y_ptr = act_backing.ptr_at(slab_lay.y_lat_off);
         let d_rids_base = act_backing.ptr_at(slab_lay.row_ids_off);
         let d_wts_base = act_backing.ptr_at(slab_lay.weights_off);
-        let act_y_buf_off = act_base_off.saturating_add(slab_lay.y_lat_off);
-        let act_rids_buf_off = act_base_off.saturating_add(slab_lay.row_ids_off);
-        let act_wts_buf_off = act_base_off.saturating_add(slab_lay.weights_off);
+        let (slab_w_f16_ptr, slab_w_f16_elems) = if need_slab_w_f16_elems > 0 {
+            (act_backing.ptr_at(slab_lay.w_f16_off), need_slab_w_f16_elems)
+        } else {
+            (sc.d_w_f16.as_device_ptr(), sc.w_f16_max_elems)
+        };
 
         let span_borrow_guard = if !all_borrowed_slots.is_empty() {
             Some(borrow_state.acquire(&all_borrowed_slots)?)
@@ -1864,14 +1898,14 @@ pub fn forward_span_prefill_gpu_with_adapters(
                     slab_stream_waited = true;
                     slab_written = true;
                 }
-                act_buf.memset_zero_async(
-                    act_y_buf_off,
+                act_backing.memset_zero_async(
+                    slab_lay.y_lat_off,
                     span_len.saturating_mul(dl).saturating_mul(4),
                     stream,
                 )?;
                 if pack_off > 0 {
-                    act_buf.upload_at_async(act_rids_buf_off, &h_span_row_ids[..pack_off], stream)?;
-                    act_buf.upload_at_async(act_wts_buf_off, &h_span_weights[..pack_off], stream)?;
+                    act_backing.upload_at_async(slab_lay.row_ids_off, &h_span_row_ids[..pack_off], stream)?;
+                    act_backing.upload_at_async(slab_lay.weights_off, &h_span_weights[..pack_off], stream)?;
                 }
 
                 let has_cpu_work = !cpu_groups.is_empty();
@@ -1888,8 +1922,8 @@ pub fn forward_span_prefill_gpu_with_adapters(
 
                 let t_moe = Instant::now();
                 let (gpu_res, cpu_res, cpu_us) = {
-                    let d_span_w_f16_ptr = sc.d_w_f16.as_device_ptr();
-                    let w_f16_max_elems_v = sc.w_f16_max_elems;
+                    let d_span_w_f16_ptr = slab_w_f16_ptr;
+                    let w_f16_max_elems_v = slab_w_f16_elems;
                     let h_span_z_ref = &h_span_z_lat[..span_len * dl];
                     let h_span_cpu_y_mut = &mut h_span_cpu_y_lat[..span_len * dl];
                     let dma_stream_ref: &CudaStream = dma_stream;

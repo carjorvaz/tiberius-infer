@@ -2074,6 +2074,85 @@ pub struct NemoChonkRuntimeConfig {
     pub hist1024_sampling: bool,
     pub sparse_wdown: bool,
     pub gpu_greedy_argmax: bool,
+    pub kv_grow: bool,
+}
+
+pub const NC_KV_VMM_INIT_TOKENS: usize = 4096;
+pub const NC_KV_VMM_GROW_STEP_TOKENS: usize = 4096;
+
+#[inline]
+pub fn elastic_kv_should_enable(
+    kv_grow: bool,
+    max_slots: usize,
+    max_context: usize,
+    vmm_granularity: Option<usize>,
+    can_evict_vram: bool,
+) -> bool {
+    kv_grow
+        && can_evict_vram
+        && vmm_granularity.is_some_and(|g| g > 0)
+        && (max_slots > 1 || max_context > NC_KV_VMM_INIT_TOKENS)
+}
+
+#[inline]
+pub fn elastic_kv_target_chunks(
+    needed_tokens: usize,
+    max_context: usize,
+    row_bytes: usize,
+    granularity: usize,
+    capacity_chunks: usize,
+) -> usize {
+    if needed_tokens == 0 || row_bytes == 0 || granularity == 0 || capacity_chunks == 0 {
+        return 0;
+    }
+    let target_toks = needed_tokens
+        .div_ceil(NC_KV_VMM_GROW_STEP_TOKENS)
+        .saturating_mul(NC_KV_VMM_GROW_STEP_TOKENS)
+        .min(max_context);
+    let target_bytes = target_toks.saturating_mul(row_bytes);
+    target_bytes
+        .max(granularity)
+        .div_ceil(granularity)
+        .min(capacity_chunks)
+}
+
+pub fn elastic_kv_init_vram_bytes(
+    cfg: &NemoChonkConfig,
+    kv_quant: NemoChonkKvQuant,
+    max_context: usize,
+    granularity: usize,
+) -> usize {
+    if granularity == 0 || max_context == 0 {
+        return 0;
+    }
+    let init_toks = max_context.min(NC_KV_VMM_INIT_TOKENS);
+    let n_mqa_total = cfg
+        .n_mqa_dsa_layers()
+        .saturating_add(usize::from(cfg.has_mtp()));
+    if n_mqa_total == 0 {
+        return 0;
+    }
+    let (k_row, v_row, idx_row) = match kv_quant {
+        NemoChonkKvQuant::F16 => (
+            cfg.head_dim.saturating_mul(2),
+            cfg.value_head_dim.saturating_mul(2),
+            cfg.indexer_head_dim.saturating_mul(2),
+        ),
+        NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => (
+            (cfg.head_dim / 32).saturating_mul(34),
+            (cfg.value_head_dim / 32).saturating_mul(34),
+            (cfg.indexer_head_dim / 32).saturating_mul(34),
+        ),
+    };
+    let k_cap = max_context.saturating_mul(k_row).max(granularity).div_ceil(granularity);
+    let v_cap = max_context.saturating_mul(v_row).max(granularity).div_ceil(granularity);
+    let i_cap = max_context.saturating_mul(idx_row).max(granularity).div_ceil(granularity);
+    let per_layer_chunks = elastic_kv_target_chunks(init_toks, max_context, k_row, granularity, k_cap)
+        .saturating_add(elastic_kv_target_chunks(init_toks, max_context, v_row, granularity, v_cap))
+        .saturating_add(elastic_kv_target_chunks(init_toks, max_context, idx_row, granularity, i_cap));
+    n_mqa_total
+        .saturating_mul(per_layer_chunks)
+        .saturating_mul(granularity)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2151,6 +2230,7 @@ impl Default for NemoChonkRuntimeConfig {
             hist1024_sampling: false,
             sparse_wdown: false,
             gpu_greedy_argmax: true,
+            kv_grow: true,
         }
     }
 }
@@ -2307,6 +2387,9 @@ impl NemoChonkRuntimeConfig {
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_GPU_GREEDY_ARGMAX")) {
             cfg.gpu_greedy_argmax = parse_env_bool("TI_NEMOCHONK_GPU_GREEDY_ARGMAX", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_KV_GROW")) {
+            cfg.kv_grow = parse_env_bool("TI_NEMOCHONK_KV_GROW", &v)?;
         }
         cfg.validate()?;
         Ok(cfg)

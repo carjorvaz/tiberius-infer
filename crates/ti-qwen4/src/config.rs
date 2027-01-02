@@ -65,6 +65,11 @@ pub const fn dflash2_graph_headroom_bytes(has_dflash2: bool, headroom_mib: usize
 }
 
 #[inline]
+pub const fn should_alloc_draft_head_1bit(draft_head_1bit: bool, has_dflash2: bool) -> bool {
+    draft_head_1bit && has_dflash2
+}
+
+#[inline]
 pub fn doorbell_allow_pcie_fetch(
     decode_pcie_auto: bool,
     deterministic: bool,
